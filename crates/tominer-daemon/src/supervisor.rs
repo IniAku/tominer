@@ -110,7 +110,6 @@ pub fn now_unix_ms() -> u64 {
 }
 
 /// Returns current UNIX epoch time in seconds.
-#[cfg(feature = "test-harness")]
 pub fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
