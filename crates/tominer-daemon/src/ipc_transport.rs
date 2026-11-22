@@ -195,7 +195,6 @@ impl AsyncLoopbackTokenListener {
 /// Connects a worker subprocess to the supervisor's authenticated localhost TCP IPC endpoint
 /// using `TOMINER_INTERNAL_IPC_ADDR` and `TOMINER_INTERNAL_IPC_TOKEN`.
 #[cfg(any(windows, test))]
-#[allow(dead_code)]
 pub fn connect_worker_from_env() -> io::Result<std::net::TcpStream> {
     let addr = std::env::var(ENV_INTERNAL_IPC_ADDR).map_err(|_| {
         io::Error::new(

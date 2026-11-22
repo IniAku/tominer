@@ -54,18 +54,22 @@ use crate::hotkeys;
 use crate::hwmon_wiring;
 use crate::list_devices::discover_devices;
 use crate::supervisor::{
-    now_unix_ms, now_unix_secs, ENV_INTERNAL_RECONFIG_COUNT, ENV_INTERNAL_RECONFIG_LAST_AGO,
+    next_ipc_seq, now_unix_ms, now_unix_secs, FaultReportFile, ENV_INTERNAL_FAULT_REPORT_PATH,
+    ENV_INTERNAL_RECONFIG_COUNT, ENV_INTERNAL_RECONFIG_LAST_AGO,
 };
 #[cfg(unix)]
-use crate::supervisor::{
-    next_ipc_seq, FaultReportFile, ENV_INTERNAL_FAULT_REPORT_PATH, ENV_INTERNAL_IPC_FD,
-};
+use crate::supervisor::ENV_INTERNAL_IPC_FD;
 use crate::tips;
 
 #[cfg(unix)]
 use std::os::unix::io::FromRawFd;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
+
+#[cfg(unix)]
+type IpcStream = UnixStream;
+#[cfg(windows)]
+type IpcStream = std::net::TcpStream;
 
 /// Extracted fields from the supervisor's initial `HelloAck` frame.
 #[derive(Debug, Clone)]
@@ -83,50 +87,74 @@ pub fn run_worker(cfg: ResolvedConfig, daemon_opts: DaemonRuntimeOpts) -> i32 {
     std::env::set_var("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
 
     #[cfg(unix)]
-    let mut ipc_stream = match attach_unix_ipc_fd() {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("error: worker failed to attach to IPC fd: {err}");
-            return EXIT_ERROR;
-        }
+    let (mut ipc_stream, handshake) = {
+        let mut s = match attach_unix_ipc_fd() {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("error: worker failed to attach to IPC fd: {err}");
+                return EXIT_ERROR;
+            }
+        };
+        let h = match read_hello_ack(&mut s) {
+            Ok(h) => h,
+            Err(err) => {
+                eprintln!("error: worker IPC handshake failed: {err}");
+                return EXIT_ERROR;
+            }
+        };
+        (Some(s), h)
     };
 
-    #[cfg(unix)]
-    let handshake = match read_hello_ack(&mut ipc_stream) {
-        Ok(h) => h,
-        Err(err) => {
-            eprintln!("error: worker IPC handshake failed: {err}");
-            return EXIT_ERROR;
-        }
-    };
-
-    #[cfg(not(unix))]
-    let handshake = HandshakeInfo {
-        assigned_pci: std::env::var(crate::supervisor::ENV_INTERNAL_ISOLATE_GPU).ok(),
-        prior_fault_count: 0,
-        prior_freeze_count: 0,
-        vram_quarantine_required: false,
+    #[cfg(windows)]
+    let (mut ipc_stream, handshake) = if std::env::var_os(
+        crate::broker::ipc_transport::ENV_INTERNAL_IPC_ADDR,
+    )
+    .is_some()
+    {
+        let mut s = match crate::broker::ipc_transport::connect_worker_from_env() {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("error: worker failed to connect to supervisor IPC: {err}");
+                return EXIT_ERROR;
+            }
+        };
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        let h = match read_hello_ack(&mut s) {
+            Ok(h) => h,
+            Err(err) => {
+                eprintln!("error: worker IPC handshake failed: {err}");
+                return EXIT_ERROR;
+            }
+        };
+        (Some(s), h)
+    } else {
+        (
+            None,
+            HandshakeInfo {
+                assigned_pci: std::env::var(crate::supervisor::ENV_INTERNAL_ISOLATE_GPU).ok(),
+                prior_fault_count: 0,
+                prior_freeze_count: 0,
+                vram_quarantine_required: false,
+            },
+        )
     };
 
     #[cfg(feature = "test-harness")]
     if let Ok(scenario) = std::env::var("TOMINER_TEST_SCENARIO") {
-        #[cfg(unix)]
-        {
-            if let Err(err) =
-                send_worker_ready(&mut ipc_stream, &cfg, &handshake, "test_harness")
-            {
+        if let Some(ref mut stream) = ipc_stream {
+            if let Err(err) = send_worker_ready(stream, &cfg, &handshake, "test_harness") {
                 eprintln!("error: failed to send WorkerReady in test scenario: {err}");
                 return EXIT_ERROR;
             }
-            return test_scenarios::run_test_scenario(
-                &scenario,
-                &cfg,
-                &handshake,
-                &mut ipc_stream,
-            );
+            return test_scenarios::run_test_scenario(&scenario, &cfg, &handshake, stream);
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         return test_scenarios::run_test_scenario_no_ipc(&scenario, &cfg, &handshake);
+        #[cfg(not(windows))]
+        {
+            eprintln!("error: missing IPC stream for test scenario '{scenario}'");
+            return EXIT_ERROR;
+        }
     }
 
     // Initialize structured logging in production worker mode.
@@ -156,18 +184,21 @@ pub fn run_worker(cfg: ResolvedConfig, daemon_opts: DaemonRuntimeOpts) -> i32 {
     };
 
     rt.block_on(async move {
-        #[cfg(unix)]
         if handshake.assigned_pci.is_some() {
-            run_isolated_worker_async(cfg, daemon_opts, handshake, ipc_stream).await
-        } else {
-            if let Err(err) = send_worker_ready(&mut ipc_stream, &cfg, &handshake, "m0_scaffold") {
-                tracing::error!("worker failed to send WorkerReady: {err}");
+            let Some(stream) = ipc_stream else {
+                tracing::error!("isolated worker started without supervisor IPC stream");
                 return EXIT_ERROR;
+            };
+            run_isolated_worker_async(cfg, daemon_opts, handshake, stream).await
+        } else {
+            if let Some(ref mut stream) = ipc_stream {
+                if let Err(err) = send_worker_ready(stream, &cfg, &handshake, "m0_scaffold") {
+                    tracing::error!("worker failed to send WorkerReady: {err}");
+                    return EXIT_ERROR;
+                }
             }
-            run_shared_worker_core(cfg, daemon_opts, handshake, Some(ipc_stream)).await
+            run_shared_worker_core(cfg, daemon_opts, handshake, ipc_stream).await
         }
-        #[cfg(not(unix))]
-        run_shared_worker_core(cfg, daemon_opts, handshake).await
     })
 }
 
@@ -189,8 +220,7 @@ fn attach_unix_ipc_fd() -> Result<UnixStream, String> {
     Ok(stream)
 }
 
-#[cfg(unix)]
-fn read_hello_ack(ipc: &mut UnixStream) -> Result<HandshakeInfo, String> {
+fn read_hello_ack(ipc: &mut IpcStream) -> Result<HandshakeInfo, String> {
     let (_, env): (_, IpcEnvelope<SupervisorToWorker>) =
         read_frame(ipc).map_err(|e| format!("reading HelloAck: {e}"))?;
 
@@ -211,7 +241,6 @@ fn read_hello_ack(ipc: &mut UnixStream) -> Result<HandshakeInfo, String> {
     }
 }
 
-#[cfg(unix)]
 fn build_worker_descriptors(
     cfg: &ResolvedConfig,
     assigned_pci: Option<&str>,
@@ -236,9 +265,8 @@ fn build_worker_descriptors(
         .collect()
 }
 
-#[cfg(unix)]
 fn send_worker_ready(
-    ipc: &mut UnixStream,
+    ipc: &mut IpcStream,
     cfg: &ResolvedConfig,
     handshake: &HandshakeInfo,
     active_lane: &str,
@@ -255,8 +283,7 @@ fn send_worker_ready(
     write_frame(ipc, &ready, 0).map_err(|e| format!("writing WorkerReady: {e}"))
 }
 
-#[cfg(unix)]
-fn send_ipc_locked(ipc_write: &Mutex<UnixStream>, body: WorkerToSupervisor) {
+fn send_ipc_locked(ipc_write: &Mutex<IpcStream>, body: WorkerToSupervisor) {
     let env = IpcEnvelope {
         seq: next_ipc_seq(),
         sent_at_ms: now_unix_ms(),
@@ -267,7 +294,6 @@ fn send_ipc_locked(ipc_write: &Mutex<UnixStream>, body: WorkerToSupervisor) {
     }
 }
 
-#[cfg(unix)]
 fn apply_pause_mask_bits(mask_store: &PauseMask, bits: u8) {
     for (bit, reason) in [
         (BIT_THERMAL, PauseReason::Thermal),
@@ -282,7 +308,6 @@ fn apply_pause_mask_bits(mask_store: &PauseMask, bits: u8) {
     }
 }
 
-#[cfg(unix)]
 fn write_fault_report_file(pci: &str, driver_code: i64, stage: &str, detail: &str) {
     if let Ok(path) = std::env::var(ENV_INTERNAL_FAULT_REPORT_PATH) {
         let now_secs = std::time::SystemTime::now()
@@ -304,12 +329,11 @@ fn write_fault_report_file(pci: &str, driver_code: i64, stage: &str, detail: &st
 
 /// Isolated single-GPU worker mode (`--isolate-gpus`):
 /// zero `PoolManager`, zero Axum HTTP server, communicates exclusively with broker over `PRLI` IPC.
-#[cfg(unix)]
 async fn run_isolated_worker_async(
     cfg: ResolvedConfig,
     daemon_opts: DaemonRuntimeOpts,
     handshake: HandshakeInfo,
-    ipc_stream: UnixStream,
+    ipc_stream: IpcStream,
 ) -> i32 {
     let assigned_pci = handshake
         .assigned_pci
@@ -1211,7 +1235,7 @@ async fn run_shared_worker_core(
     cfg: ResolvedConfig,
     daemon_opts: DaemonRuntimeOpts,
     handshake: HandshakeInfo,
-    #[cfg(unix)] ipc_stream: Option<UnixStream>,
+    ipc_stream: Option<IpcStream>,
 ) -> i32 {
     let (exit_tx, mut exit_rx) = oneshot::channel::<i32>();
     let exit_tx = Arc::new(std::sync::Mutex::new(Some(exit_tx)));
@@ -1403,7 +1427,6 @@ async fn run_shared_worker_core(
     };
 
     // Spawn blocking IPC reader thread to respond to supervisor commands (`RequestShutdown`, `Ping`).
-    #[cfg(unix)]
     let ipc_for_drain = if let Some(ipc_stream) = ipc_stream {
         let trigger_from_ipc = trigger_exit.clone();
         let pause_table_ipc = Arc::clone(&pause_table);
@@ -1562,7 +1585,6 @@ async fn run_shared_worker_core(
         let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
     }
 
-    #[cfg(unix)]
     if let Some(mut stream) = ipc_for_drain {
         let env = IpcEnvelope {
             seq: next_ipc_seq(),
@@ -1854,12 +1876,11 @@ mod test_scenarios {
         }
     }
 
-    #[cfg(unix)]
     pub(super) fn run_test_scenario(
         scenario: &str,
         cfg: &ResolvedConfig,
         handshake: &HandshakeInfo,
-        ipc: &mut std::os::unix::net::UnixStream,
+        ipc: &mut super::IpcStream,
     ) -> i32 {
         let attempt = append_trace(cfg, handshake);
         let pci = handshake
@@ -2013,7 +2034,7 @@ mod test_scenarios {
                 let mut slices_completed: u64 = 0;
                 let mut last_hb = Instant::now();
 
-                let send_msg = |stream: &mut std::os::unix::net::UnixStream,
+                let send_msg = |stream: &mut super::IpcStream,
                                 body: WorkerToSupervisor| {
                     let env = IpcEnvelope {
                         seq: next_ipc_seq(),
@@ -2273,7 +2294,7 @@ mod test_scenarios {
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     pub(super) fn run_test_scenario_no_ipc(
         scenario: &str,
         cfg: &ResolvedConfig,
