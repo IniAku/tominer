@@ -8,11 +8,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tominer_core::exit_codes::{EXIT_CLI_ERROR, EXIT_ERROR, EXIT_GPU_FAULT, EXIT_OK};
+use tominer_core::protocol::{ActiveJob, MatrixMerkleProof, PlainProof};
 use tominer_core::types::{DeviceDescriptor, DeviceVendor, PciBusId};
+use tominer_hal::{HitRecord, StreamPriority};
 use tominer_hwmon::{
     checkpoint_path, default_tuned_output_path, DevicePin, GpuSensorSampler, InProcessOcBackend,
     InProcessOcConfig, OcBackend, OcController, OcError, SamplerConfig, StepMeasurement,
@@ -20,8 +23,13 @@ use tominer_hwmon::{
 };
 #[cfg(unix)]
 use tominer_hwmon::OcHelperClient;
+use tominer_pearl::{
+    compute_header_hash, launch_gemm_slice_and_collect_hits, prepare_gpu_job, to_hal_geometry,
+    verify_candidate, GpuHashrateMeter, QualifiedProfile, VerificationContext, MERKLE_CHUNK_BYTES,
+};
 
 use crate::cli::TuneArgs;
+use crate::gpu_runtime::discover_compute_targets;
 use crate::list_devices::discover_devices;
 use crate::supervisor::{install_signal_handlers, shutdown_requested};
 
@@ -304,6 +312,32 @@ pub fn run_tune(args: &TuneArgs) -> i32 {
     exit_code
 }
 
+/// Environment variable capping settle + measurement windows to `<= 2 s` for fast tests.
+pub const ENV_TUNE_FAST_TEST: &str = "TOMINER_TUNE_FAST_TEST";
+
+const MAX_TUNE_VERIFY_HITS: usize = 16;
+
+fn is_fast_test_mode() -> bool {
+    std::env::var(ENV_TUNE_FAST_TEST)
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn effective_trial_durations(settle_secs: u64, measure_secs: u64, fast_test: bool) -> (Duration, Duration) {
+    let measure_clamped = measure_secs.clamp(1, 120);
+    if fast_test {
+        (
+            Duration::from_secs(settle_secs).min(Duration::from_secs(1)),
+            Duration::from_secs(measure_clamped).min(Duration::from_secs(1)),
+        )
+    } else {
+        (
+            Duration::from_secs(settle_secs),
+            Duration::from_secs(measure_clamped),
+        )
+    }
+}
+
 /// Entry point for the isolated single-GPU trial subprocess (`TOMINER_INTERNAL_TUNE_WORKER=1`).
 pub fn run_tune_worker_subprocess() -> i32 {
     let pci_raw = match std::env::var(ENV_INTERNAL_ISOLATE_GPU) {
@@ -337,27 +371,267 @@ pub fn run_tune_worker_subprocess() -> i32 {
         }
     };
 
-    // Sample sensors over the settle + measure window on the isolated GPU.
+    let fast_test = is_fast_test_mode();
+    let (settle_dur, measure_dur) = effective_trial_durations(settle_secs, measure_secs, fast_test);
+
+    // Discover and open ONLY the assigned isolated GPU + verified `.prlkb` bundle.
+    let targets = match discover_compute_targets(false, false, None, Some(pci.as_str())) {
+        Ok(t) => t,
+        Err((code, detail)) => {
+            eprintln!("error: failed to load compute target for {pci}: {detail}");
+            return code;
+        }
+    };
+    let Some(target) = targets.into_iter().next() else {
+        eprintln!("error: no compute target or verified .prlkb bundle found for GPU {pci}");
+        return EXIT_ERROR;
+    };
+
+    let dev = match target.backend.open_device(&target.identity) {
+        Ok(d) => d,
+        Err(err) => {
+            eprintln!("error: open_device({pci}) failed: {err}");
+            return EXIT_GPU_FAULT;
+        }
+    };
+    let active_stream = match dev.create_stream(StreamPriority::High) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("error: create_stream(High) on {pci} failed: {err}");
+            return EXIT_GPU_FAULT;
+        }
+    };
+    let shadow_stream = match dev.create_stream(StreamPriority::Low) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = dev.destroy_stream(active_stream);
+            eprintln!("error: create_stream(Low) on {pci} failed: {err}");
+            return EXIT_GPU_FAULT;
+        }
+    };
+
+    let clock = dev.probe_loaded_clocks(active_stream).unwrap_or_default();
+    let lane = match dev.load_lane(&target.bundle, clock, None) {
+        Ok(l) => l,
+        Err(err) => {
+            let _ = dev.destroy_stream(shadow_stream);
+            let _ = dev.destroy_stream(active_stream);
+            eprintln!("error: load_lane({pci}) failed: {err}");
+            return EXIT_GPU_FAULT;
+        }
+    };
+
+    // Use compact geometry in fast-test mode or <1 GiB devices; DefaultArch in production.
+    let use_compact = fast_test || target.identity.total_vram_bytes < (1024 * 1024 * 1024);
+    let params = if use_compact {
+        QualifiedProfile::SelfTestCompact.params()
+    } else {
+        QualifiedProfile::DefaultArch.params()
+    };
+
+    let mut header_76b = [0u8; 76];
+    for (i, b) in header_76b.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(29).wrapping_add(11);
+    }
+    let mut target_be = [0xffu8; 32];
+    target_be[0] = 0x00;
+    if use_compact {
+        target_be[1] = 0x10;
+    } else {
+        target_be[1] = 0x00;
+        target_be[2] = 0x08;
+    }
+
+    let gpu_job = match prepare_gpu_job(
+        dev.as_ref(),
+        lane.jobprep_module(),
+        shadow_stream,
+        &header_76b,
+        params,
+    ) {
+        Ok(j) => j,
+        Err(err) => {
+            let _ = dev.destroy_stream(shadow_stream);
+            let _ = dev.destroy_stream(active_stream);
+            eprintln!("error: prepare_gpu_job({pci}) failed: {err}");
+            return EXIT_GPU_FAULT;
+        }
+    };
+
+    let geom = to_hal_geometry(&params);
+    let tile_cfg = lane.default_tile_config(&geom);
+    let persist_bytes = tile_cfg.a_band_bytes.min(gpu_job.a_buf.bytes);
+    if persist_bytes > 0 {
+        let _ = dev.configure_l2_persistence(active_stream, gpu_job.a_buf.ptr, persist_bytes, 0.75);
+    }
+
+    let cancel_pinned = match dev.alloc_pinned_mapped(64) {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = dev.reset_l2_persistence(active_stream);
+            gpu_job.free_all(dev.as_ref());
+            let _ = dev.destroy_stream(shadow_stream);
+            let _ = dev.destroy_stream(active_stream);
+            eprintln!("error: alloc_pinned_mapped({pci}) failed: {err}");
+            return EXIT_GPU_FAULT;
+        }
+    };
+    // SAFETY: `cancel_pinned.host_ptr` is a valid 64-byte coherent mapped host buffer
+    // exclusively owned by this trial process until `free_pinned_mapped` below.
+    let cancel_atomic = unsafe { &*(cancel_pinned.host_ptr as *const AtomicU32) };
+    cancel_atomic.store(0, Ordering::Release);
+
     let sampler_cfg = SamplerConfig {
         disabled: false,
         disable_amd: false,
         disable_nvidia: false,
         target_pcis: vec![pci.clone()],
         drm_sysfs_root: None,
-        poll_interval: Duration::from_secs(1),
+        poll_interval: Duration::from_millis(500),
     };
+    let mut bg_sampler = GpuSensorSampler::start(sampler_cfg.clone()).ok();
 
-    let total_wait = Duration::from_secs(settle_secs.min(2));
-    std::thread::sleep(total_wait);
+    let nonce_count = 32u32;
+    let mut nonce_base: u64 = 1;
+    let mut next_row_start: u32 = 0;
 
+    // 1. Settle window: run real GPU NoisyGEMM slices to stabilize clocks & thermals.
+    let settle_deadline = Instant::now() + settle_dur;
+    while !settle_dur.is_zero() && Instant::now() < settle_deadline {
+        let slice_rows = (params.rows_pattern * 8).min(params.m - next_row_start);
+        if let Err(err) = launch_gemm_slice_and_collect_hits(
+            dev.as_ref(),
+            lane.as_ref(),
+            active_stream,
+            &gpu_job,
+            &target_be,
+            next_row_start,
+            slice_rows,
+            nonce_base,
+            nonce_count,
+            1,
+            cancel_pinned.device_ptr,
+            0,
+        ) {
+            if let Some(ref mut s) = bg_sampler {
+                s.stop();
+            }
+            let _ = dev.reset_l2_persistence(active_stream);
+            gpu_job.free_all(dev.as_ref());
+            let _ = dev.free_pinned_mapped(cancel_pinned);
+            let _ = dev.destroy_stream(shadow_stream);
+            let _ = dev.destroy_stream(active_stream);
+            eprintln!("error: settle GPU slice failed on {pci}: {err}");
+            return EXIT_GPU_FAULT;
+        }
+        nonce_base = nonce_base.wrapping_add(u64::from(nonce_count));
+        next_row_start += slice_rows;
+        if next_row_start >= params.m {
+            next_row_start = 0;
+        }
+    }
+
+    // 2. Measurement window: run back-to-back GPU NoisyGEMM slices while sampling sensors.
     let mut temp_sum = 0.0_f64;
     let mut temp_cnt = 0_u32;
     let mut power_sum = 0.0_f64;
     let mut power_cnt = 0_u32;
+    let mut last_sensor_read = Instant::now() - Duration::from_secs(1);
 
-    let measure_window = Duration::from_secs(measure_secs.clamp(1, 120));
-    let deadline = Instant::now() + measure_window.min(Duration::from_secs(2));
+    let mut meter = GpuHashrateMeter::new();
+    let mut collected_hits: Vec<HitRecord> = Vec::with_capacity(MAX_TUNE_VERIFY_HITS);
+    let mut slice_fault: Option<String> = None;
+
+    let measure_start = Instant::now();
+    let measure_deadline = measure_start + measure_dur;
     loop {
+        let slice_rows = (params.rows_pattern * 8).min(params.m - next_row_start);
+        let slice_tiles =
+            u64::from(slice_rows / params.rows_pattern) * u64::from(params.n / params.cols_pattern);
+
+        let slice_start = Instant::now();
+        match launch_gemm_slice_and_collect_hits(
+            dev.as_ref(),
+            lane.as_ref(),
+            active_stream,
+            &gpu_job,
+            &target_be,
+            next_row_start,
+            slice_rows,
+            nonce_base,
+            nonce_count,
+            2,
+            cancel_pinned.device_ptr,
+            0,
+        ) {
+            Ok(hits) => {
+                let slice_elapsed = slice_start.elapsed();
+                if let Err(err) =
+                    meter.record_slice(slice_tiles, u64::from(nonce_count), slice_elapsed)
+                {
+                    slice_fault = Some(format!("hashrate meter overflow: {err}"));
+                    break;
+                }
+                for rec in hits {
+                    if collected_hits.len() < MAX_TUNE_VERIFY_HITS {
+                        collected_hits.push(rec);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            Err(err) => {
+                slice_fault = Some(format!("GPU slice launch failed: {err}"));
+                break;
+            }
+        }
+
+        if last_sensor_read.elapsed() >= Duration::from_millis(250) {
+            last_sensor_read = Instant::now();
+            let snap = match bg_sampler.as_ref() {
+                Some(s) => s.snapshot(),
+                None => Arc::new(GpuSensorSampler::sample_once(&sampler_cfg)),
+            };
+            if let Some(g) = snap.get_by_pci(pci.as_str()) {
+                if let Some(t) = g.temperature_c {
+                    temp_sum += f64::from(t);
+                    temp_cnt += 1;
+                }
+                if let Some(w) = g.power_w {
+                    power_sum += f64::from(w);
+                    power_cnt += 1;
+                }
+            }
+        }
+
+        nonce_base = nonce_base.wrapping_add(u64::from(nonce_count));
+        next_row_start += slice_rows;
+        if next_row_start >= params.m {
+            next_row_start = 0;
+        }
+
+        if Instant::now() >= measure_deadline {
+            break;
+        }
+    }
+    let measure_elapsed = measure_start.elapsed();
+
+    if let Some(ref mut s) = bg_sampler {
+        s.stop();
+    }
+
+    if let Some(err) = slice_fault {
+        let _ = dev.reset_l2_persistence(active_stream);
+        gpu_job.free_all(dev.as_ref());
+        let _ = dev.free_pinned_mapped(cancel_pinned);
+        let _ = dev.destroy_stream(shadow_stream);
+        let _ = dev.destroy_stream(active_stream);
+        eprintln!("error: {err} on {pci}");
+        return EXIT_GPU_FAULT;
+    }
+
+    // Ensure at least one sensor sample if the loop finished faster than 250 ms.
+    if temp_cnt == 0 && power_cnt == 0 {
         let snap = GpuSensorSampler::sample_once(&sampler_cfg);
         if let Some(g) = snap.get_by_pci(pci.as_str()) {
             if let Some(t) = g.temperature_c {
@@ -369,17 +643,84 @@ pub fn run_tune_worker_subprocess() -> i32 {
                 power_cnt += 1;
             }
         }
-        if Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(250));
     }
 
+    // 3. Verify collected GPU hits against CPU `pow_ref` (`verify_candidate`) off the hot loop.
+    let mut pow_ref_errors: u64 = 0;
+    if !collected_hits.is_empty() {
+        let bench_job = ActiveJob {
+            job_generation: 2,
+            job_id: "tune-bench".to_string(),
+            header_76b,
+            target_be,
+            clean_jobs: true,
+            params,
+        };
+        let header_hash = compute_header_hash(&header_76b);
+        let verify_ctx = VerificationContext::OnDemand {
+            root_a: gpu_job.root_a,
+            root_b: gpu_job.root_b,
+            zero_cv_cache: &gpu_job.zero_cv_cache,
+        };
+
+        for rec in &collected_hits {
+            let a_leaf = (u64::from(rec.tile_row) * u64::from(params.k))
+                / (MERKLE_CHUNK_BYTES as u64);
+            let b_leaf = (u64::from(rec.tile_col) * u64::from(params.k))
+                / (MERKLE_CHUNK_BYTES as u64);
+            match (
+                gpu_job.open_a_merkle_proof(dev.as_ref(), a_leaf),
+                gpu_job.open_b_merkle_proof(dev.as_ref(), b_leaf),
+            ) {
+                (Ok(a_proof), Ok(b_proof)) => {
+                    let proof = PlainProof {
+                        header_hash,
+                        nonce: rec.nonce,
+                        matrix_proof: MatrixMerkleProof { a_proof, b_proof },
+                        checker_coords: vec![(rec.tile_row, rec.tile_col)],
+                        raw_tail: Vec::new(),
+                        ticket_digest: rec.ticket_digest,
+                    };
+                    if let Err(err) = verify_candidate(
+                        &bench_job,
+                        &proof,
+                        &verify_ctx,
+                        Some(&rec.sample_words),
+                    ) {
+                        eprintln!(
+                            "warning: tune pow_ref rejected hit nonce=0x{:016x} ({},{}): {err}",
+                            rec.nonce, rec.tile_row, rec.tile_col
+                        );
+                        pow_ref_errors = pow_ref_errors.saturating_add(1);
+                    }
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    eprintln!("warning: tune failed to open Merkle proof for {pci}: {e}");
+                    pow_ref_errors = pow_ref_errors.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    let _ = dev.reset_l2_persistence(active_stream);
+    gpu_job.free_all(dev.as_ref());
+    let _ = dev.free_pinned_mapped(cancel_pinned);
+    let _ = dev.destroy_stream(shadow_stream);
+    let _ = dev.destroy_stream(active_stream);
+
+    let meter_snap = meter.snapshot();
+    let elapsed_secs = measure_elapsed.as_secs_f64();
+    let hashrate_hs = if elapsed_secs > 0.0 && meter_snap.total_hashes > 0 {
+        (meter_snap.total_hashes as f64) / elapsed_secs
+    } else {
+        meter_snap.hashrate_instant_hs
+    };
+
     let meas = StepMeasurement {
-        hashrate_hs: 10_000_000.0,
+        hashrate_hs,
         power_w: (power_cnt > 0).then(|| (power_sum / f64::from(power_cnt)) as f32),
         temperature_c: (temp_cnt > 0).then(|| (temp_sum / f64::from(temp_cnt)) as f32),
-        pow_ref_errors: 0,
+        pow_ref_errors,
     };
 
     match serde_json::to_vec(&meas) {
@@ -525,4 +866,28 @@ fn build_oc_controller(
         })),
     };
     Ok(OcController::with_state_dir(backend, state_dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_trial_durations_honor_step_secs() {
+        let (settle, measure) = effective_trial_durations(20, 45, false);
+        assert_eq!(settle, Duration::from_secs(20));
+        assert_eq!(measure, Duration::from_secs(45));
+
+        let (settle2, measure2) = effective_trial_durations(5, 120, false);
+        assert_eq!(settle2, Duration::from_secs(5));
+        assert_eq!(measure2, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn fast_test_trial_durations_cap_at_2s_total() {
+        let (settle, measure) = effective_trial_durations(20, 60, true);
+        assert!(settle + measure <= Duration::from_secs(2));
+        assert_eq!(settle, Duration::from_secs(1));
+        assert_eq!(measure, Duration::from_secs(1));
+    }
 }

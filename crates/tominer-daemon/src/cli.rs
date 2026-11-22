@@ -40,7 +40,7 @@ pub enum Commands {
     /// Generate a commented, validated `config.toml` non-interactively (zero stdin prompts).
     InitConfig(InitConfigArgs),
 
-    /// Run isolated single-GPU efficiency tuning sweep (scheduled for Milestone M3).
+    /// Run isolated single-GPU stabilized efficiency tuning sweep.
     Tune(TuneArgs),
 
     /// Run hardware detection, NVML/hwmon telemetry read, 3-tier self-test, and optional bounded VRAM/challenge checks.
@@ -99,7 +99,7 @@ pub struct InitConfigArgs {
     pub force: bool,
 }
 
-/// Arguments for `tominer tune` (M3 efficiency sweep stub).
+/// Arguments for `tominer tune` isolated single-GPU efficiency sweep.
 #[derive(Debug, Clone, Args)]
 pub struct TuneArgs {
     /// Target GPU numeric index or PCI bus ID.

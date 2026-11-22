@@ -53,6 +53,8 @@ use tracing::{debug, error, info, warn};
 use crate::cli::{DaemonRuntimeOpts, RunArgs};
 use crate::hotkeys;
 use crate::hwmon_wiring;
+#[path = "ipc_transport.rs"]
+pub(crate) mod ipc_transport;
 use crate::list_devices::discover_devices;
 use crate::supervisor::{
     effective_clean_run_secs, effective_max_reconfigs_per_hour, effective_stale_log_secs,
@@ -1620,7 +1622,26 @@ fn spawn_slot(
         reconfig_last_ago_secs: reconfig_timestamps.last().map(|t| t.elapsed().as_secs()),
     };
 
-    let spawned = spawn_worker_process(&spec)?;
+    #[cfg(windows)]
+    let win_listener = {
+        let listener = ipc_transport::LoopbackTokenListener::bind()?;
+        std::env::set_var(
+            ipc_transport::ENV_INTERNAL_IPC_ADDR,
+            listener.addr().to_string(),
+        );
+        std::env::set_var(ipc_transport::ENV_INTERNAL_IPC_TOKEN, listener.token());
+        listener
+    };
+
+    let spawn_res = spawn_worker_process(&spec);
+
+    #[cfg(windows)]
+    {
+        std::env::remove_var(ipc_transport::ENV_INTERNAL_IPC_ADDR);
+        std::env::remove_var(ipc_transport::ENV_INTERNAL_IPC_TOKEN);
+    }
+
+    let spawned = spawn_res?;
     slot.worker_gen = worker_gen;
     slot.child = Some(spawned.child);
     slot.fault_report_path = spawned.fault_report_path;
@@ -1630,67 +1651,58 @@ fn spawn_slot(
 
     #[cfg(unix)]
     {
-        spawned.ipc.set_nonblocking(true)?;
-        let async_ipc = tokio::net::UnixStream::from_std(spawned.ipc)?;
-        let (mut read_half, mut write_half) = tokio::io::split(async_ipc);
-        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SupervisorToWorker>();
+        let async_ipc = ipc_transport::attach_unix_stream(spawned.ipc)?;
+        attach_ipc_stream_to_slot(slot, worker_gen, async_ipc, ipc_event_tx);
+    }
 
+    #[cfg(windows)]
+    {
+        let async_listener = win_listener.into_async()?;
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<SupervisorToWorker>();
         let slot_idx = slot.slot_idx;
         let ev_tx = ipc_event_tx.clone();
-        let reader_task = tokio::spawn(async move {
-            loop {
-                match read_frame_async::<_, WorkerToSupervisor>(&mut read_half).await {
-                    Ok((_, env)) => {
-                        if ev_tx
-                            .send(BrokerIpcEvent::Message {
-                                slot_idx,
-                                worker_gen,
-                                body: env.body,
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        let _ = ev_tx.send(BrokerIpcEvent::Eof {
-                            slot_idx,
-                            worker_gen,
-                        });
-                        break;
-                    }
-                }
-            }
-        });
+        let hello_ack = SupervisorToWorker::HelloAck {
+            protocol_version: tominer_core::ipc::IPC_PROTOCOL_VERSION,
+            worker_id: spec.worker_id,
+            assigned_pci: spec.assigned_pci.clone(),
+            prior_fault_count: spec.prior_fault_count,
+            prior_freeze_count: spec.prior_freeze_count,
+            vram_quarantine_required: spec.vram_quarantine_required,
+        };
 
-        let writer_task = tokio::spawn(async move {
-            while let Some(body) = cmd_rx.recv().await {
-                let flags = body.wire_flags();
-                let env = IpcEnvelope {
-                    seq: next_ipc_seq(),
-                    sent_at_ms: now_unix_ms(),
-                    body,
-                };
-                if write_frame_async(&mut write_half, &env, flags)
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
+        let task = tokio::spawn(async move {
+            let Ok(mut stream) = async_listener
+                .accept_authenticated_async(Duration::from_secs(10))
+                .await
+            else {
+                let _ = ev_tx.send(BrokerIpcEvent::Eof {
+                    slot_idx,
+                    worker_gen,
+                });
+                return;
+            };
+            let hello_env = IpcEnvelope {
+                seq: next_ipc_seq(),
+                sent_at_ms: now_unix_ms(),
+                body: hello_ack,
+            };
+            if write_frame_async(&mut stream, &hello_env, 0).await.is_err() {
+                let _ = ev_tx.send(BrokerIpcEvent::Eof {
+                    slot_idx,
+                    worker_gen,
+                });
+                return;
+            }
+            let (read_half, write_half) = tokio::io::split(stream);
+            tokio::select! {
+                _ = run_ipc_reader_loop(read_half, slot_idx, worker_gen, ev_tx) => {}
+                _ = run_ipc_writer_loop(write_half, cmd_rx) => {}
             }
         });
 
         slot.ipc_tx = Some(cmd_tx);
         slot.ipc_reader_open = true;
-        slot.ipc_tasks.push(reader_task);
-        slot.ipc_tasks.push(writer_task);
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = ipc_event_tx;
-        slot.ipc_tx = None;
-        slot.ipc_reader_open = false;
+        slot.ipc_tasks.push(task);
     }
 
     info!(
@@ -1702,6 +1714,84 @@ fn spawn_slot(
     );
 
     Ok(())
+}
+
+#[cfg(unix)]
+fn attach_ipc_stream_to_slot<S>(
+    slot: &mut ManagedSlot,
+    worker_gen: u64,
+    stream: S,
+    ipc_event_tx: &mpsc::UnboundedSender<BrokerIpcEvent>,
+) where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (read_half, write_half) = tokio::io::split(stream);
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<SupervisorToWorker>();
+
+    let slot_idx = slot.slot_idx;
+    let ev_tx = ipc_event_tx.clone();
+    let reader_task = tokio::spawn(run_ipc_reader_loop(read_half, slot_idx, worker_gen, ev_tx));
+    let writer_task = tokio::spawn(run_ipc_writer_loop(write_half, cmd_rx));
+
+    slot.ipc_tx = Some(cmd_tx);
+    slot.ipc_reader_open = true;
+    slot.ipc_tasks.push(reader_task);
+    slot.ipc_tasks.push(writer_task);
+}
+
+async fn run_ipc_reader_loop<R>(
+    mut read_half: R,
+    slot_idx: usize,
+    worker_gen: u64,
+    ev_tx: mpsc::UnboundedSender<BrokerIpcEvent>,
+) where
+    R: AsyncRead + Unpin,
+{
+    loop {
+        match read_frame_async::<_, WorkerToSupervisor>(&mut read_half).await {
+            Ok((_, env)) => {
+                if ev_tx
+                    .send(BrokerIpcEvent::Message {
+                        slot_idx,
+                        worker_gen,
+                        body: env.body,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Err(_) => {
+                let _ = ev_tx.send(BrokerIpcEvent::Eof {
+                    slot_idx,
+                    worker_gen,
+                });
+                break;
+            }
+        }
+    }
+}
+
+async fn run_ipc_writer_loop<W>(
+    mut write_half: W,
+    mut cmd_rx: mpsc::UnboundedReceiver<SupervisorToWorker>,
+) where
+    W: AsyncWrite + Unpin,
+{
+    while let Some(body) = cmd_rx.recv().await {
+        let flags = body.wire_flags();
+        let env = IpcEnvelope {
+            seq: next_ipc_seq(),
+            sent_at_ms: now_unix_ms(),
+            body,
+        };
+        if write_frame_async(&mut write_half, &env, flags)
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
 }
 
 async fn terminate_all_slots(slots: &mut [ManagedSlot], reason: ShutdownReason) {
