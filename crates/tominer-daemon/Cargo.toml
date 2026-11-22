@@ -17,6 +17,7 @@ test-harness = ["tominer-stratum/test-harness"]
 tominer-api.workspace = true
 tominer-core.workspace = true
 tominer-hal.workspace = true
+tominer-hwmon.workspace = true
 tominer-pearl.workspace = true
 tominer-stratum.workspace = true
 

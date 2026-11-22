@@ -1609,6 +1609,7 @@ dependencies = [
  "tominer-api",
  "tominer-core",
  "tominer-hal",
+ "tominer-hwmon",
  "tominer-pearl",
  "tominer-stratum",
  "toml",
@@ -1628,6 +1629,38 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tominer-core",
+ "tracing",
+]
+
+[[package]]
+name = "tominer-hwmon"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "libc",
+ "libloading",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tominer-core",
+ "toml",
+ "tracing",
+]
+
+[[package]]
+name = "tominer-oc-helper"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tominer-core",
+ "tominer-hwmon",
  "tracing",
 ]
 

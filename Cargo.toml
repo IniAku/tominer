@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/tominer-core",
     "crates/tominer-hal",
+    "crates/tominer-hwmon",
+    "crates/tominer-oc-helper",
     "crates/tominer-pearl",
     "crates/tominer-stratum",
     "crates/tominer-api",
@@ -19,6 +21,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 tominer-core = { path = "crates/tominer-core" }
 tominer-hal = { path = "crates/tominer-hal" }
+tominer-hwmon = { path = "crates/tominer-hwmon" }
 tominer-pearl = { path = "crates/tominer-pearl" }
 tominer-stratum = { path = "crates/tominer-stratum" }
 tominer-api = { path = "crates/tominer-api" }
