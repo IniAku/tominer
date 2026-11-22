@@ -406,16 +406,21 @@ pub struct RunArgs {
     /// GPU thread freeze watchdog timeout in seconds (`0` disables, else `10..=3600`, default `120`).
     #[arg(long = "watchdog-timeout", value_name = "SECS")]
     pub watchdog_timeout: Option<u64>,
+
+    /// Explicit path to a SHA-256-verified `.prlkb` kernel bundle (default: auto-discover).
+    #[arg(long = "kernel-bundle", value_name = "PATH")]
+    pub kernel_bundle: Option<PathBuf>,
 }
 
 /// Daemon-only supervision knobs extracted alongside [`ResolvedConfig`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonRuntimeOpts {
     pub ramp_up_delay_secs: u64,
     pub strict_hooks: bool,
     pub max_gpu_restarts: u32,
     pub watchdog_timeout_secs: u64,
     pub no_internal_nvml: bool,
+    pub kernel_bundle: Option<PathBuf>,
 }
 
 impl RunArgs {
@@ -534,6 +539,7 @@ impl RunArgs {
             max_gpu_restarts,
             watchdog_timeout_secs,
             no_internal_nvml: self.no_internal_nvml,
+            kernel_bundle: self.kernel_bundle.clone(),
         })
     }
 

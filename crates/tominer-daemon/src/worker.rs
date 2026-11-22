@@ -24,9 +24,12 @@ use tominer_core::types::{
     GpuLifecycleState, GpuRuntimeSnapshot, GpuSensors, PoolRuntimeSnapshot, RigRuntimeSnapshot,
     RuntimeStage, WorkerDeviceDescriptor,
 };
-use tominer_stratum::{PoolManager, PoolManagerConfig, PoolSwitchCommand};
+use tominer_stratum::{
+    ChannelChallengeSolver, PoolManager, PoolManagerConfig, PoolSwitchCommand,
+};
 
 use crate::cli::DaemonRuntimeOpts;
+use crate::gpu_runtime::start_gpu_runtime;
 use crate::list_devices::discover_devices;
 use crate::supervisor::{
     next_ipc_seq, now_unix_ms, ENV_INTERNAL_IPC_FD, ENV_INTERNAL_RECONFIG_COUNT,
@@ -271,15 +274,30 @@ async fn run_worker_async(
     rig_snap.stage = RuntimeStage::Initializing;
     let snapshot = Arc::new(ArcSwap::from_pointee(rig_snap));
 
-    // Spawn Stratum PoolManager.
+    // Spawn Stratum PoolManager with GPU challenge dispatch channel.
+    let (challenge_tx, challenge_rx) = tokio::sync::mpsc::channel(16);
+    let challenge_solver = Arc::new(ChannelChallengeSolver::new(challenge_tx));
     let pool_cfg = PoolManagerConfig::from_resolved(&cfg);
-    let (pool_handle, pool_task) = match PoolManager::spawn(pool_cfg) {
+    let (pool_handle, pool_task) = match PoolManager::spawn_with_solver(pool_cfg, challenge_solver) {
         Ok(pair) => pair,
         Err(err) => {
             tracing::error!("failed to start PoolManager: {err}");
             return EXIT_ERROR;
         }
     };
+
+    // Wire live M1 GPU compute runtime (`tominer-hal` + `tominer-pearl`) when bundle & GPU present.
+    let gpu_runtime = start_gpu_runtime(
+        &cfg,
+        daemon_opts.kernel_bundle.as_deref(),
+        handshake.assigned_pci.as_deref(),
+        daemon_opts.ramp_up_delay_secs,
+        Arc::clone(&snapshot),
+        Arc::clone(&pause_table),
+        pool_handle.clone(),
+        challenge_rx,
+        trigger_exit.clone(),
+    );
 
     // Wire Axum HTTP API if enabled.
     let (api_shutdown_tx, api_shutdown_rx) = oneshot::channel::<()>();
@@ -400,6 +418,10 @@ async fn run_worker_async(
         res = &mut exit_rx => res.unwrap_or(EXIT_OK),
         _ = tokio::signal::ctrl_c() => EXIT_OK,
     };
+
+    if let Some(rt) = gpu_runtime {
+        rt.shutdown();
+    }
 
     let drain_secs = match exit_code {
         EXIT_ALL_GPUS_RETIRED => DRAIN_ALL_RETIRED_SECS,

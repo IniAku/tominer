@@ -38,8 +38,8 @@ pub use proof::tail_patch::{
     TAIL_PATCH_BYTES,
 };
 pub use proof::{
-    CandidateHit, ProofWorker, ProofWorkerConfig, ProofWorkerEvent, DEFAULT_MAX_COMPUTE_ERRORS,
-    DEFAULT_PROOF_QUEUE_PER_GPU,
+    CandidateHit, CandidateSender, ProofWorker, ProofWorkerConfig, ProofWorkerEvent,
+    DEFAULT_MAX_COMPUTE_ERRORS, DEFAULT_PROOF_QUEUE_PER_GPU,
 };
 pub use scheduler::{
     is_gpu_paused, ramp_up_delay_for_gpu, AbortFanout, JobDispatcher, NoncePartition, StalePolicy,

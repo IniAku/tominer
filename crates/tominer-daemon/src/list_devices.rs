@@ -24,8 +24,27 @@ struct KfdNodeInfo {
     compute_units: u32,
 }
 
-/// Discovers AMD and NVIDIA GPUs via sysfs/KFD (Linux) without touching OpenCL ICDs.
+/// Discovers AMD and NVIDIA GPUs via `tominer_hal::GpuInventory` (zero OpenCL / Mesa Rusticl),
+/// falling back cleanly to Linux sysfs/KFD enumeration when runtime libraries are absent.
 pub fn discover_devices(disable_amd: bool, disable_nvidia: bool) -> Vec<DeviceDescriptor> {
+    if let Ok(inv) = tominer_hal::GpuInventory::discover(disable_nvidia, disable_amd) {
+        if !inv.gpus.is_empty() {
+            return inv
+                .gpus
+                .into_iter()
+                .map(|g| {
+                    #[cfg(target_os = "linux")]
+                    let telem = has_hwmon_or_drm(
+                        &Path::new("/sys/bus/pci/devices").join(g.identity.pci_bdf.to_string()),
+                    );
+                    #[cfg(not(target_os = "linux"))]
+                    let telem = false;
+                    g.identity.to_device_descriptor(g.index, telem)
+                })
+                .collect();
+        }
+    }
+
     #[cfg(target_os = "linux")]
     {
         discover_linux_devices(disable_amd, disable_nvidia)

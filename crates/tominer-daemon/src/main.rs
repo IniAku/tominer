@@ -3,6 +3,7 @@
 
 mod broker;
 mod cli;
+mod gpu_runtime;
 mod init_config;
 mod list_devices;
 mod supervisor;

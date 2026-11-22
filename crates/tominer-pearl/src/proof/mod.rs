@@ -89,6 +89,9 @@ pub enum ProofWorkerEvent {
     },
 }
 
+/// Non-blocking candidate sender type passed from `ProofWorker::sender()` to GPU threads.
+pub type CandidateSender = Sender<CandidateHit>;
+
 /// Handle to the dedicated `tominer-proof-wrk` OS thread.
 pub struct ProofWorker {
     tx: Option<Sender<CandidateHit>>,
