@@ -56,9 +56,11 @@ void prl_gemm_rdna2_dot4_slice(
 ) {
     constexpr uint32_t K_CHUNK_BYTES = 64u;
     constexpr uint32_t K_CHUNK_WORDS = 16u;  // 64 bytes / 4 = 16 packed i8x4 words
+    constexpr uint32_t K_CHUNK_VECS4 = 4u;   // 64 bytes / 16 = 4 uint4 vectors
+    constexpr uint32_t MAX_AB_ROWS   = 257u; // max(tile_h + tile_w) for tile_h * tile_w <= 256
 
     uint32_t tile_cells = tile_h * tile_w;
-    if (tile_cells == 0u || tile_cells > 256u || nonce_count == 0u) {
+    if (tile_cells == 0u || tile_cells > 256u || (tile_h + tile_w) > MAX_AB_ROWS || nonce_count == 0u) {
         return;
     }
 
@@ -68,10 +70,13 @@ void prl_gemm_rdna2_dot4_slice(
         return;
     }
 
-    __shared__ int32_t  s_a[256 * K_CHUNK_WORDS];
-    __shared__ int32_t  s_b[256 * K_CHUNK_WORDS];
-    __shared__ int32_t  s_c_tile[256];
-    __shared__ int32_t  s_c_partial[128];
+    // Compact unified static LDS (~16.2 KiB total, 0 B dynamic LDS):
+    // overlays A+B staging buffer with disjoint post-K-loop reduction and nonce-tile buffers.
+    __shared__ alignas(16) union {
+        int32_t ab[MAX_AB_ROWS * K_CHUNK_WORDS];
+        int32_t c_partial[128];
+        int32_t c_tile[256];
+    } s_mem;
     __shared__ uint32_t s_k_job[8];
     __shared__ uint32_t s_nu[8];
     __shared__ uint8_t  s_root_a[32];
@@ -102,8 +107,12 @@ void prl_gemm_rdna2_dot4_slice(
     uint32_t tc = cell_idx - tr * tile_w;
 
     int32_t acc = 0;
-    uint32_t a_words_total = tile_h * K_CHUNK_WORDS;
-    uint32_t b_words_total = tile_w * K_CHUNK_WORDS;
+    uint32_t a_vecs_total = tile_h * K_CHUNK_VECS4;
+    uint32_t b_vecs_total = tile_w * K_CHUNK_VECS4;
+    uint32_t ab_vecs_total = a_vecs_total + b_vecs_total;
+    int32_t* s_a = &s_mem.ab[0];
+    int32_t* s_b = &s_mem.ab[tile_h * K_CHUNK_WORDS];
+    uint4*   s_ab_v4 = reinterpret_cast<uint4*>(s_mem.ab);
 
     for (uint32_t k_base = 0u; k_base < k; k_base += K_CHUNK_BYTES) {
         // Cooperative cancellation check every 256 K-steps.
@@ -118,40 +127,51 @@ void prl_gemm_rdna2_dot4_slice(
             }
         }
 
-        // Cooperatively stage A[row_base..row_base+tile_h, k_base..k_base+64] into LDS.
-        for (uint32_t idx = tid; idx < a_words_total; idx += blockDim.x) {
-            uint32_t r = idx >> 4;
-            uint32_t w = idx & 15u;
-            const int32_t* a_row_i32 = reinterpret_cast<const int32_t*>(
-                a_mat + static_cast<uint64_t>(row_base + r) * static_cast<uint64_t>(k) + k_base
-            );
-            s_a[idx] = a_row_i32[w];
-        }
-
-        // Cooperatively stage B_T[col_base..col_base+tile_w, k_base..k_base+64] into LDS.
-        for (uint32_t idx = tid; idx < b_words_total; idx += blockDim.x) {
-            uint32_t c = idx >> 4;
-            uint32_t w = idx & 15u;
-            const int32_t* b_row_i32 = reinterpret_cast<const int32_t*>(
-                b_t_mat + static_cast<uint64_t>(col_base + c) * static_cast<uint64_t>(k) + k_base
-            );
-            s_b[idx] = b_row_i32[w];
+        // Cooperatively stage A and B_T into unified LDS using 128-bit packed `uint4` loads
+        // (rows are 16-byte aligned because k % 128 == 0 and K_CHUNK_BYTES == 64).
+        for (uint32_t idx = tid; idx < ab_vecs_total; idx += blockDim.x) {
+            if (idx < a_vecs_total) {
+                uint32_t r = idx >> 2;
+                uint32_t v = idx & 3u;
+                const uint4* a_row_v4 = reinterpret_cast<const uint4*>(
+                    a_mat + static_cast<uint64_t>(row_base + r) * static_cast<uint64_t>(k) + k_base
+                );
+                s_ab_v4[idx] = a_row_v4[v];
+            } else {
+                uint32_t b_idx = idx - a_vecs_total;
+                uint32_t c = b_idx >> 2;
+                uint32_t v = b_idx & 3u;
+                const uint4* b_row_v4 = reinterpret_cast<const uint4*>(
+                    b_t_mat + static_cast<uint64_t>(col_base + c) * static_cast<uint64_t>(k) + k_base
+                );
+                s_ab_v4[idx] = b_row_v4[v];
+            }
         }
         __syncthreads();
 
         if (tid < active_threads) {
-            const int32_t* a_ptr = &s_a[tr * K_CHUNK_WORDS];
-            const int32_t* b_ptr = &s_b[tc * K_CHUNK_WORDS];
+            const uint4* a_ptr_v4 = reinterpret_cast<const uint4*>(&s_a[tr * K_CHUNK_WORDS]);
+            const uint4* b_ptr_v4 = reinterpret_cast<const uint4*>(&s_b[tc * K_CHUNK_WORDS]);
             if (split_k) {
-                uint32_t w_start = k_half * 8u;
+                uint32_t v_start = k_half * 2u;
                 #pragma unroll
-                for (uint32_t w = 0u; w < 8u; ++w) {
-                    acc = prl_sdot4_nowrap(a_ptr[w_start + w], b_ptr[w_start + w], acc);
+                for (uint32_t v = 0u; v < 2u; ++v) {
+                    uint4 av = a_ptr_v4[v_start + v];
+                    uint4 bv = b_ptr_v4[v_start + v];
+                    acc = prl_sdot4_nowrap(static_cast<int32_t>(av.x), static_cast<int32_t>(bv.x), acc);
+                    acc = prl_sdot4_nowrap(static_cast<int32_t>(av.y), static_cast<int32_t>(bv.y), acc);
+                    acc = prl_sdot4_nowrap(static_cast<int32_t>(av.z), static_cast<int32_t>(bv.z), acc);
+                    acc = prl_sdot4_nowrap(static_cast<int32_t>(av.w), static_cast<int32_t>(bv.w), acc);
                 }
             } else {
                 #pragma unroll
-                for (uint32_t w = 0u; w < K_CHUNK_WORDS; ++w) {
-                    acc = prl_sdot4_nowrap(a_ptr[w], b_ptr[w], acc);
+                for (uint32_t v = 0u; v < K_CHUNK_VECS4; ++v) {
+                    uint4 av = a_ptr_v4[v];
+                    uint4 bv = b_ptr_v4[v];
+                    acc = prl_sdot4_nowrap(static_cast<int32_t>(av.x), static_cast<int32_t>(bv.x), acc);
+                    acc = prl_sdot4_nowrap(static_cast<int32_t>(av.y), static_cast<int32_t>(bv.y), acc);
+                    acc = prl_sdot4_nowrap(static_cast<int32_t>(av.z), static_cast<int32_t>(bv.z), acc);
+                    acc = prl_sdot4_nowrap(static_cast<int32_t>(av.w), static_cast<int32_t>(bv.w), acc);
                 }
             }
         }
@@ -161,14 +181,15 @@ void prl_gemm_rdna2_dot4_slice(
     // Merge 2-way K-split partial accumulators with exact wrapping 32-bit addition.
     if (split_k) {
         if (tid >= tile_cells && tid < active_threads) {
-            s_c_partial[tid - tile_cells] = acc;
+            s_mem.c_partial[tid - tile_cells] = acc;
         }
         __syncthreads();
         if (tid < tile_cells) {
             acc = static_cast<int32_t>(
-                static_cast<uint32_t>(acc) + static_cast<uint32_t>(s_c_partial[tid])
+                static_cast<uint32_t>(acc) + static_cast<uint32_t>(s_mem.c_partial[tid])
             );
         }
+        __syncthreads();
     }
 
     uint64_t blk_nonce_base = nonce_base
@@ -194,7 +215,7 @@ void prl_gemm_rdna2_dot4_slice(
 
         if (tid < tile_cells) {
             int32_t noise = pearl_noise32(s_nu, row_base + tr, col_base + tc);
-            s_c_tile[tid] = static_cast<int32_t>(
+            s_mem.c_tile[tid] = static_cast<int32_t>(
                 static_cast<uint32_t>(acc) + static_cast<uint32_t>(noise)
             );
         }
@@ -204,7 +225,7 @@ void prl_gemm_rdna2_dot4_slice(
             uint8_t c_tile_hash[32];
             blake3_keyed_hash_multi(
                 s_k_job,
-                reinterpret_cast<const uint8_t*>(s_c_tile),
+                reinterpret_cast<const uint8_t*>(s_mem.c_tile),
                 tile_cells * 4u,
                 c_tile_hash
             );
@@ -241,7 +262,7 @@ void prl_gemm_rdna2_dot4_slice(
                     }
                     #pragma unroll
                     for (uint32_t i = 0u; i < 8u; ++i) {
-                        rec.sample_words[i] = (i < tile_cells) ? s_c_tile[i] : 0;
+                        rec.sample_words[i] = (i < tile_cells) ? s_mem.c_tile[i] : 0;
                     }
                     rec.job_gen = job_gen;
                     rec._pad = 0ull;

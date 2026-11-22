@@ -95,6 +95,85 @@ __device__ __forceinline__ void cp_async_wait_group() {
 #endif
 }
 
+// Cooperatively stage A[row_base..+tile_h, k_base..+64] and B_T[col_base..+tile_w, k_base..+64]
+// into a contiguous 16-byte-aligned unified SMEM stage via `cp.async.cg.shared.global` (16 B).
+__device__ __forceinline__ void stage_ab_cp_async(
+    int32_t*       stage_ab,
+    const int8_t*  a_mat,
+    const int8_t*  b_t_mat,
+    uint32_t       row_base,
+    uint32_t       col_base,
+    uint32_t       k,
+    uint32_t       k_base,
+    uint32_t       a_vecs_total,
+    uint32_t       ab_vecs_total,
+    uint32_t       tid,
+    uint32_t       block_threads
+) {
+    for (uint32_t idx = tid; idx < ab_vecs_total; idx += block_threads) {
+        if (idx < a_vecs_total) {
+            uint32_t r = idx >> 2;
+            uint32_t v = idx & 3u;
+            const int8_t* src = a_mat
+                + static_cast<uint64_t>(row_base + r) * static_cast<uint64_t>(k)
+                + k_base + (v << 4);
+            cp_async_cg_16b(&stage_ab[idx << 2], src);
+        } else {
+            uint32_t b_idx = idx - a_vecs_total;
+            uint32_t c = b_idx >> 2;
+            uint32_t v = b_idx & 3u;
+            const int8_t* src = b_t_mat
+                + static_cast<uint64_t>(col_base + c) * static_cast<uint64_t>(k)
+                + k_base + (v << 4);
+            cp_async_cg_16b(&stage_ab[idx << 2], src);
+        }
+    }
+    cp_async_commit();
+}
+
+// Synchronous 128-bit vectorized `uint4` staging fallback when `UseCpAsync == false`.
+__device__ __forceinline__ void stage_ab_sync_v4(
+    int32_t*       stage_ab,
+    const int8_t*  a_mat,
+    const int8_t*  b_t_mat,
+    uint32_t       row_base,
+    uint32_t       col_base,
+    uint32_t       k,
+    uint32_t       k_base,
+    uint32_t       a_vecs_total,
+    uint32_t       ab_vecs_total,
+    uint32_t       tid,
+    uint32_t       block_threads
+) {
+    uint4* dst_base = reinterpret_cast<uint4*>(stage_ab);
+    for (uint32_t idx = tid; idx < ab_vecs_total; idx += block_threads) {
+        const uint4* src_v4;
+        if (idx < a_vecs_total) {
+            uint32_t r = idx >> 2;
+            uint32_t v = idx & 3u;
+            src_v4 = reinterpret_cast<const uint4*>(
+                a_mat + static_cast<uint64_t>(row_base + r) * static_cast<uint64_t>(k) + k_base
+            ) + v;
+        } else {
+            uint32_t b_idx = idx - a_vecs_total;
+            uint32_t c = b_idx >> 2;
+            uint32_t v = b_idx & 3u;
+            src_v4 = reinterpret_cast<const uint4*>(
+                b_t_mat + static_cast<uint64_t>(col_base + c) * static_cast<uint64_t>(k) + k_base
+            ) + v;
+        }
+        uint32_t x = src_v4->x;
+        uint32_t y = src_v4->y;
+        uint32_t z = src_v4->z;
+        uint32_t w = src_v4->w;
+        uint4* dst_v4 = &dst_base[idx];
+        dst_v4->x = x;
+        dst_v4->y = y;
+        dst_v4->z = z;
+        dst_v4->w = w;
+    }
+}
+
 // Shared core for m16n8k32 Tensor Core NoisyGEMM slice execution (`sm_80`..`sm_120` + PTX).
 // Parameterized on `UseCpAsync` and `LowMemClockHint` (for `-DPRL_MEM405=1` / `-DPRL_L2_PERSIST=1`).
 template <bool UseCpAsync, bool LowMemClockHint>
@@ -125,9 +204,12 @@ __device__ __forceinline__ void gemm_m16n8k32_slice_impl(
     constexpr uint32_t K_CHUNK_BYTES = 64u;
     constexpr uint32_t K_CHUNK_WORDS = 16u;  // 64 B / 4 = 16 i32 words (2 x K=32 MMA steps)
     constexpr uint32_t K_CHUNK_VECS4 = 4u;   // 64 B / 16 = 4 uint4 vectors
+    constexpr uint32_t MAX_AB_ROWS   = 257u; // max(tile_h + tile_w) for tile_h * tile_w <= 256
+    constexpr uint32_t DBUF_MAX_ROWS = 128u; // 2 stages * 128 * 64 B = 16,384 B <= 16,448 B
 
     uint32_t tile_cells = tile_h * tile_w;
-    if (tile_cells == 0u || tile_cells > 256u || nonce_count == 0u) {
+    uint32_t ab_rows = tile_h + tile_w;
+    if (tile_cells == 0u || tile_cells > 256u || ab_rows > MAX_AB_ROWS || nonce_count == 0u) {
         return;
     }
 
@@ -137,11 +219,15 @@ __device__ __forceinline__ void gemm_m16n8k32_slice_impl(
         return;
     }
 
-    // Total static shared memory: 16 KiB + 16 KiB + 2 KiB + 1 KiB + scalars ~= 35.2 KiB (< 48 KiB).
-    __shared__ __align__(16) int32_t s_a[256 * K_CHUNK_WORDS];
-    __shared__ __align__(16) int32_t s_b[256 * K_CHUNK_WORDS];
-    __shared__ int32_t  s_c_partial[2 * 256];
-    __shared__ int32_t  s_c_tile[256];
+    // Compact unified static SMEM (~16.2 KiB total, 0 B dynamic SMEM):
+    // holds either 2 async double-buffer stages (when tile_h + tile_w <= 128: <= 16 KiB)
+    // or 1 single stage (when tile_h + tile_w <= 257: <= 16.06 KiB), overlaid with
+    // disjoint post-K-loop reduction and nonce-tile buffers.
+    __shared__ __align__(16) union {
+        int32_t ab[MAX_AB_ROWS * K_CHUNK_WORDS];
+        int32_t c_partial[2 * 256];
+        int32_t c_tile[256];
+    } s_mem;
     __shared__ uint32_t s_k_job[8];
     __shared__ uint32_t s_nu[8];
     __shared__ uint8_t  s_root_a[32];
@@ -180,9 +266,9 @@ __device__ __forceinline__ void gemm_m16n8k32_slice_impl(
     }
 
     uint32_t a_vecs_total = tile_h * K_CHUNK_VECS4;
-    uint32_t b_vecs_total = tile_w * K_CHUNK_VECS4;
-    uint32_t a_words_total = tile_h * K_CHUNK_WORDS;
-    uint32_t b_words_total = tile_w * K_CHUNK_WORDS;
+    uint32_t ab_vecs_total = ab_rows * K_CHUNK_VECS4;
+    uint32_t a_stage_words = tile_h * K_CHUNK_WORDS;
+    uint32_t stage_words = ab_rows * K_CHUNK_WORDS;
 
     bool single_subtile_per_warp = (num_subtiles <= 8u);
     uint32_t my_subtile = single_subtile_per_warp ? (warp_id / k_splits) : warp_id;
@@ -204,70 +290,139 @@ __device__ __forceinline__ void gemm_m16n8k32_slice_impl(
 
         int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
 
-        for (uint32_t k_base = 0u; k_base < k; k_base += K_CHUNK_BYTES) {
-            if ((k_base & CANCEL_K_MASK) == 0u && cancel_epoch_ptr != nullptr) {
-                if (tid == 0u) {
-                    uint32_t cur_epoch = pearl::ld_global_cv_u32(cancel_epoch_ptr);
-                    s_cancelled = (cur_epoch != expected_epoch) ? 1u : 0u;
+        if constexpr (UseCpAsync) {
+            if (ab_rows <= DBUF_MAX_ROWS) {
+                // 2-stage double-buffered cp.async K-loop pipelining (`cp_async_wait_group<1>()` overlap).
+                // Covers 16x16, 8x16, 8x32, 2x64 within <= 16.5 KiB total static SMEM.
+                uint32_t num_chunks = k >> 6;
+                if (num_chunks > 0u) {
+                    stage_ab_cp_async(
+                        &s_mem.ab[0], a_mat, b_t_mat, row_base, col_base, k, 0u,
+                        a_vecs_total, ab_vecs_total, tid, blockDim.x
+                    );
+
+                    uint32_t cur_stage = 0u;
+                    for (uint32_t chunk = 0u; chunk < num_chunks; ++chunk) {
+                        uint32_t next_chunk = chunk + 1u;
+                        uint32_t next_stage = cur_stage ^ 1u;
+
+                        if (next_chunk < num_chunks) {
+                            stage_ab_cp_async(
+                                &s_mem.ab[next_stage * stage_words], a_mat, b_t_mat,
+                                row_base, col_base, k, next_chunk << 6,
+                                a_vecs_total, ab_vecs_total, tid, blockDim.x
+                            );
+                            cp_async_wait_group<1>();
+                        } else {
+                            cp_async_wait_group<0>();
+                        }
+                        __syncthreads();
+
+                        if (((chunk << 6) & CANCEL_K_MASK) == 0u && cancel_epoch_ptr != nullptr) {
+                            if (tid == 0u) {
+                                uint32_t cur_epoch = pearl::ld_global_cv_u32(cancel_epoch_ptr);
+                                s_cancelled = (cur_epoch != expected_epoch) ? 1u : 0u;
+                            }
+                            __syncthreads();
+                            if (s_cancelled != 0u) {
+                                cp_async_wait_group<0>();
+                                __syncthreads();
+                                return;
+                            }
+                        }
+
+                        if (warp_id < active_warps) {
+                            const int32_t* st_a = &s_mem.ab[cur_stage * stage_words];
+                            const int32_t* st_b = st_a + a_stage_words;
+                            for (uint32_t ks = 0u; ks < ks_step_count; ++ks) {
+                                uint32_t k_w = (ks_begin + ks) << 3;
+                                uint32_t a0 = (r0 < tile_h) ? static_cast<uint32_t>(st_a[r0 * K_CHUNK_WORDS + k_w + tid_in_g]) : 0u;
+                                uint32_t a1 = (r1 < tile_h) ? static_cast<uint32_t>(st_a[r1 * K_CHUNK_WORDS + k_w + tid_in_g]) : 0u;
+                                uint32_t a2 = (r0 < tile_h) ? static_cast<uint32_t>(st_a[r0 * K_CHUNK_WORDS + k_w + 4u + tid_in_g]) : 0u;
+                                uint32_t a3 = (r1 < tile_h) ? static_cast<uint32_t>(st_a[r1 * K_CHUNK_WORDS + k_w + 4u + tid_in_g]) : 0u;
+                                uint32_t b0 = (b_col < tile_w) ? static_cast<uint32_t>(st_b[b_col * K_CHUNK_WORDS + k_w + tid_in_g]) : 0u;
+                                uint32_t b1 = (b_col < tile_w) ? static_cast<uint32_t>(st_b[b_col * K_CHUNK_WORDS + k_w + 4u + tid_in_g]) : 0u;
+                                mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, d0, d1, d2, d3);
+                            }
+                        }
+                        __syncthreads();
+                        cur_stage = next_stage;
+                    }
+                }
+            } else {
+                // Safe single-stage cp.async path for skinny tiles (tile_h + tile_w > 128).
+                const int32_t* st_a = &s_mem.ab[0];
+                const int32_t* st_b = st_a + a_stage_words;
+                for (uint32_t k_base = 0u; k_base < k; k_base += K_CHUNK_BYTES) {
+                    if ((k_base & CANCEL_K_MASK) == 0u && cancel_epoch_ptr != nullptr) {
+                        if (tid == 0u) {
+                            uint32_t cur_epoch = pearl::ld_global_cv_u32(cancel_epoch_ptr);
+                            s_cancelled = (cur_epoch != expected_epoch) ? 1u : 0u;
+                        }
+                        __syncthreads();
+                        if (s_cancelled != 0u) {
+                            return;
+                        }
+                    }
+
+                    stage_ab_cp_async(
+                        &s_mem.ab[0], a_mat, b_t_mat, row_base, col_base, k, k_base,
+                        a_vecs_total, ab_vecs_total, tid, blockDim.x
+                    );
+                    cp_async_wait_group<0>();
+                    __syncthreads();
+
+                    if (warp_id < active_warps) {
+                        for (uint32_t ks = 0u; ks < ks_step_count; ++ks) {
+                            uint32_t k_w = (ks_begin + ks) << 3;
+                            uint32_t a0 = (r0 < tile_h) ? static_cast<uint32_t>(st_a[r0 * K_CHUNK_WORDS + k_w + tid_in_g]) : 0u;
+                            uint32_t a1 = (r1 < tile_h) ? static_cast<uint32_t>(st_a[r1 * K_CHUNK_WORDS + k_w + tid_in_g]) : 0u;
+                            uint32_t a2 = (r0 < tile_h) ? static_cast<uint32_t>(st_a[r0 * K_CHUNK_WORDS + k_w + 4u + tid_in_g]) : 0u;
+                            uint32_t a3 = (r1 < tile_h) ? static_cast<uint32_t>(st_a[r1 * K_CHUNK_WORDS + k_w + 4u + tid_in_g]) : 0u;
+                            uint32_t b0 = (b_col < tile_w) ? static_cast<uint32_t>(st_b[b_col * K_CHUNK_WORDS + k_w + tid_in_g]) : 0u;
+                            uint32_t b1 = (b_col < tile_w) ? static_cast<uint32_t>(st_b[b_col * K_CHUNK_WORDS + k_w + 4u + tid_in_g]) : 0u;
+                            mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, d0, d1, d2, d3);
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+        } else {
+            // Synchronous vectorized uint4 staging path.
+            const int32_t* st_a = &s_mem.ab[0];
+            const int32_t* st_b = st_a + a_stage_words;
+            for (uint32_t k_base = 0u; k_base < k; k_base += K_CHUNK_BYTES) {
+                if ((k_base & CANCEL_K_MASK) == 0u && cancel_epoch_ptr != nullptr) {
+                    if (tid == 0u) {
+                        uint32_t cur_epoch = pearl::ld_global_cv_u32(cancel_epoch_ptr);
+                        s_cancelled = (cur_epoch != expected_epoch) ? 1u : 0u;
+                    }
+                    __syncthreads();
+                    if (s_cancelled != 0u) {
+                        return;
+                    }
+                }
+
+                stage_ab_sync_v4(
+                    &s_mem.ab[0], a_mat, b_t_mat, row_base, col_base, k, k_base,
+                    a_vecs_total, ab_vecs_total, tid, blockDim.x
+                );
+                __syncthreads();
+
+                if (warp_id < active_warps) {
+                    for (uint32_t ks = 0u; ks < ks_step_count; ++ks) {
+                        uint32_t k_w = (ks_begin + ks) << 3;
+                        uint32_t a0 = (r0 < tile_h) ? static_cast<uint32_t>(st_a[r0 * K_CHUNK_WORDS + k_w + tid_in_g]) : 0u;
+                        uint32_t a1 = (r1 < tile_h) ? static_cast<uint32_t>(st_a[r1 * K_CHUNK_WORDS + k_w + tid_in_g]) : 0u;
+                        uint32_t a2 = (r0 < tile_h) ? static_cast<uint32_t>(st_a[r0 * K_CHUNK_WORDS + k_w + 4u + tid_in_g]) : 0u;
+                        uint32_t a3 = (r1 < tile_h) ? static_cast<uint32_t>(st_a[r1 * K_CHUNK_WORDS + k_w + 4u + tid_in_g]) : 0u;
+                        uint32_t b0 = (b_col < tile_w) ? static_cast<uint32_t>(st_b[b_col * K_CHUNK_WORDS + k_w + tid_in_g]) : 0u;
+                        uint32_t b1 = (b_col < tile_w) ? static_cast<uint32_t>(st_b[b_col * K_CHUNK_WORDS + k_w + 4u + tid_in_g]) : 0u;
+                        mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, d0, d1, d2, d3);
+                    }
                 }
                 __syncthreads();
-                if (s_cancelled != 0u) {
-                    return;
-                }
             }
-
-            if (UseCpAsync) {
-                for (uint32_t idx = tid; idx < a_vecs_total; idx += blockDim.x) {
-                    uint32_t r = idx >> 2;
-                    uint32_t v = idx & 3u;
-                    const int8_t* src = a_mat
-                        + static_cast<uint64_t>(row_base + r) * static_cast<uint64_t>(k)
-                        + k_base + (v << 4);
-                    cp_async_cg_16b(&s_a[r * K_CHUNK_WORDS + (v << 2)], src);
-                }
-                for (uint32_t idx = tid; idx < b_vecs_total; idx += blockDim.x) {
-                    uint32_t c = idx >> 2;
-                    uint32_t v = idx & 3u;
-                    const int8_t* src = b_t_mat
-                        + static_cast<uint64_t>(col_base + c) * static_cast<uint64_t>(k)
-                        + k_base + (v << 4);
-                    cp_async_cg_16b(&s_b[c * K_CHUNK_WORDS + (v << 2)], src);
-                }
-                cp_async_commit();
-                cp_async_wait_group<0>();
-            } else {
-                for (uint32_t idx = tid; idx < a_words_total; idx += blockDim.x) {
-                    uint32_t r = idx >> 4;
-                    uint32_t w = idx & 15u;
-                    const int32_t* a_row_i32 = reinterpret_cast<const int32_t*>(
-                        a_mat + static_cast<uint64_t>(row_base + r) * static_cast<uint64_t>(k) + k_base
-                    );
-                    s_a[idx] = a_row_i32[w];
-                }
-                for (uint32_t idx = tid; idx < b_words_total; idx += blockDim.x) {
-                    uint32_t c = idx >> 4;
-                    uint32_t w = idx & 15u;
-                    const int32_t* b_row_i32 = reinterpret_cast<const int32_t*>(
-                        b_t_mat + static_cast<uint64_t>(col_base + c) * static_cast<uint64_t>(k) + k_base
-                    );
-                    s_b[idx] = b_row_i32[w];
-                }
-            }
-            __syncthreads();
-
-            if (warp_id < active_warps) {
-                for (uint32_t ks = 0u; ks < ks_step_count; ++ks) {
-                    uint32_t k_w = (ks_begin + ks) << 3;
-                    uint32_t a0 = (r0 < tile_h) ? static_cast<uint32_t>(s_a[r0 * K_CHUNK_WORDS + k_w + tid_in_g]) : 0u;
-                    uint32_t a1 = (r1 < tile_h) ? static_cast<uint32_t>(s_a[r1 * K_CHUNK_WORDS + k_w + tid_in_g]) : 0u;
-                    uint32_t a2 = (r0 < tile_h) ? static_cast<uint32_t>(s_a[r0 * K_CHUNK_WORDS + k_w + 4u + tid_in_g]) : 0u;
-                    uint32_t a3 = (r1 < tile_h) ? static_cast<uint32_t>(s_a[r1 * K_CHUNK_WORDS + k_w + 4u + tid_in_g]) : 0u;
-                    uint32_t b0 = (b_col < tile_w) ? static_cast<uint32_t>(s_b[b_col * K_CHUNK_WORDS + k_w + tid_in_g]) : 0u;
-                    uint32_t b1 = (b_col < tile_w) ? static_cast<uint32_t>(s_b[b_col * K_CHUNK_WORDS + k_w + 4u + tid_in_g]) : 0u;
-                    mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, d0, d1, d2, d3);
-                }
-            }
-            __syncthreads();
         }
 
         if (warp_id < active_warps) {
@@ -275,17 +430,17 @@ __device__ __forceinline__ void gemm_m16n8k32_slice_impl(
             uint32_t out_c0 = sub_c + (tid_in_g << 1);
             uint32_t out_c1 = out_c0 + 1u;
             if (r0 < tile_h) {
-                if (out_c0 < tile_w) s_c_partial[split_off + r0 * tile_w + out_c0] = d0;
-                if (out_c1 < tile_w) s_c_partial[split_off + r0 * tile_w + out_c1] = d1;
+                if (out_c0 < tile_w) s_mem.c_partial[split_off + r0 * tile_w + out_c0] = d0;
+                if (out_c1 < tile_w) s_mem.c_partial[split_off + r0 * tile_w + out_c1] = d1;
             }
             if (r1 < tile_h) {
-                if (out_c0 < tile_w) s_c_partial[split_off + r1 * tile_w + out_c0] = d2;
-                if (out_c1 < tile_w) s_c_partial[split_off + r1 * tile_w + out_c1] = d3;
+                if (out_c0 < tile_w) s_mem.c_partial[split_off + r1 * tile_w + out_c0] = d2;
+                if (out_c1 < tile_w) s_mem.c_partial[split_off + r1 * tile_w + out_c1] = d3;
             }
         }
         __syncthreads();
     } else {
-        // Fallback for skinny tiles requiring > 8 16x8 subtiles (e.g. 1x256).
+        // Fallback for skinny tiles requiring > 8 16x8 subtiles (e.g. 1x256, 256x1).
         for (uint32_t st = warp_id; st < num_subtiles; st += 8u) {
             uint32_t sub_m = st / n_tiles;
             uint32_t sub_n = st - sub_m * n_tiles;
@@ -328,12 +483,12 @@ __device__ __forceinline__ void gemm_m16n8k32_slice_impl(
             uint32_t out_c0 = sub_c + (tid_in_g << 1);
             uint32_t out_c1 = out_c0 + 1u;
             if (r0 < tile_h) {
-                if (out_c0 < tile_w) s_c_partial[r0 * tile_w + out_c0] = d0;
-                if (out_c1 < tile_w) s_c_partial[r0 * tile_w + out_c1] = d1;
+                if (out_c0 < tile_w) s_mem.c_partial[r0 * tile_w + out_c0] = d0;
+                if (out_c1 < tile_w) s_mem.c_partial[r0 * tile_w + out_c1] = d1;
             }
             if (r1 < tile_h) {
-                if (out_c0 < tile_w) s_c_partial[r1 * tile_w + out_c0] = d2;
-                if (out_c1 < tile_w) s_c_partial[r1 * tile_w + out_c1] = d3;
+                if (out_c0 < tile_w) s_mem.c_partial[r1 * tile_w + out_c0] = d2;
+                if (out_c1 < tile_w) s_mem.c_partial[r1 * tile_w + out_c1] = d3;
             }
         }
         __syncthreads();
@@ -346,12 +501,13 @@ __device__ __forceinline__ void gemm_m16n8k32_slice_impl(
         uint32_t sum_u = 0u;
         uint32_t splits = single_subtile_per_warp ? k_splits : 1u;
         for (uint32_t sp = 0u; sp < splits; ++sp) {
-            sum_u += static_cast<uint32_t>(s_c_partial[sp * 256u + tid]);
+            sum_u += static_cast<uint32_t>(s_mem.c_partial[sp * 256u + tid]);
         }
         cell_acc = static_cast<int32_t>(sum_u);
         tr = tid / tile_w;
         tc = tid - tr * tile_w;
     }
+    __syncthreads();
 
     uint64_t blk_nonce_base = nonce_base
         + static_cast<uint64_t>(blockIdx.z) * static_cast<uint64_t>(nonce_count);
@@ -362,7 +518,7 @@ __device__ __forceinline__ void gemm_m16n8k32_slice_impl(
         m, n, k, rank, blk_nonce_base, nonce_count, job_gen,
         cancel_epoch_ptr, expected_epoch,
         hit_ring, hit_count_ptr, hit_ring_cap,
-        s_nu, s_c_tile, s_cancelled
+        s_nu, s_mem.c_tile, s_cancelled
     );
 }
 

@@ -59,9 +59,11 @@ void prl_gemm_rdna34_wmma_slice(
 ) {
     constexpr uint32_t K_CHUNK_BYTES = 64u;
     constexpr uint32_t K_CHUNK_WORDS = 16u;  // 64 bytes / 4 = 16 packed i8x4 words (4 WMMA K=16 steps)
+    constexpr uint32_t K_CHUNK_VECS4 = 4u;   // 64 bytes / 16 = 4 uint4 vectors
+    constexpr uint32_t MAX_AB_ROWS   = 257u; // max(tile_h + tile_w) for tile_h * tile_w <= 256
 
     uint32_t tile_cells = tile_h * tile_w;
-    if (tile_cells == 0u || tile_cells > 256u || nonce_count == 0u) {
+    if (tile_cells == 0u || tile_cells > 256u || (tile_h + tile_w) > MAX_AB_ROWS || nonce_count == 0u) {
         return;
     }
 
@@ -71,10 +73,13 @@ void prl_gemm_rdna34_wmma_slice(
         return;
     }
 
-    __shared__ int32_t  s_a[256 * K_CHUNK_WORDS];
-    __shared__ int32_t  s_b[256 * K_CHUNK_WORDS];
-    __shared__ int32_t  s_c_partial[4 * 256];
-    __shared__ int32_t  s_c_tile[256];
+    // Compact unified static LDS (~16.2 KiB total, 0 B dynamic LDS):
+    // overlays A+B staging buffer with disjoint post-K-loop reduction and nonce-tile buffers.
+    __shared__ alignas(16) union {
+        int32_t ab[MAX_AB_ROWS * K_CHUNK_WORDS];
+        int32_t c_partial[4 * 256];
+        int32_t c_tile[256];
+    } s_mem;
     __shared__ uint32_t s_k_job[8];
     __shared__ uint32_t s_nu[8];
     __shared__ uint8_t  s_root_a[32];
@@ -112,8 +117,12 @@ void prl_gemm_rdna34_wmma_slice(
         active_waves = 8u;
     }
 
-    uint32_t a_words_total = tile_h * K_CHUNK_WORDS;
-    uint32_t b_words_total = tile_w * K_CHUNK_WORDS;
+    uint32_t a_vecs_total = tile_h * K_CHUNK_VECS4;
+    uint32_t b_vecs_total = tile_w * K_CHUNK_VECS4;
+    uint32_t ab_vecs_total = a_vecs_total + b_vecs_total;
+    int32_t* s_a = &s_mem.ab[0];
+    int32_t* s_b = &s_mem.ab[tile_h * K_CHUNK_WORDS];
+    uint4*   s_ab_v4 = reinterpret_cast<uint4*>(s_mem.ab);
 
     // Fast path: <= 8 total (subtile, k_split) assignments fit in 8 waves without looping over subtiles.
     bool single_subtile_per_wave = (num_subtiles <= 8u);
@@ -144,24 +153,24 @@ void prl_gemm_rdna34_wmma_slice(
                 }
             }
 
-            // Cooperatively stage A[row_base..row_base+tile_h, k_base..k_base+64] into LDS.
-            for (uint32_t idx = tid; idx < a_words_total; idx += blockDim.x) {
-                uint32_t r = idx >> 4;
-                uint32_t w = idx & 15u;
-                const int32_t* a_row_i32 = reinterpret_cast<const int32_t*>(
-                    a_mat + static_cast<uint64_t>(row_base + r) * static_cast<uint64_t>(k) + k_base
-                );
-                s_a[idx] = a_row_i32[w];
-            }
-
-            // Cooperatively stage B_T[col_base..col_base+tile_w, k_base..k_base+64] into LDS.
-            for (uint32_t idx = tid; idx < b_words_total; idx += blockDim.x) {
-                uint32_t c = idx >> 4;
-                uint32_t w = idx & 15u;
-                const int32_t* b_row_i32 = reinterpret_cast<const int32_t*>(
-                    b_t_mat + static_cast<uint64_t>(col_base + c) * static_cast<uint64_t>(k) + k_base
-                );
-                s_b[idx] = b_row_i32[w];
+            // Cooperatively stage A and B_T into unified LDS using 128-bit packed `uint4` loads.
+            for (uint32_t idx = tid; idx < ab_vecs_total; idx += blockDim.x) {
+                if (idx < a_vecs_total) {
+                    uint32_t r = idx >> 2;
+                    uint32_t v = idx & 3u;
+                    const uint4* a_row_v4 = reinterpret_cast<const uint4*>(
+                        a_mat + static_cast<uint64_t>(row_base + r) * static_cast<uint64_t>(k) + k_base
+                    );
+                    s_ab_v4[idx] = a_row_v4[v];
+                } else {
+                    uint32_t b_idx = idx - a_vecs_total;
+                    uint32_t c = b_idx >> 2;
+                    uint32_t v = b_idx & 3u;
+                    const uint4* b_row_v4 = reinterpret_cast<const uint4*>(
+                        b_t_mat + static_cast<uint64_t>(col_base + c) * static_cast<uint64_t>(k) + k_base
+                    );
+                    s_ab_v4[idx] = b_row_v4[v];
+                }
             }
             __syncthreads();
 
@@ -172,15 +181,15 @@ void prl_gemm_rdna34_wmma_slice(
                     uint32_t k_half_w = k_w + (half << 1);
                     int32x2_t a_vec = {0, 0};
                     if (a_row < tile_h) {
-                        const int32_t* ap = &s_a[a_row * K_CHUNK_WORDS + k_half_w];
-                        a_vec[0] = ap[0];
-                        a_vec[1] = ap[1];
+                        a_vec = *reinterpret_cast<const int32x2_t*>(
+                            &s_a[a_row * K_CHUNK_WORDS + k_half_w]
+                        );
                     }
                     int32x2_t b_vec = {0, 0};
                     if (b_col < tile_w) {
-                        const int32_t* bp = &s_b[b_col * K_CHUNK_WORDS + k_half_w];
-                        b_vec[0] = bp[0];
-                        b_vec[1] = bp[1];
+                        b_vec = *reinterpret_cast<const int32x2_t*>(
+                            &s_b[b_col * K_CHUNK_WORDS + k_half_w]
+                        );
                     }
                     acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
                         true, a_vec, true, b_vec, acc, false
@@ -188,19 +197,15 @@ void prl_gemm_rdna34_wmma_slice(
 #else
                     int32x4_t a_vec = {0, 0, 0, 0};
                     if (a_row < tile_h) {
-                        const int32_t* ap = &s_a[a_row * K_CHUNK_WORDS + k_w];
-                        a_vec[0] = ap[0];
-                        a_vec[1] = ap[1];
-                        a_vec[2] = ap[2];
-                        a_vec[3] = ap[3];
+                        a_vec = *reinterpret_cast<const int32x4_t*>(
+                            &s_a[a_row * K_CHUNK_WORDS + k_w]
+                        );
                     }
                     int32x4_t b_vec = {0, 0, 0, 0};
                     if (b_col < tile_w) {
-                        const int32_t* bp = &s_b[b_col * K_CHUNK_WORDS + k_w];
-                        b_vec[0] = bp[0];
-                        b_vec[1] = bp[1];
-                        b_vec[2] = bp[2];
-                        b_vec[3] = bp[3];
+                        b_vec = *reinterpret_cast<const int32x4_t*>(
+                            &s_b[b_col * K_CHUNK_WORDS + k_w]
+                        );
                     }
                     acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
                         true, a_vec, true, b_vec, acc, false
@@ -211,7 +216,7 @@ void prl_gemm_rdna34_wmma_slice(
             __syncthreads();
         }
 
-        // Store wave accumulators into s_c_partial[my_ksplit * 256 + cell].
+        // Store wave accumulators into s_mem.c_partial[my_ksplit * 256 + cell].
         if (wave_id < active_waves && b_col < tile_w) {
             uint32_t split_off = my_ksplit * 256u;
             #pragma unroll
@@ -222,7 +227,7 @@ void prl_gemm_rdna34_wmma_slice(
                 uint32_t out_r = sub_r + (i << 1) + half;
 #endif
                 if (out_r < tile_h) {
-                    s_c_partial[split_off + out_r * tile_w + b_col] = acc[i];
+                    s_mem.c_partial[split_off + out_r * tile_w + b_col] = acc[i];
                 }
             }
         }
@@ -245,19 +250,15 @@ void prl_gemm_rdna34_wmma_slice(
                     uint32_t k_half_b = k_off + (half << 3);
                     int32x2_t a_vec = {0, 0};
                     if (a_row < tile_h) {
-                        const int32_t* ap = reinterpret_cast<const int32_t*>(
+                        a_vec = *reinterpret_cast<const int32x2_t*>(
                             a_mat + static_cast<uint64_t>(row_base + a_row) * static_cast<uint64_t>(k) + k_half_b
                         );
-                        a_vec[0] = ap[0];
-                        a_vec[1] = ap[1];
                     }
                     int32x2_t b_vec = {0, 0};
                     if (b_col < tile_w) {
-                        const int32_t* bp = reinterpret_cast<const int32_t*>(
+                        b_vec = *reinterpret_cast<const int32x2_t*>(
                             b_t_mat + static_cast<uint64_t>(col_base + b_col) * static_cast<uint64_t>(k) + k_half_b
                         );
-                        b_vec[0] = bp[0];
-                        b_vec[1] = bp[1];
                     }
                     acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
                         true, a_vec, true, b_vec, acc, false
@@ -265,23 +266,15 @@ void prl_gemm_rdna34_wmma_slice(
 #else
                     int32x4_t a_vec = {0, 0, 0, 0};
                     if (a_row < tile_h) {
-                        const int32_t* ap = reinterpret_cast<const int32_t*>(
+                        a_vec = *reinterpret_cast<const int32x4_t*>(
                             a_mat + static_cast<uint64_t>(row_base + a_row) * static_cast<uint64_t>(k) + k_off
                         );
-                        a_vec[0] = ap[0];
-                        a_vec[1] = ap[1];
-                        a_vec[2] = ap[2];
-                        a_vec[3] = ap[3];
                     }
                     int32x4_t b_vec = {0, 0, 0, 0};
                     if (b_col < tile_w) {
-                        const int32_t* bp = reinterpret_cast<const int32_t*>(
+                        b_vec = *reinterpret_cast<const int32x4_t*>(
                             b_t_mat + static_cast<uint64_t>(col_base + b_col) * static_cast<uint64_t>(k) + k_off
                         );
-                        b_vec[0] = bp[0];
-                        b_vec[1] = bp[1];
-                        b_vec[2] = bp[2];
-                        b_vec[3] = bp[3];
                     }
                     acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
                         true, a_vec, true, b_vec, acc, false
@@ -299,7 +292,7 @@ void prl_gemm_rdna34_wmma_slice(
                     uint32_t out_r = sub_r + (i << 1) + half;
 #endif
                     if (out_r < tile_h) {
-                        s_c_partial[out_r * tile_w + b_col] = acc[i];
+                        s_mem.c_partial[out_r * tile_w + b_col] = acc[i];
                     }
                 }
             }
@@ -315,12 +308,13 @@ void prl_gemm_rdna34_wmma_slice(
         uint32_t sum_u = 0u;
         uint32_t splits = single_subtile_per_wave ? k_splits : 1u;
         for (uint32_t sp = 0u; sp < splits; ++sp) {
-            sum_u += static_cast<uint32_t>(s_c_partial[sp * 256u + tid]);
+            sum_u += static_cast<uint32_t>(s_mem.c_partial[sp * 256u + tid]);
         }
         cell_acc = static_cast<int32_t>(sum_u);
         tr = tid / tile_w;
         tc = tid - tr * tile_w;
     }
+    __syncthreads();
 
     uint64_t blk_nonce_base = nonce_base
         + static_cast<uint64_t>(blockIdx.z) * static_cast<uint64_t>(nonce_count);
@@ -345,7 +339,7 @@ void prl_gemm_rdna34_wmma_slice(
 
         if (tid < tile_cells) {
             int32_t noise = pearl_noise32(s_nu, row_base + tr, col_base + tc);
-            s_c_tile[tid] = static_cast<int32_t>(
+            s_mem.c_tile[tid] = static_cast<int32_t>(
                 static_cast<uint32_t>(cell_acc) + static_cast<uint32_t>(noise)
             );
         }
@@ -355,7 +349,7 @@ void prl_gemm_rdna34_wmma_slice(
             uint8_t c_tile_hash[32];
             blake3_keyed_hash_multi(
                 s_k_job,
-                reinterpret_cast<const uint8_t*>(s_c_tile),
+                reinterpret_cast<const uint8_t*>(s_mem.c_tile),
                 tile_cells * 4u,
                 c_tile_hash
             );
@@ -392,7 +386,7 @@ void prl_gemm_rdna34_wmma_slice(
                     }
                     #pragma unroll
                     for (uint32_t i = 0u; i < 8u; ++i) {
-                        rec.sample_words[i] = (i < tile_cells) ? s_c_tile[i] : 0;
+                        rec.sample_words[i] = (i < tile_cells) ? s_mem.c_tile[i] : 0;
                     }
                     rec.job_gen = job_gen;
                     rec._pad = 0ull;
