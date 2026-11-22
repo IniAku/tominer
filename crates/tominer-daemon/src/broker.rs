@@ -42,6 +42,7 @@ use tominer_core::types::{
     DeviceDescriptor, DeviceVendor, GpuLifecycleState, GpuRuntimeSnapshot, GpuSensors, PciBusId,
     PoolRuntimeSnapshot, RigRuntimeSnapshot, RuntimeStage,
 };
+use tominer_hwmon::{RigSensorSnapshot, CONTROL_TICK_SECS, SAMPLER_POLL_INTERVAL};
 use tominer_pearl::NoncePartition;
 use tominer_stratum::{
     decode_plain_proof, ChallengeDispatchMsg, ChallengeSolver, ChannelChallengeSolver,
@@ -50,14 +51,17 @@ use tominer_stratum::{
 use tracing::{debug, error, info, warn};
 
 use crate::cli::{DaemonRuntimeOpts, RunArgs};
+use crate::hotkeys;
+use crate::hwmon_wiring;
 use crate::list_devices::discover_devices;
 use crate::supervisor::{
     effective_clean_run_secs, effective_max_reconfigs_per_hour, effective_stale_log_secs,
-    install_signal_handlers, next_ipc_seq, now_unix_ms, prune_reconfig_window, purge_stale_reports,
-    read_fault_report_pci, read_freeze_report_pci, run_reboot_hook_if_configured,
-    run_startup_hook_if_configured, shutdown_requested, spawn_worker_process, WorkerSpawnSpec,
-    SHUTDOWN_GRACE_SECS,
+    install_signal_handlers, next_ipc_seq, now_unix_ms, now_unix_secs, prune_reconfig_window,
+    purge_stale_reports, read_fault_report_pci, read_freeze_report_pci,
+    run_reboot_hook_if_configured, run_startup_hook_if_configured, shutdown_requested,
+    spawn_worker_process, WorkerSpawnSpec, SHUTDOWN_GRACE_SECS,
 };
+use crate::tips;
 
 struct ManagedSlot {
     slot_idx: usize,
@@ -349,7 +353,7 @@ async fn run_isolated_broker_async(
             .collect();
 
         let pcis: Vec<PciBusId> = slots.iter().map(|s| s.pci_bus_id.clone()).collect();
-        let pause_table = Arc::new(RigPauseTable::new(pcis));
+        let pause_table = Arc::new(RigPauseTable::new(pcis.clone()));
 
         let pool_urls: Vec<String> = cfg.pools.iter().map(|p| p.display_url()).collect();
         let initial_pool = PoolRuntimeSnapshot {
@@ -367,6 +371,66 @@ async fn run_isolated_broker_async(
             RigRuntimeSnapshot::new(env!("CARGO_PKG_VERSION"), initial_pool, gpu_snaps);
         rig_snap.stage = RuntimeStage::Initializing;
         let snapshot = Arc::new(ArcSwap::from_pointee(rig_snap));
+
+        let (oc_plans, oc_specs) =
+            match hwmon_wiring::resolve_gpu_oc_plans(&cfg, &snapshot.load().gpus, cwd) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    error!("{err}");
+                    return EXIT_ERROR;
+                }
+            };
+
+        let mut sensor_sampler = match hwmon_wiring::start_sensor_sampler(&cfg, &pcis) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                warn!("broker failed to start GPU sensor sampler: {err}");
+                None
+            }
+        };
+        let initial_sensor_snap = sensor_sampler.as_ref().map(|s| s.snapshot());
+        if let Some(ref s) = initial_sensor_snap {
+            hwmon_wiring::sync_sensors_into_snapshot(&snapshot, s);
+        }
+
+        let mut safety_loop = match hwmon_wiring::init_safety_loop(
+            &cfg,
+            &snapshot.load().gpus,
+            &oc_specs,
+            Arc::clone(&pause_table),
+            initial_sensor_snap.as_deref(),
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                error!("{err}");
+                if let Some(ref mut sampler) = sensor_sampler {
+                    sampler.stop();
+                }
+                return EXIT_ERROR;
+            }
+        };
+        for slot in &slots {
+            if slot.retired {
+                safety_loop.set_gpu_retired(&slot.pci_bus_id, true);
+            }
+        }
+
+        let mut oc_manager = match hwmon_wiring::ActiveOcManager::initialize(
+            &cfg,
+            &snapshot.load().gpus,
+            &oc_plans,
+            oc_specs,
+            daemon_opts.no_internal_nvml,
+        ) {
+            Ok(m) => m,
+            Err(err) => {
+                error!("{err}");
+                if let Some(ref mut sampler) = sensor_sampler {
+                    sampler.stop();
+                }
+                return EXIT_ERROR;
+            }
+        };
 
         // 1. Start the single Stratum PoolManager.
         let (challenge_tx, mut challenge_rx) = mpsc::channel::<ChallengeDispatchMsg>(16);
@@ -492,6 +556,12 @@ async fn run_isolated_broker_async(
         let mut pending_challenges: HashMap<u64, PendingChallenge> = HashMap::new();
         let mut tick = tokio::time::interval(Duration::from_millis(20));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut sensor_tick = tokio::time::interval(SAMPLER_POLL_INTERVAL);
+        sensor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut safety_tick = tokio::time::interval(Duration::from_secs(CONTROL_TICK_SECS));
+        safety_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut hotkeys_guard = hotkeys::spawn_tty_hotkeys(pool_handle.clone(), cfg.pools.len());
+        let mut tips_engine = tips::TipsEngine::from_resolved(&cfg);
 
         let mut reload_requested = false;
         let mut exit_code_override: Option<i32> = None;
@@ -576,6 +646,46 @@ async fn run_isolated_broker_async(
                     if api_reload_flag.load(Ordering::Acquire) {
                         reload_requested = true;
                         break 'broker_epoch;
+                    }
+                }
+
+                _ = sensor_tick.tick() => {
+                    if let Some(ref sampler) = sensor_sampler {
+                        let sensor_snap = sampler.snapshot();
+                        hwmon_wiring::sync_sensors_into_snapshot(&snapshot, &sensor_snap);
+                    }
+                }
+
+                _ = safety_tick.tick() => {
+                    let sensor_snap = sensor_sampler
+                        .as_ref()
+                        .map(|s| s.snapshot())
+                        .unwrap_or_else(|| Arc::new(RigSensorSnapshot {
+                            sampled_at_unix_ms: now_unix_ms(),
+                            sensors_disabled: cfg.gpu_sensors_disable,
+                            gpus: Vec::new(),
+                        }));
+                    let outcome = safety_loop.tick(now_unix_secs(), &sensor_snap);
+                    let emergency = if let Some(ref mut oc) = oc_manager {
+                        oc.apply_tick_outcome(&outcome, &pool_handle)
+                    } else {
+                        hwmon_wiring::apply_schedule_pool_state(&outcome, &pool_handle);
+                        outcome.emergency_shutdown.clone()
+                    };
+                    sync_pause_masks(&mut slots, &pause_table, &pool_handle);
+                    if let Some(trig) = emergency {
+                        error!(
+                            gpu_id = trig.gpu_id,
+                            pci = %trig.pci_bus_id,
+                            temp_c = trig.temperature_c,
+                            threshold_c = trig.threshold_c,
+                            "emergency thermal shutdown triggered in broker"
+                        );
+                        exit_code_override = Some(EXIT_OK);
+                        break 'broker_epoch;
+                    }
+                    if let Some(tip) = tips_engine.poll(started_at.elapsed().as_secs()) {
+                        info!("{tip}");
                     }
                 }
 
@@ -830,6 +940,16 @@ async fn run_isolated_broker_async(
                     }
                 }
             }
+        }
+
+        if let Some(ref mut guard) = hotkeys_guard {
+            guard.stop();
+        }
+        if let Some(ref mut oc) = oc_manager {
+            oc.rollback_all();
+        }
+        if let Some(ref mut sampler) = sensor_sampler {
+            sampler.stop();
         }
 
         if let Some(code) = exit_code_override {

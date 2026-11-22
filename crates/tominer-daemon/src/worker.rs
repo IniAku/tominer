@@ -36,6 +36,7 @@ use tominer_hal::hip::HipBackend;
 use tominer_hal::{
     ComputeBackend, GpuDevice, GpuIdentity, QuarantineConfig, StreamPriority, VerifiedBundle,
 };
+use tominer_hwmon::{RigSensorSnapshot, CONTROL_TICK_SECS, SAMPLER_POLL_INTERVAL};
 use tominer_pearl::{
     compute_header_hash, encode_plain_proof_wire, launch_gemm_slice_and_collect_hits,
     prepare_gpu_job, run_startup_selftest, AbortFanout, CandidateHit, CandidateSender,
@@ -49,11 +50,14 @@ use tominer_stratum::{
 
 use crate::cli::DaemonRuntimeOpts;
 use crate::gpu_runtime::{resolve_kernel_bundle_path, start_gpu_runtime};
+use crate::hotkeys;
+use crate::hwmon_wiring;
 use crate::list_devices::discover_devices;
 use crate::supervisor::{
-    next_ipc_seq, now_unix_ms, FaultReportFile, ENV_INTERNAL_FAULT_REPORT_PATH,
+    next_ipc_seq, now_unix_ms, now_unix_secs, FaultReportFile, ENV_INTERNAL_FAULT_REPORT_PATH,
     ENV_INTERNAL_IPC_FD, ENV_INTERNAL_RECONFIG_COUNT, ENV_INTERNAL_RECONFIG_LAST_AGO,
 };
+use crate::tips;
 
 #[cfg(unix)]
 use std::os::unix::io::FromRawFd;
@@ -1222,7 +1226,7 @@ async fn run_shared_worker_async(
         .collect();
 
     let pcis: Vec<_> = gpu_snaps.iter().map(|g| g.pci_bus_id.clone()).collect();
-    let pause_table = Arc::new(RigPauseTable::new(pcis));
+    let pause_table = Arc::new(RigPauseTable::new(pcis.clone()));
 
     let pool_urls: Vec<String> = cfg.pools.iter().map(|p| p.display_url()).collect();
     let initial_pool = PoolRuntimeSnapshot {
@@ -1240,6 +1244,62 @@ async fn run_shared_worker_async(
     let mut rig_snap = RigRuntimeSnapshot::new(env!("CARGO_PKG_VERSION"), initial_pool, gpu_snaps);
     rig_snap.stage = RuntimeStage::Initializing;
     let snapshot = Arc::new(ArcSwap::from_pointee(rig_snap));
+
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let (oc_plans, oc_specs) =
+        match hwmon_wiring::resolve_gpu_oc_plans(&cfg, &snapshot.load().gpus, &cwd) {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::error!("{err}");
+                return EXIT_ERROR;
+            }
+        };
+
+    let mut sensor_sampler = match hwmon_wiring::start_sensor_sampler(&cfg, &pcis) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            tracing::warn!("failed to start GPU sensor sampler: {err}");
+            None
+        }
+    };
+    let initial_sensor_snap = sensor_sampler.as_ref().map(|s| s.snapshot());
+    if let Some(ref s) = initial_sensor_snap {
+        hwmon_wiring::sync_sensors_into_snapshot(&snapshot, s);
+    }
+
+    let mut safety_loop = match hwmon_wiring::init_safety_loop(
+        &cfg,
+        &snapshot.load().gpus,
+        &oc_specs,
+        Arc::clone(&pause_table),
+        initial_sensor_snap.as_deref(),
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::error!("{err}");
+            if let Some(ref mut sampler) = sensor_sampler {
+                sampler.stop();
+            }
+            return EXIT_ERROR;
+        }
+    };
+
+    let mut oc_manager = match hwmon_wiring::ActiveOcManager::initialize(
+        &cfg,
+        &snapshot.load().gpus,
+        &oc_plans,
+        oc_specs,
+        daemon_opts.no_internal_nvml,
+    ) {
+        Ok(m) => m,
+        Err(err) => {
+            tracing::error!("{err}");
+            if let Some(ref mut sampler) = sensor_sampler {
+                sampler.stop();
+            }
+            return EXIT_ERROR;
+        }
+    };
 
     // Spawn Stratum PoolManager with GPU challenge dispatch channel.
     let (challenge_tx, challenge_rx) = tokio::sync::mpsc::channel(16);
@@ -1358,19 +1418,75 @@ async fn run_shared_worker_async(
         }
     });
 
+    let mut hotkeys_guard = hotkeys::spawn_tty_hotkeys(pool_handle.clone(), cfg.pools.len());
+    let mut tips_engine = tips::TipsEngine::from_resolved(&cfg);
+    let worker_started_at = Instant::now();
+    let mut sensor_tick = tokio::time::interval(SAMPLER_POLL_INTERVAL);
+    sensor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut safety_tick = tokio::time::interval(Duration::from_secs(CONTROL_TICK_SECS));
+    safety_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     tracing::info!(
         assigned_pci = ?handshake.assigned_pci,
         prior_fault_count = handshake.prior_fault_count,
         prior_freeze_count = handshake.prior_freeze_count,
         vram_quarantine = handshake.vram_quarantine_required,
         watchdog_secs = daemon_opts.watchdog_timeout_secs,
-        "tominer worker ready (M0 control-plane & Stratum runtime)"
+        "tominer worker ready (M3 runtime)"
     );
 
-    let exit_code = tokio::select! {
-        res = &mut exit_rx => res.unwrap_or(EXIT_OK),
-        _ = tokio::signal::ctrl_c() => EXIT_OK,
+    let exit_code = loop {
+        tokio::select! {
+            res = &mut exit_rx => break res.unwrap_or(EXIT_OK),
+            _ = tokio::signal::ctrl_c() => break EXIT_OK,
+            _ = sensor_tick.tick() => {
+                if let Some(ref sampler) = sensor_sampler {
+                    let sensor_snap = sampler.snapshot();
+                    hwmon_wiring::sync_sensors_into_snapshot(&snapshot, &sensor_snap);
+                }
+            }
+            _ = safety_tick.tick() => {
+                let sensor_snap = sensor_sampler
+                    .as_ref()
+                    .map(|s| s.snapshot())
+                    .unwrap_or_else(|| Arc::new(RigSensorSnapshot {
+                        sampled_at_unix_ms: now_unix_ms(),
+                        sensors_disabled: cfg.gpu_sensors_disable,
+                        gpus: Vec::new(),
+                    }));
+                let outcome = safety_loop.tick(now_unix_secs(), &sensor_snap);
+                let emergency = if let Some(ref mut oc) = oc_manager {
+                    oc.apply_tick_outcome(&outcome, &pool_handle)
+                } else {
+                    hwmon_wiring::apply_schedule_pool_state(&outcome, &pool_handle);
+                    outcome.emergency_shutdown.clone()
+                };
+                if let Some(trig) = emergency {
+                    tracing::error!(
+                        gpu_id = trig.gpu_id,
+                        pci = %trig.pci_bus_id,
+                        temp_c = trig.temperature_c,
+                        threshold_c = trig.threshold_c,
+                        "emergency thermal shutdown triggered"
+                    );
+                    break EXIT_OK;
+                }
+                if let Some(tip) = tips_engine.poll(worker_started_at.elapsed().as_secs()) {
+                    tracing::info!("{tip}");
+                }
+            }
+        }
     };
+
+    if let Some(ref mut guard) = hotkeys_guard {
+        guard.stop();
+    }
+    if let Some(ref mut oc) = oc_manager {
+        oc.rollback_all();
+    }
+    if let Some(ref mut sampler) = sensor_sampler {
+        sampler.stop();
+    }
 
     if let Some(rt) = gpu_runtime {
         rt.shutdown();

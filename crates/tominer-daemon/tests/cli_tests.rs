@@ -364,3 +364,34 @@ fn non_pty_init_config_generates_and_respects_force() {
         .unwrap();
     assert_eq!(forced.status.code(), Some(0));
 }
+
+#[test]
+fn tune_invalid_loss_and_range_errors_exit_2() {
+    let cases: &[(&str, &[&str])] = &[
+        ("loss 0", &["tune", "--device", "0", "--loss", "0"]),
+        ("loss 26", &["tune", "--device", "0", "--loss", "26"]),
+        (
+            "tune-loss alias 0",
+            &["tune", "--device", "0", "--tune-loss", "0"],
+        ),
+        (
+            "step-secs 10",
+            &["tune", "--device", "0", "--step-secs", "10"],
+        ),
+        (
+            "temp-limit 99",
+            &["tune", "--device", "0", "--temp-limit", "99"],
+        ),
+    ];
+
+    for (label, args) in cases {
+        let out = tominer_bin().args(*args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for tune case '{label}', got {:?}, stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

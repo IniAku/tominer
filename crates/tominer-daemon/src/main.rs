@@ -4,9 +4,13 @@
 mod broker;
 mod cli;
 mod gpu_runtime;
+mod hotkeys;
+mod hwmon_wiring;
 mod init_config;
 mod list_devices;
 mod supervisor;
+mod tips;
+mod tune;
 mod worker;
 
 use std::process;
@@ -24,6 +28,10 @@ fn main() {
 }
 
 fn run() -> i32 {
+    if std::env::var(tune::ENV_INTERNAL_TUNE_WORKER).as_deref() == Ok("1") {
+        return tune::run_tune_worker_subprocess();
+    }
+
     let cli = match Cli::try_parse() {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -39,34 +47,7 @@ fn run() -> i32 {
     if let Some(subcmd) = cli.command {
         return match subcmd {
             Commands::InitConfig(args) => init_config::run_init_config(&args),
-            Commands::Tune(args) => {
-                if !args.loss.is_finite() || !(1.0..=25.0).contains(&args.loss) {
-                    eprintln!(
-                        "error: invalid --loss {}: must be in 1.0..=25.0",
-                        args.loss
-                    );
-                    return EXIT_CLI_ERROR;
-                }
-                if !(15..=120).contains(&args.step_secs) {
-                    eprintln!(
-                        "error: invalid --step-secs {}: must be in 15..=120",
-                        args.step_secs
-                    );
-                    return EXIT_CLI_ERROR;
-                }
-                if !(50..=95).contains(&args.temp_limit) {
-                    eprintln!(
-                        "error: invalid --temp-limit {}: must be in 50..=95",
-                        args.temp_limit
-                    );
-                    return EXIT_CLI_ERROR;
-                }
-                eprintln!(
-                    "tominer tune (device={}, loss={}%) is scheduled for Milestone M3 (Thermal/OC/Autotuner).",
-                    args.device, args.loss
-                );
-                EXIT_OK
-            }
+            Commands::Tune(args) => tune::run_tune(&args),
         };
     }
 
