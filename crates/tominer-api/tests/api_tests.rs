@@ -19,7 +19,8 @@ use tokio::sync::oneshot;
 use tominer_api::{serve_listener, ApiState, DefaultControlBridge};
 use tominer_core::config::{
     load_overlay, overlay_path, resolve_config, write_overlay_atomic, CliOverrides,
-    ConfigOverlay, EnvConfig, OverlayGpuOc, ResolvedConfig,
+    ConfigOverlay, EnvConfig, OverlayConfigSection, OverlayFanSetting, OverlayGpuOc,
+    ResolvedConfig,
 };
 use tominer_core::exit_codes::MAX_RECONFIGS_PER_HOUR;
 use tominer_core::pause_mask::RigPauseTable;
@@ -893,7 +894,7 @@ async fn config_disabled_returns_404_and_delete_absent_overlay_returns_404() {
         headers
             .get("Content-Security-Policy")
             .and_then(|v| v.to_str().ok()),
-        Some("default-src 'self'")
+        Some("default-src 'self'; style-src 'unsafe-inline'")
     );
     assert_eq!(
         headers
@@ -928,4 +929,291 @@ async fn config_disabled_returns_404_and_delete_absent_overlay_returns_404() {
     assert_eq!(status, StatusCode::ACCEPTED);
     assert!(!overlay_path(&srv_cfg.state.state_dir).exists());
     assert_eq!(reload_hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn stats_html_auth_csp_null_dash_and_xss_escaping() {
+    // Disabled -> 404 even with valid key
+    let (srv_off, _) =
+        spawn_test_server(RuntimeStage::Mining, Some("k"), None, None, false, 0, None).await;
+    let (status, _, _) =
+        send_request(srv_off.addr, Method::GET, "/stats", &[("X-API-Key", "k")], None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Enabled -> 401 without key, 200 with key, CSP + nosniff + escaping + em-dash for None
+    let (srv_on, _) =
+        spawn_test_server(RuntimeStage::Mining, Some("k"), None, None, true, 0, None).await;
+
+    let (status, _, _) = send_request(srv_on.addr, Method::GET, "/stats", &[], None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    srv_on.state.snapshot.rcu(|cur| {
+        let mut next = (**cur).clone();
+        next.pool.url = "stratum+tcp://pool.local:3333/?a=1&b=2\"'<script>".to_string();
+        next.pool.wallet = "prl1q<xss>&\"'".to_string();
+        next.gpus[0].name = "RTX <img src=x onerror=alert(1)> & 'test'".to_string();
+        next.gpus[1].error = Some("<script>alert('xss')</script>".to_string());
+        next
+    });
+
+    let (status, headers, body) =
+        send_request(srv_on.addr, Method::GET, "/stats", &[("X-API-Key", "k")], None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(
+        headers
+            .get("Content-Security-Policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("default-src 'self'; style-src 'unsafe-inline'")
+    );
+    assert_eq!(
+        headers
+            .get("X-Content-Type-Options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+
+    let html = String::from_utf8(body).unwrap();
+    assert!(!html.contains("<script>alert"));
+    assert!(!html.contains("<img src=x"));
+    assert!(html.contains("&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;"));
+    assert!(html.contains("prl1q&lt;xss&gt;&amp;&quot;&#x27;"));
+    assert!(html.contains("RTX &lt;img src=x onerror=alert(1)&gt; &amp; &#x27;test&#x27;"));
+    assert!(html.contains("—"));
+}
+
+#[tokio::test]
+async fn control_oc_gates_validation_roundtrip_and_overlay_persistence() {
+    // OC disabled (only pause+config enabled) -> 404
+    let (srv_no_oc, _) = spawn_test_server(
+        RuntimeStage::Mining,
+        Some("k"),
+        Some("pause,config"),
+        None,
+        false,
+        0,
+        None,
+    )
+    .await;
+    let (status, _, _) = send_request(
+        srv_no_oc.addr,
+        Method::GET,
+        "/control/oc",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, _) = send_request(
+        srv_no_oc.addr,
+        Method::PUT,
+        "/control/oc/0",
+        &[("X-API-Key", "k")],
+        Some(br#"{"core":100}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // OC enabled
+    let (srv, reload_hits) = spawn_test_server(
+        RuntimeStage::Mining,
+        Some("k"),
+        Some("oc"),
+        None,
+        false,
+        0,
+        None,
+    )
+    .await;
+
+    // Seed existing config section in config.overlay.json to verify OC writes preserve it
+    let seeded_cfg = OverlayConfigSection {
+        pools: Some(vec!["stratum+tcp://seed.example.invalid:3333".to_string()]),
+        user: Some("prl1qseed".to_string()),
+        worker: Some("rig-seed".to_string()),
+        password: None,
+    };
+    write_overlay_atomic(
+        &srv.state.state_dir,
+        &ConfigOverlay::new("127.0.0.1", Some(seeded_cfg.clone()), None),
+    )
+    .unwrap();
+
+    // Unknown GPU index or PCI -> 404
+    for bad_path in ["/control/oc/99", "/control/oc/0a:00.0", "/control/oc/not-a-gpu"] {
+        let (status, _, _) =
+            send_request(srv.addr, Method::GET, bad_path, &[("X-API-Key", "k")], None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "path {bad_path}");
+    }
+
+    // Out-of-range bounds -> 400
+    for bad_payload in [
+        r#"{}"#,
+        r#"{"vddc_offset":50}"#,
+        r#"{"vddc_offset":-501}"#,
+        r#"{"core":4001}"#,
+        r#"{"lcore":20001}"#,
+        r#"{"mem":-30001}"#,
+        r#"{"lmem":30001}"#,
+        r#"{"power":"2000W"}"#,
+        r#"{"fan":101}"#,
+        r#"{"fan":{"target_c":65,"min_pct":80,"max_pct":70}}"#,
+    ] {
+        let (status, _, body) = send_request(
+            srv.addr,
+            Method::PUT,
+            "/control/oc/0",
+            &[("X-API-Key", "k")],
+            Some(bad_payload.as_bytes()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "payload {bad_payload}");
+        let err_json: Value = serde_json::from_slice(&body).unwrap();
+        assert!(err_json["error"].is_string());
+    }
+
+    // PUT /control/oc/0 -> replaces GPU 0 OC, persists 0600 overlay, preserves config, no exit 73
+    let (status, _, body) = send_request(
+        srv.addr,
+        Method::PUT,
+        "/control/oc/0",
+        &[("X-API-Key", "k")],
+        Some(br#"{"core":150,"lmem":405,"vddc_offset":-50,"power":"240W","fan":65}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let resp: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(resp["applied"], serde_json::json!([0]));
+    assert_eq!(resp["skipped"], serde_json::json!([]));
+    assert_eq!(reload_hits.load(Ordering::SeqCst), 0);
+
+    // PATCH /control/oc/01:00.0 -> merges partial update onto GPU 0
+    let (status, _, body) = send_request(
+        srv.addr,
+        Method::PATCH,
+        "/control/oc/01:00.0",
+        &[("X-API-Key", "k")],
+        Some(br#"{"fan":{"target_c":62,"min_pct":40,"max_pct":90}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let resp: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(resp["applied"], serde_json::json!([0]));
+
+    // GET /control/oc/0 -> shows merged OC state
+    let (status, _, body) = send_request(
+        srv.addr,
+        Method::GET,
+        "/control/oc/0",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let gpu0: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(gpu0["id"], 0);
+    assert_eq!(gpu0["oc"]["core"], 150);
+    assert_eq!(gpu0["oc"]["lmem"], 405);
+    assert_eq!(gpu0["oc"]["vddc_offset"], -50);
+    assert_eq!(gpu0["oc"]["power"], "240W");
+    assert_eq!(gpu0["oc"]["fan"]["target_c"], 62);
+    assert_eq!(gpu0["oc"]["fan"]["min_pct"], 40);
+    assert_eq!(gpu0["oc"]["fan"]["max_pct"], 90);
+
+    // Verify 0600 permissions & preserved config section in config.overlay.json
+    let ov_file = overlay_path(&srv.state.state_dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&ov_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let loaded = load_overlay(&srv.state.state_dir).unwrap().unwrap();
+    assert_eq!(loaded.config.as_ref(), Some(&seeded_cfg));
+    let oc_map = loaded.oc.as_ref().unwrap();
+    assert_eq!(
+        oc_map.get("0000:01:00.0").unwrap(),
+        &OverlayGpuOc {
+            core: Some(150),
+            lcore: None,
+            mem: None,
+            lmem: Some(405),
+            vddc_offset: Some(-50),
+            power: Some("240W".to_string()),
+            fan: Some(OverlayFanSetting::Auto {
+                target_c: Some(62),
+                min_pct: Some(40),
+                max_pct: Some(90),
+            }),
+        }
+    );
+
+    // PUT /control/oc (all GPUs) + GET /control/oc
+    let (status, _, body) = send_request(
+        srv.addr,
+        Method::PUT,
+        "/control/oc",
+        &[("X-API-Key", "k")],
+        Some(br#"{"vddc_offset":-25}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let resp: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(resp["applied"], serde_json::json!([0, 1]));
+
+    let (status, _, body) = send_request(
+        srv.addr,
+        Method::GET,
+        "/control/oc",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let all_oc: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(all_oc["gpus"].as_array().unwrap().len(), 2);
+    assert_eq!(all_oc["gpus"][0]["oc"]["vddc_offset"], -25);
+    assert_eq!(all_oc["gpus"][1]["oc"]["vddc_offset"], -25);
+
+    // DELETE /control/oc/09:00.0 -> resets only GPU 1, preserves GPU 0 and config
+    let (status, _, body) = send_request(
+        srv.addr,
+        Method::DELETE,
+        "/control/oc/09:00.0",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let resp: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(resp["applied"], serde_json::json!([1]));
+
+    let loaded_mid = load_overlay(&srv.state.state_dir).unwrap().unwrap();
+    assert_eq!(loaded_mid.config.as_ref(), Some(&seeded_cfg));
+    assert!(loaded_mid.oc.as_ref().unwrap().contains_key("0000:01:00.0"));
+    assert!(!loaded_mid.oc.as_ref().unwrap().contains_key("0000:09:00.0"));
+
+    // DELETE /control/oc -> resets all GPUs, keeps seeded config section, still 0 reload_hits
+    let (status, _, body) = send_request(
+        srv.addr,
+        Method::DELETE,
+        "/control/oc",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let resp: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(resp["applied"], serde_json::json!([0, 1]));
+    assert_eq!(reload_hits.load(Ordering::SeqCst), 0);
+
+    let loaded_end = load_overlay(&srv.state.state_dir).unwrap().unwrap();
+    assert_eq!(loaded_end.config.as_ref(), Some(&seeded_cfg));
+    assert!(loaded_end.oc.is_none());
 }
