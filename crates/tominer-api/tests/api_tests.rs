@@ -1,0 +1,931 @@
+//! End-to-end HTTP integration tests for `tominer-api` (`API-01` verification contract).
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use arc_swap::ArcSwap;
+use http::{header, Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
+use serde_json::Value;
+use tempfile::TempDir;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+
+use tominer_api::{serve_listener, ApiState, DefaultControlBridge};
+use tominer_core::config::{
+    load_overlay, overlay_path, resolve_config, write_overlay_atomic, CliOverrides,
+    ConfigOverlay, EnvConfig, OverlayGpuOc, ResolvedConfig,
+};
+use tominer_core::exit_codes::MAX_RECONFIGS_PER_HOUR;
+use tominer_core::pause_mask::RigPauseTable;
+use tominer_core::types::{
+    DeviceVendor, GpuLifecycleState, GpuRuntimeSnapshot, GpuSensors, PauseReason, PciBusId,
+    PoolRuntimeSnapshot, RigRuntimeSnapshot, RuntimeStage,
+};
+
+struct TestServer {
+    addr: SocketAddr,
+    state: Arc<ApiState>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    _state_dir: TempDir,
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+fn sample_snapshot(stage: RuntimeStage) -> RigRuntimeSnapshot {
+    let pool = PoolRuntimeSnapshot {
+        url: "stratum+ssl://prl.example.invalid:8048".to_string(),
+        ping_ms: Some(24),
+        difficulty: Some(4096.0),
+        connected: true,
+        user: "prl1qexamplewallet".to_string(),
+        wallet: "prl1qexamplewallet".to_string(),
+        worker: "rig01".to_string(),
+        index: 0,
+        pools: vec![
+            "stratum+ssl://prl.example.invalid:8048".to_string(),
+            "stratum+tcp://backup.example.invalid:1200".to_string(),
+        ],
+    };
+
+    let gpu0 = GpuRuntimeSnapshot {
+        id: 0,
+        name: "NVIDIA GeForce RTX 4080".to_string(),
+        vendor: DeviceVendor::Nvidia,
+        arch: "sm_89".to_string(),
+        pci_bus_id: PciBusId::parse("01:00.0").unwrap(),
+        sensors: GpuSensors {
+            utilization_pct: Some(100),
+            temperature_c: Some(61.0),
+            hotspot_c: Some(70.5),
+            memory_temp_c: None,
+            fan_pct: Some(58),
+            fan_rpm: Some(1640),
+            power_w: Some(223.8),
+            mem_clock_mhz: Some(405),
+            core_clock_mhz: Some(2280),
+        },
+        hashrate: 403.10,
+        hashrate_per_watt: Some(1.8012),
+        accepted_shares: 304,
+        invalid_shares: 1,
+        compute_errors: 0,
+        status: GpuLifecycleState::Mining,
+        paused_by: vec![],
+        error: None,
+        quarantined_vram_mib: 0,
+        active_lane: Some("sm_89_mem405".to_string()),
+    };
+
+    let gpu1 = GpuRuntimeSnapshot {
+        id: 1,
+        name: "AMD Radeon RX 6700 XT".to_string(),
+        vendor: DeviceVendor::Amd,
+        arch: "gfx1031".to_string(),
+        pci_bus_id: PciBusId::parse("09:00.0").unwrap(),
+        sensors: GpuSensors::default(), // all None -> must be JSON null & omitted in /metrics
+        hashrate: 0.0,
+        hashrate_per_watt: None,
+        accepted_shares: 108,
+        invalid_shares: 0,
+        compute_errors: 2,
+        status: GpuLifecycleState::Faulted,
+        paused_by: vec![],
+        error: Some("HIP_ERROR_ECC_UNCORRECTABLE".to_string()),
+        quarantined_vram_mib: 128,
+        active_lane: Some("rdna2_dot4_gfx1031".to_string()),
+    };
+
+    let mut snap = RigRuntimeSnapshot::new("0.1.0", pool, vec![gpu0, gpu1]);
+    snap.uptime = 3612;
+    snap.stage = stage;
+    snap.hashrate = 403.10;
+    snap.accepted_shares = 412;
+    snap.invalid_shares = 1;
+    snap
+}
+
+fn build_resolved_config(
+    state_dir: &Path,
+    api_key: Option<&str>,
+    api_control: Option<&str>,
+    proxy: Option<&str>,
+    api_stats_html: bool,
+) -> Arc<ResolvedConfig> {
+    let cli = CliOverrides {
+        urls: Some(vec![
+            "stratum+ssl://prl.example.invalid:8048".to_string(),
+            "stratum+tcp://backup.example.invalid:1200".to_string(),
+        ]),
+        user: Some("prl1qexamplewallet".to_string()),
+        worker: Some("rig01".to_string()),
+        api_key: api_key.map(ToString::to_string),
+        api_control: api_control.map(ToString::to_string),
+        api_stats_html: Some(api_stats_html),
+        proxy: proxy.map(ToString::to_string),
+        state_dir: Some(state_dir.to_path_buf()),
+        ..Default::default()
+    };
+
+    Arc::new(resolve_config(&cli, None, None, &EnvConfig::default()).expect("valid test config"))
+}
+
+async fn spawn_test_server(
+    stage: RuntimeStage,
+    api_key: Option<&str>,
+    api_control: Option<&str>,
+    proxy: Option<&str>,
+    api_stats_html: bool,
+    reconfig_count: u32,
+    reconfig_last_ago: Option<u64>,
+) -> (TestServer, Arc<AtomicUsize>) {
+    let state_dir = tempfile::tempdir().unwrap();
+    let cfg = build_resolved_config(
+        state_dir.path(),
+        api_key,
+        api_control,
+        proxy,
+        api_stats_html,
+    );
+    let snap = Arc::new(ArcSwap::from_pointee(sample_snapshot(stage)));
+
+    let reload_hits = Arc::new(AtomicUsize::new(0));
+    let reload_hits_cb = Arc::clone(&reload_hits);
+    let bridge = Arc::new(
+        DefaultControlBridge::new(Arc::clone(&snap)).with_on_reload_exit_73(move || {
+            reload_hits_cb.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+
+    let api_state = Arc::new(ApiState::new(
+        snap,
+        cfg,
+        bridge,
+        "0.1.0",
+        reconfig_count,
+        reconfig_last_ago,
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+    let state_clone = Arc::clone(&api_state);
+    tokio::spawn(async move {
+        serve_listener(listener, state_clone, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+        .unwrap();
+    });
+
+    (
+        TestServer {
+            addr,
+            state: api_state,
+            shutdown_tx: Some(shutdown_tx),
+            _state_dir: state_dir,
+        },
+        reload_hits,
+    )
+}
+
+async fn send_request(
+    addr: SocketAddr,
+    method: Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> (StatusCode, http::HeaderMap, Vec<u8>) {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, addr.to_string());
+    for &(k, v) in headers {
+        builder = builder.header(k, v);
+    }
+    let body_bytes = body.map(Bytes::copy_from_slice).unwrap_or_default();
+    let req = builder.body(Full::new(body_bytes)).unwrap();
+
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+    let collected = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
+    (status, resp_headers, collected)
+}
+
+#[tokio::test]
+async fn public_health_and_readyz_transition_without_auth() {
+    let (srv, _) = spawn_test_server(
+        RuntimeStage::GpuSelftest,
+        Some("super-secret-key"),
+        None,
+        None,
+        false,
+        0,
+        None,
+    )
+    .await;
+
+    // GET /health is always 200 without credentials
+    let (status, _, body) = send_request(srv.addr, Method::GET, "/health", &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["version"], "0.1.0");
+
+    // GET /readyz is 503 pre-selftest without credentials
+    let (status, _, body) = send_request(srv.addr, Method::GET, "/readyz", &[], None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["ready"], false);
+    assert_eq!(json["stage"], "gpu_selftest");
+    assert_eq!(json["gpus_total"], 2);
+    assert_eq!(json["gpus_ready"], 1);
+
+    // Transition snapshot stage -> Mining; GPU 1 stays Faulted -> /readyz becomes 200
+    srv.state.snapshot.rcu(|cur| {
+        let mut next = (**cur).clone();
+        next.stage = RuntimeStage::Mining;
+        next
+    });
+
+    let (status, _, body) = send_request(srv.addr, Method::GET, "/readyz", &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["ready"], true);
+    assert_eq!(json["stage"], "mining");
+    assert_eq!(json["gpus_total"], 2);
+    assert_eq!(json["gpus_ready"], 1);
+}
+
+#[tokio::test]
+async fn auth_enforces_401_headers_and_accepts_x_api_key_or_bearer() {
+    let (srv, _) = spawn_test_server(
+        RuntimeStage::Mining,
+        Some("secret-token-123"),
+        None,
+        None,
+        false,
+        0,
+        None,
+    )
+    .await;
+
+    for path in ["/summary", "/metrics"] {
+        // Missing key -> 401 + WWW-Authenticate: Bearer + Content-Length: 0 + empty body
+        let (status, headers, body) = send_request(srv.addr, Method::GET, path, &[], None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "path {path}");
+        assert_eq!(
+            headers
+                .get(header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer")
+        );
+        assert_eq!(
+            headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("0")
+        );
+        assert!(body.is_empty(), "401 body must be empty for {path}");
+
+        // Wrong key -> 401
+        let (status, _, _) = send_request(
+            srv.addr,
+            Method::GET,
+            path,
+            &[("X-API-Key", "wrong-key")],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Correct X-API-Key -> 200
+        let (status, _, _) = send_request(
+            srv.addr,
+            Method::GET,
+            path,
+            &[("X-API-Key", "secret-token-123")],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Correct Authorization: Bearer -> 200
+        let (status, _, _) = send_request(
+            srv.addr,
+            Method::GET,
+            path,
+            &[("Authorization", "Bearer secret-token-123")],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn summary_and_metrics_enforce_null_sensors_and_explicit_gpu_errors() {
+    let (srv, _) =
+        spawn_test_server(RuntimeStage::Mining, None, None, None, false, 0, None).await;
+
+    // GET /summary assertions
+    let (status, _, body) = send_request(srv.addr, Method::GET, "/summary", &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+    let summary: Value = serde_json::from_slice(&body).unwrap();
+
+    assert_eq!(summary["schema_version"], 1);
+    assert_eq!(summary["algo"], "pearl");
+    assert_eq!(summary["dev_fee_percent"], 0.0);
+    assert_eq!(summary["gpus"][0]["status"], "mining");
+    assert_eq!(summary["gpus"][0]["error"], Value::Null);
+    assert_eq!(summary["gpus"][0]["memory_temp_c"], Value::Null);
+
+    // GPU 1 has all sensors None -> strictly JSON null (never 0) + explicit fault status & error
+    for sensor_key in [
+        "utilization_pct",
+        "temperature_c",
+        "hotspot_c",
+        "memory_temp_c",
+        "fan_pct",
+        "fan_rpm",
+        "power_w",
+        "mem_clock_mhz",
+        "core_clock_mhz",
+        "hashrate_per_watt",
+    ] {
+        assert_eq!(
+            summary["gpus"][1][sensor_key],
+            Value::Null,
+            "missing sensor {sensor_key} must serialize as null"
+        );
+    }
+    assert_eq!(summary["gpus"][1]["status"], "faulted");
+    assert_eq!(summary["gpus"][1]["error"], "HIP_ERROR_ECC_UNCORRECTABLE");
+
+    // GET /metrics assertions
+    let (status, headers, body) = send_request(srv.addr, Method::GET, "/metrics", &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    let text = String::from_utf8(body).unwrap();
+    assert!(text.contains("prl_miner_up 1"));
+    assert!(text.contains("prl_miner_uptime_seconds 3612"));
+    assert!(text.contains("prl_pool_connected{pool_index=\"0\",url=\"stratum+ssl://prl.example.invalid:8048\"} 1"));
+    assert!(text.contains("prl_pool_difficulty 4096"));
+    assert!(text.contains("prl_pool_ping_milliseconds 24"));
+    // GPU 0 present sensors emitted
+    assert!(text.contains("prl_gpu_temperature_celsius{gpu=\"0\",pci_bus_id=\"0000:01:00.0\",sensor=\"core\"} 61.0"));
+    assert!(text.contains("prl_gpu_temperature_celsius{gpu=\"0\",pci_bus_id=\"0000:01:00.0\",sensor=\"hotspot\"} 70.5"));
+    assert!(text.contains("prl_gpu_power_watts{gpu=\"0\",pci_bus_id=\"0000:01:00.0\"} 223.8"));
+    assert!(text.contains("prl_gpu_fan_percent{gpu=\"0\",pci_bus_id=\"0000:01:00.0\"} 58"));
+    assert!(text.contains("prl_gpu_clock_mhz{gpu=\"0\",pci_bus_id=\"0000:01:00.0\",domain=\"core\"} 2280"));
+    assert!(text.contains("prl_gpu_clock_mhz{gpu=\"0\",pci_bus_id=\"0000:01:00.0\",domain=\"mem\"} 405"));
+    // GPU 1 has None sensors -> strictly omitted (never 0!)
+    assert!(!text.contains("sensor=\"memory\""));
+    assert!(!text.contains("prl_gpu_temperature_celsius{gpu=\"1\""));
+    assert!(!text.contains("prl_gpu_power_watts{gpu=\"1\""));
+    assert!(!text.contains("prl_gpu_fan_percent{gpu=\"1\""));
+    assert!(!text.contains("prl_gpu_clock_mhz{gpu=\"1\""));
+    // GPU 1 explicit state emitted
+    assert!(text.contains("prl_gpu_state{gpu=\"1\",pci_bus_id=\"0000:09:00.0\",state=\"faulted\"} 1"));
+
+    // If ALL GPUs have None sensors and pool difficulty/ping are None, omit metric headers too
+    srv.state.snapshot.rcu(|cur| {
+        let mut next = (**cur).clone();
+        next.pool.difficulty = None;
+        next.pool.ping_ms = None;
+        next.gpus[0].sensors = GpuSensors::default();
+        next
+    });
+    let (status, _, body) = send_request(srv.addr, Method::GET, "/metrics", &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = String::from_utf8(body).unwrap();
+    assert!(!text.contains("prl_pool_difficulty"));
+    assert!(!text.contains("prl_pool_ping_milliseconds"));
+    assert!(!text.contains("prl_gpu_temperature_celsius"));
+    assert!(!text.contains("prl_gpu_power_watts"));
+    assert!(!text.contains("prl_gpu_fan_percent"));
+    assert!(!text.contains("prl_gpu_clock_mhz"));
+}
+
+#[tokio::test]
+async fn control_pause_cooldown_and_ored_thermal_api_mask() {
+    // 1. Verify 10 s shared cooldown between POST /control/pause and POST /control/resume
+    let (srv, _) = spawn_test_server(
+        RuntimeStage::Mining,
+        Some("k"),
+        Some("pause"),
+        None,
+        false,
+        0,
+        None,
+    )
+    .await;
+
+    // Invalid GPU ID returns 400 without consuming cooldown
+    let (status, _, _) = send_request(
+        srv.addr,
+        Method::POST,
+        "/control/pause",
+        &[("X-API-Key", "k"), ("Content-Type", "application/json")],
+        Some(br#"{"gpus":[99]}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Pause GPU 0 (with empty body? Let's test explicit [0] first, then immediate resume -> 429)
+    let (status, _, body) = send_request(
+        srv.addr,
+        Method::POST,
+        "/control/pause",
+        &[("X-API-Key", "k"), ("Content-Type", "application/json")],
+        Some(br#"{"gpus":[0]}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let arr: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(arr[0]["id"], 0);
+    assert_eq!(arr[0]["paused"], true);
+    assert_eq!(arr[0]["paused_by"], serde_json::json!(["api"]));
+
+    // Immediate POST /control/resume hits shared 10 s cooldown -> 429 + Retry-After
+    let (status, headers, body) = send_request(
+        srv.addr,
+        Method::POST,
+        "/control/resume",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let retry_after: u64 = headers
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=10).contains(&retry_after));
+    let err_json: Value = serde_json::from_slice(&body).unwrap();
+    assert!(err_json["error"].as_str().unwrap().contains("try again in"));
+
+    // 2. Verify ORed thermal | api mask: POST /control/resume clears ONLY api, leaving thermal active!
+    let state_dir = tempfile::tempdir().unwrap();
+    let cfg = build_resolved_config(state_dir.path(), Some("k"), Some("pause"), None, false);
+    let mut snap_val = sample_snapshot(RuntimeStage::Mining);
+    snap_val.gpus[1].status = GpuLifecycleState::Mining;
+    snap_val.gpus[1].error = None;
+    let snap = Arc::new(ArcSwap::from_pointee(snap_val));
+
+    let pause_table = Arc::new(RigPauseTable::new([
+        PciBusId::parse("01:00.0").unwrap(),
+        PciBusId::parse("09:00.0").unwrap(),
+    ]));
+    pause_table
+        .get_by_index(0)
+        .unwrap()
+        .set(PauseReason::Thermal);
+    pause_table.get_by_index(0).unwrap().set(PauseReason::Api);
+    pause_table.get_by_index(1).unwrap().set(PauseReason::Api);
+
+    snap.rcu(|cur| {
+        let mut next = (**cur).clone();
+        next.gpus[0].paused_by = pause_table.get_by_index(0).unwrap().active_reasons();
+        next.gpus[0].status = GpuLifecycleState::Paused;
+        next.gpus[1].paused_by = pause_table.get_by_index(1).unwrap().active_reasons();
+        next.gpus[1].status = GpuLifecycleState::Paused;
+        next
+    });
+
+    let bridge = Arc::new(DefaultControlBridge::new(Arc::clone(&snap)).with_pause_table(pause_table));
+    let api_state = Arc::new(ApiState::new(snap, cfg, bridge, "0.1.0", 0, None));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        serve_listener(listener, api_state, async move {
+            let _ = rx.await;
+        })
+        .await
+        .unwrap();
+    });
+
+    // Resume all GPUs (empty body)
+    let (status, _, body) = send_request(
+        addr,
+        Method::POST,
+        "/control/resume",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let statuses: Value = serde_json::from_slice(&body).unwrap();
+    // GPU 0 MUST remain paused by thermal!
+    assert_eq!(statuses[0]["id"], 0);
+    assert_eq!(statuses[0]["paused"], true);
+    assert_eq!(statuses[0]["paused_by"], serde_json::json!(["thermal"]));
+    // GPU 1 had only api -> now unpaused!
+    assert_eq!(statuses[1]["id"], 1);
+    assert_eq!(statuses[1]["paused"], false);
+    assert_eq!(statuses[1]["paused_by"], serde_json::json!([]));
+
+    // Verify /summary reflects GPU 0 paused & GPU 1 mining
+    let (status, _, body) =
+        send_request(addr, Method::GET, "/summary", &[("X-API-Key", "k")], None).await;
+    assert_eq!(status, StatusCode::OK);
+    let summary: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(summary["gpus"][0]["status"], "paused");
+    assert_eq!(summary["gpus"][0]["paused_by"], serde_json::json!(["thermal"]));
+    assert_eq!(summary["gpus"][1]["status"], "mining");
+    assert_eq!(summary["gpus"][1]["paused_by"], serde_json::json!([]));
+
+    let _ = tx.send(());
+}
+
+#[tokio::test]
+async fn control_pool_validation_synchronous_summary_update_and_cooldown() {
+    let (srv, _) = spawn_test_server(
+        RuntimeStage::Mining,
+        Some("k"),
+        Some("pool"),
+        None,
+        false,
+        0,
+        None,
+    )
+    .await;
+
+    // Pause control must be 404 since only 'pool' is enabled
+    let (status, _, _) = send_request(
+        srv.addr,
+        Method::POST,
+        "/control/pause",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 400 on empty, ambiguous, invalid action, and out-of-range (none should consume cooldown)
+    for bad_body in [
+        br#"{}"#.as_slice(),
+        br#"{"index":1,"action":"next"}"#.as_slice(),
+        br#"{"action":"invalid"}"#.as_slice(),
+        br#"{"index":99}"#.as_slice(),
+    ] {
+        let (status, _, _) = send_request(
+            srv.addr,
+            Method::POST,
+            "/control/pool",
+            &[("X-API-Key", "k")],
+            Some(bad_body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    // Valid pool switch to index 1
+    let (status, _, body) = send_request(
+        srv.addr,
+        Method::POST,
+        "/control/pool",
+        &[("X-API-Key", "k")],
+        Some(br#"{"index":1}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let resp: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(resp["index"], 1);
+    assert_eq!(resp["url"], "stratum+tcp://backup.example.invalid:1200");
+    assert_eq!(resp["changed"], true);
+
+    // Immediate next GET /summary MUST reflect pool.index == 1 & pool.url synchronously!
+    let (status, _, body) = send_request(
+        srv.addr,
+        Method::GET,
+        "/summary",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let summary: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(summary["pool"]["index"], 1);
+    assert_eq!(
+        summary["pool"]["url"],
+        "stratum+tcp://backup.example.invalid:1200"
+    );
+
+    // Immediate GET /control/state matches
+    let (status, _, body) = send_request(
+        srv.addr,
+        Method::GET,
+        "/control/state",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let cstate: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(cstate["pool_index"], 1);
+    assert_eq!(cstate["pool_count"], 2);
+
+    // Immediate repeat POST /control/pool within 5 s -> 429 + Retry-After
+    let (status, headers, _) = send_request(
+        srv.addr,
+        Method::POST,
+        "/control/pool",
+        &[("X-API-Key", "k")],
+        Some(br#"{"action":"prev"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let retry_after: u64 = headers
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=5).contains(&retry_after));
+}
+
+#[tokio::test]
+async fn config_get_redacts_proxy_and_put_delete_overlay_0600_reload_and_cap() {
+    let (srv, reload_hits) = spawn_test_server(
+        RuntimeStage::Mining,
+        Some("k"),
+        Some("config"),
+        Some("socks5://alice:supersecretpass@127.0.0.1:1080"),
+        false,
+        MAX_RECONFIGS_PER_HOUR - 2, // 10 reloads used -> 2 remaining before cap of 12
+        Some(30),
+    )
+    .await;
+
+    // GET /config shows provenance & redacted proxy (must NEVER contain password!)
+    let (status, _, body) = send_request(
+        srv.addr,
+        Method::GET,
+        "/config",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let raw_text = String::from_utf8(body.clone()).unwrap();
+    assert!(
+        !raw_text.contains("supersecretpass"),
+        "proxy password leaked in GET /config"
+    );
+    let cfg_json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(cfg_json["proxy"], "socks5://***@127.0.0.1:1080");
+    assert_eq!(cfg_json["source"]["pools"], "cli");
+    assert_eq!(cfg_json["api"]["key_set"], true);
+    assert_eq!(cfg_json["api"]["control"], serde_json::json!(["config"]));
+    assert_eq!(cfg_json["overlay"], Value::Null);
+
+    // Invalid PUT /config returns 400 and does NOT write overlay or consume reconfig cap
+    for bad_payload in [
+        br#"{}"#.as_slice(),
+        br#"{"pools":[]}"#.as_slice(),
+        br#"{"pools":["stratum+proprietary://bad.host:1234"]}"#.as_slice(),
+        br#"{"user":""}"#.as_slice(),
+        br#"{"worker":"bad worker"}"#.as_slice(),
+    ] {
+        let (status, _, _) = send_request(
+            srv.addr,
+            Method::PUT,
+            "/config",
+            &[("X-API-Key", "k")],
+            Some(bad_payload),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    assert!(!overlay_path(&srv.state.state_dir).exists());
+    assert_eq!(reload_hits.load(Ordering::SeqCst), 0);
+
+    // Seed an OC section in existing overlay to confirm PUT /config preserves it
+    let mut oc_map = BTreeMap::new();
+    oc_map.insert(
+        "0".to_string(),
+        OverlayGpuOc {
+            lmem: Some(405),
+            ..Default::default()
+        },
+    );
+    write_overlay_atomic(
+        &srv.state.state_dir,
+        &ConfigOverlay::new("test", None, Some(oc_map)),
+    )
+    .unwrap();
+
+    // Valid PUT /config (reload #11 of 12) -> writes 0600 config.overlay.json, 202, triggers exit 73
+    let (status, _, body) = send_request(
+        srv.addr,
+        Method::PUT,
+        "/config",
+        &[("X-API-Key", "k")],
+        Some(br#"{"pools":["stratum+tcp://new.example.invalid:3333"],"user":"prl1qnew","worker":"rig99"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let resp: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(resp["reloading"], true);
+    assert_eq!(resp["exit_code"], 73);
+    assert_eq!(reload_hits.load(Ordering::SeqCst), 1);
+
+    let ov_file = overlay_path(&srv.state.state_dir);
+    assert!(ov_file.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&ov_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let loaded = load_overlay(&srv.state.state_dir).unwrap().unwrap();
+    assert_eq!(
+        loaded.config.as_ref().unwrap().user.as_deref(),
+        Some("prl1qnew")
+    );
+    assert!(loaded.oc.is_some(), "existing OC overlay should be preserved");
+
+    // DELETE /config/overlay?part=config (reload #12 of 12) -> removes config part, preserves oc, 202
+    let (status, _, body) = send_request(
+        srv.addr,
+        Method::DELETE,
+        "/config/overlay?part=config",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let resp: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(resp["reloading"], true);
+    assert_eq!(resp["exit_code"], 73);
+    assert_eq!(reload_hits.load(Ordering::SeqCst), 2);
+    let loaded_after = load_overlay(&srv.state.state_dir).unwrap().unwrap();
+    assert!(loaded_after.config.is_none());
+    assert!(loaded_after.oc.is_some());
+
+    // Hourly cap reached (12/12): next PUT /config MUST return 429 + Retry-After BEFORE writing disk
+    let (status, headers, _) = send_request(
+        srv.addr,
+        Method::PUT,
+        "/config",
+        &[("X-API-Key", "k")],
+        Some(br#"{"user":"prl1qblocked"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.contains_key(header::RETRY_AFTER));
+    assert_eq!(reload_hits.load(Ordering::SeqCst), 2);
+    let unchanged = load_overlay(&srv.state.state_dir).unwrap().unwrap();
+    assert!(unchanged.config.is_none(), "blocked PUT must not mutate overlay");
+
+    // Full DELETE /config/overlay also respects cap -> 429 before deleting
+    let (status, headers, _) = send_request(
+        srv.addr,
+        Method::DELETE,
+        "/config/overlay",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.contains_key(header::RETRY_AFTER));
+    assert!(ov_file.exists(), "blocked DELETE must not delete overlay");
+}
+
+#[tokio::test]
+async fn config_disabled_returns_404_and_delete_absent_overlay_returns_404() {
+    let (srv_no_ctrl, _) =
+        spawn_test_server(RuntimeStage::Mining, Some("k"), None, None, false, 0, None).await;
+
+    let (status, _, _) = send_request(
+        srv_no_ctrl.addr,
+        Method::GET,
+        "/config",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, _) = send_request(
+        srv_no_ctrl.addr,
+        Method::GET,
+        "/control/state",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, _) = send_request(
+        srv_no_ctrl.addr,
+        Method::GET,
+        "/stats",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // With config control enabled: DELETE on absent overlay returns 404 without triggering reload
+    let (srv_cfg, reload_hits) = spawn_test_server(
+        RuntimeStage::Mining,
+        Some("k"),
+        Some("config"),
+        None,
+        true,
+        0,
+        None,
+    )
+    .await;
+
+    let (status, _, _) = send_request(
+        srv_cfg.addr,
+        Method::DELETE,
+        "/config/overlay",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(reload_hits.load(Ordering::SeqCst), 0);
+
+    // Also verify /stats HTML dashboard when api_stats_html == true
+    let (status, headers, body) = send_request(
+        srv_cfg.addr,
+        Method::GET,
+        "/stats",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get("Content-Security-Policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("default-src 'self'")
+    );
+    assert_eq!(
+        headers
+            .get("X-Content-Type-Options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let html = String::from_utf8(body).unwrap();
+    assert!(html.contains("NVIDIA GeForce RTX 4080"));
+    assert!(html.contains("HIP_ERROR_ECC_UNCORRECTABLE"));
+
+    // And full DELETE after a PUT succeeds with 202 and removes file
+    let (status, _, _) = send_request(
+        srv_cfg.addr,
+        Method::PUT,
+        "/config",
+        &[("X-API-Key", "k")],
+        Some(br#"{"user":"prl1qupdated"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert!(overlay_path(&srv_cfg.state.state_dir).exists());
+
+    let (status, _, _) = send_request(
+        srv_cfg.addr,
+        Method::DELETE,
+        "/config/overlay",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert!(!overlay_path(&srv_cfg.state.state_dir).exists());
+    assert_eq!(reload_hits.load(Ordering::SeqCst), 2);
+}
