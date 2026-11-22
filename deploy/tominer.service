@@ -1,0 +1,36 @@
+[Unit]
+Description=tominer PearlHash GPU Miner
+Documentation=https://github.com/tominer/tominer
+After=network-online.target
+Wants=network-online.target
+After=tominer-oc-helper.service
+
+[Service]
+Type=simple
+User=tominer
+Group=tominer
+SupplementaryGroups=video render
+WorkingDirectory=/var/lib/tominer
+ExecStart=/usr/local/bin/tominer --config /etc/tominer/config.toml
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=35s
+KillSignal=SIGTERM
+
+# Hardening (Doc 08 §5)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=false
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/tominer /var/log/tominer
+
+[Install]
+WantedBy=multi-user.target

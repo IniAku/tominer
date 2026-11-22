@@ -1,0 +1,27 @@
+# Minimal rootless NVIDIA CDI container for `tominer` (Milestone M4).
+# Relies on NVIDIA Container Toolkit CDI (`--device nvidia.com/gpu=all`) to inject
+# `libcuda.so.1` and `libnvidia-ml.so.1` at runtime via `dlopen`. Zero CUDA Toolkit required.
+
+FROM docker.io/library/ubuntu:24.04 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    CUDA_MODULE_LOADING=LAZY \
+    CUDA_DEVICE_ORDER=PCI_BUS_ID \
+    TOMINER_LOG_LEVEL=info
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        libstdc++6 \
+        libgcc-s1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin tominer
+
+WORKDIR /opt/tominer
+COPY tominer /usr/local/bin/tominer
+COPY tominer-cuda.prlkb /opt/tominer/tominer-cuda.prlkb
+
+USER 10001:10001
+EXPOSE 4068
+
+ENTRYPOINT ["/usr/local/bin/tominer"]
+CMD ["--list-devices", "--json"]

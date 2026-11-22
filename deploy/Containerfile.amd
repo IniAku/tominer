@@ -1,0 +1,33 @@
+# Minimal rootless AMD ROCm/HIP container for `tominer` (Milestone M4).
+# Uses direct `dlopen("libamdhip64.so")` + `/dev/kfd` + `/dev/dri` passthrough.
+# Zero OpenCL ICDs, zero Mesa Rusticl, zero `--privileged`.
+
+FROM docker.io/library/ubuntu:24.04 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    TOMINER_LOG_LEVEL=info \
+    HSA_ENABLE_SDMA=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        libstdc++6 \
+        libgcc-s1 \
+        curl=0* || true \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        libstdc++6 \
+        libgcc-s1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin tominer
+
+# Note: In rootless Podman/Docker, mount or copy ROCm user-space `libamdhip64.so`
+# (or install rocm-hip-runtime) without any OpenCL / Rusticl ICD packages.
+WORKDIR /opt/tominer
+COPY tominer /usr/local/bin/tominer
+COPY tominer-hip.prlkb /opt/tominer/tominer-hip.prlkb
+
+USER 10001:10001
+EXPOSE 4068
+
+ENTRYPOINT ["/usr/local/bin/tominer"]
+CMD ["--list-devices", "--json"]

@@ -1,0 +1,30 @@
+[Unit]
+Description=tominer Privileged OC Helper (Least-Privilege Socket Service)
+Documentation=https://github.com/tominer/tominer
+Before=tominer.service
+
+[Service]
+Type=simple
+User=root
+Group=tominer
+RuntimeDirectory=tominer
+RuntimeDirectoryMode=0750
+ExecStart=/usr/local/bin/tominer-oc-helper --socket /run/tominer/oc-helper.sock --socket-mode 0660 --socket-group tominer
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+KillSignal=SIGTERM
+
+# Least-privilege isolation: no network, no home access, strict fs except sysfs/NVML
+PrivateNetwork=true
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelModules=true
+RestrictSUIDSGID=true
+LockPersonality=true
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE
+ReadOnlyPaths=/usr /etc
+
+[Install]
+WantedBy=multi-user.target
