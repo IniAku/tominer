@@ -1,12 +1,19 @@
 //! `tominer` workspace automation (`cargo xtask ...`).
 
+mod bundle_prlkb;
+mod hipcc;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+use crate::bundle_prlkb::{verify_prlkb, BundleError};
+use crate::hipcc::{build_hip_bundle, resolve_targets, HipBuildError, HipBuildOptions};
 
 const FORBIDDEN_CORE_DEPS: &[&str] = &[
     "tokio",
@@ -50,6 +57,22 @@ enum XtaskError {
 
     #[error("`cargo test --workspace --all-features` failed with exit code {0:?}")]
     TestsFailed(Option<i32>),
+
+    #[error("HIP kernel build failed: {0}")]
+    HipBuild(#[from] HipBuildError),
+
+    #[error("bundle verification failed: {0}")]
+    Bundle(#[from] BundleError),
+
+    #[error("unsupported vendor request: {0}")]
+    UnsupportedVendor(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum KernelVendor {
+    Amd,
+    Nvidia,
+    All,
 }
 
 #[derive(Debug, Parser)]
@@ -71,11 +94,49 @@ enum Commands {
         json: bool,
     },
 
-    /// Offline CUDA (`nvcc`) and HIP (`hipcc`) kernel compilation matrix (Milestone M1).
-    BuildKernels,
+    /// Offline CUDA (`nvcc`) and HIP (`amdclang++`) kernel compilation matrix (Milestone M1).
+    BuildKernels {
+        /// GPU vendor kernel suite to compile (`amd`, `nvidia`, or `all`).
+        #[arg(long, value_enum, default_value_t = KernelVendor::Amd)]
+        vendor: KernelVendor,
+        /// Comma-separated target list (e.g. `gfx1030,gfx1031,gfx1032,gfx10-3-generic`).
+        #[arg(long, value_delimiter = ',')]
+        targets: Option<Vec<String>>,
+        /// Include RDNA3 (`gfx1100..1103`) and RDNA4 (`gfx1200..1201`) in addition to RDNA2.
+        #[arg(long)]
+        all_amd: bool,
+        /// Output `.prlkb` bundle path (defaults to `target/prlkb/tominer-hip.prlkb`).
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Keep intermediate `.hsaco` object files under `target/prlkb/hsaco-obj/`.
+        #[arg(long)]
+        keep_intermediates: bool,
+        /// Emit machine-readable JSON summary to stdout.
+        #[arg(long)]
+        json: bool,
+    },
 
-    /// Package compiled CUBIN/PTX/HSACO objects into plain SHA-256 `.prlkb` bundle (Milestone M1/M4).
-    Bundle,
+    /// Package or verify plain SHA-256 `.prlkb` kernel bundles (Milestone M1/M4).
+    Bundle {
+        /// Verify an existing `.prlkb` bundle file instead of building one.
+        #[arg(long)]
+        verify: Option<PathBuf>,
+        /// GPU vendor bundle to build when `--verify` is not specified.
+        #[arg(long, value_enum, default_value_t = KernelVendor::Amd)]
+        vendor: KernelVendor,
+        /// Comma-separated target list when building a bundle.
+        #[arg(long, value_delimiter = ',')]
+        targets: Option<Vec<String>>,
+        /// Include RDNA3 and RDNA4 targets when building an AMD bundle.
+        #[arg(long)]
+        all_amd: bool,
+        /// Output `.prlkb` bundle path.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Emit machine-readable JSON summary to stdout.
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Verify release binary hardening (`PIE`, `Full RELRO`, `NX`, `CET/CFG`) (Milestone M4).
     VerifyRelease,
@@ -89,17 +150,56 @@ struct CiM0Report {
     workspace_tests_run: bool,
 }
 
+#[derive(Debug, Serialize)]
+struct BuildKernelsJsonReport {
+    status: &'static str,
+    vendor: &'static str,
+    output_path: String,
+    build_id: String,
+    compiler_version: String,
+    targets: Vec<String>,
+    entry_count: usize,
+    total_bytes: usize,
+    bundle_sha256: String,
+}
+
+#[derive(Debug, Serialize)]
+struct VerifyBundleJsonReport {
+    status: &'static str,
+    path: String,
+    build_id: String,
+    format_version: u32,
+    kernel_abi_version: u32,
+    entry_count: usize,
+    total_bytes: usize,
+    bundle_sha256: String,
+}
+
 fn main() {
     let cli = Cli::parse();
     let res = match cli.command {
         Commands::CiM0 { skip_tests, json } => run_ci_m0(skip_tests, json),
-        Commands::BuildKernels => {
-            println!("xtask build-kernels: scheduled for Milestone M1 (offline nvcc/hipcc kernel matrix).");
-            Ok(())
-        }
-        Commands::Bundle => {
-            println!("xtask bundle: scheduled for Milestone M1/M4 (plain SHA-256 PRLKB-BUNDLE-V1 builder).");
-            Ok(())
+        Commands::BuildKernels {
+            vendor,
+            targets,
+            all_amd,
+            output,
+            keep_intermediates,
+            json,
+        } => run_build_kernels(vendor, targets, all_amd, output, keep_intermediates, json),
+        Commands::Bundle {
+            verify,
+            vendor,
+            targets,
+            all_amd,
+            output,
+            json,
+        } => {
+            if let Some(path) = verify {
+                run_verify_bundle(&path, json)
+            } else {
+                run_build_kernels(vendor, targets, all_amd, output, false, json)
+            }
         }
         Commands::VerifyRelease => {
             println!("xtask verify-release: scheduled for Milestone M4 (PIE + Full RELRO + NX + CET/CFG gate).");
@@ -124,6 +224,100 @@ fn find_workspace_root() -> Result<PathBuf, XtaskError> {
     } else {
         Err(XtaskError::WorkspaceRootNotFound(root))
     }
+}
+
+fn run_build_kernels(
+    vendor: KernelVendor,
+    targets: Option<Vec<String>>,
+    all_amd: bool,
+    output: Option<PathBuf>,
+    keep_intermediates: bool,
+    json_output: bool,
+) -> Result<(), XtaskError> {
+    let root = find_workspace_root()?;
+    match vendor {
+        KernelVendor::Amd => {
+            let resolved_targets = resolve_targets(targets.as_deref(), all_amd);
+            let output_path =
+                output.unwrap_or_else(|| root.join("target/prlkb/tominer-hip.prlkb"));
+            let opts = HipBuildOptions {
+                targets: resolved_targets,
+                output_path,
+                keep_intermediates,
+            };
+            let report = build_hip_bundle(&root, &opts)?;
+            if json_output {
+                let payload = BuildKernelsJsonReport {
+                    status: "ok",
+                    vendor: "amd",
+                    output_path: report.output_path.display().to_string(),
+                    build_id: report.build_id,
+                    compiler_version: report.compiler_version,
+                    targets: report.targets,
+                    entry_count: report.entry_count,
+                    total_bytes: report.total_bytes,
+                    bundle_sha256: report.bundle_sha256,
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "built AMD HIP bundle '{}' ({} entries, {} bytes, sha256={})",
+                    report.output_path.display(),
+                    report.entry_count,
+                    report.total_bytes,
+                    report.bundle_sha256
+                );
+                println!("  build_id: {}", report.build_id);
+                println!("  compiler: {}", report.compiler_version);
+                println!("  targets:  {}", report.targets.join(", "));
+            }
+            Ok(())
+        }
+        KernelVendor::Nvidia => Err(XtaskError::UnsupportedVendor(
+            "NVIDIA offline CUDA/PTX kernel matrix is scheduled for Milestone M2 (use `--vendor amd` for M1)".to_string(),
+        )),
+        KernelVendor::All => Err(XtaskError::UnsupportedVendor(
+            "`--vendor all` requires NVIDIA CUDA kernels (scheduled for Milestone M2); use `--vendor amd` for M1".to_string(),
+        )),
+    }
+}
+
+fn run_verify_bundle(path: &Path, json_output: bool) -> Result<(), XtaskError> {
+    let bytes = fs::read(path).map_err(|source| XtaskError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let verified = verify_prlkb(&bytes)?;
+    let bundle_sha256 = hex::encode(Sha256::digest(&bytes));
+    if json_output {
+        let payload = VerifyBundleJsonReport {
+            status: "ok",
+            path: path.display().to_string(),
+            build_id: verified.manifest.build_id,
+            format_version: verified.format_version,
+            kernel_abi_version: verified.kernel_abi_version,
+            entry_count: verified.manifest.entries.len(),
+            total_bytes: bytes.len(),
+            bundle_sha256,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+    } else {
+        println!(
+            "verified '{}' OK: {} entries, {} bytes, build_id={}, sha256={}",
+            path.display(),
+            verified.manifest.entries.len(),
+            bytes.len(),
+            verified.manifest.build_id,
+            bundle_sha256
+        );
+    }
+    Ok(())
 }
 
 fn run_ci_m0(skip_tests: bool, json_output: bool) -> Result<(), XtaskError> {

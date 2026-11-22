@@ -1,0 +1,431 @@
+//! Offline AMD HIP (`amdclang++`) kernel compiler and `.prlkb` bundle builder.
+//!
+//! Compiles clean-room HIP kernels under `kernels/hip/` directly to raw AMDGPU ELF64
+//! HSACO objects (`--offload-device-only --no-gpu-bundle-output`, `e_machine == 224`)
+//! with deterministic debug path remapping and zero runtime `comgr` / OpenCL involvement.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use crate::bundle_prlkb::{
+    build_prlkb, verify_prlkb, BundleError, BundleInput, ELF_MACHINE_AMDGPU,
+};
+
+pub const DEFAULT_RDNA2_TARGETS: &[&str] = &[
+    "gfx1030",
+    "gfx1031",
+    "gfx1032",
+    "gfx10-3-generic",
+];
+
+pub const ALL_AMD_EXTRA_TARGETS: &[&str] = &[
+    "gfx1100",
+    "gfx1101",
+    "gfx1102",
+    "gfx1103",
+    "gfx1200",
+    "gfx1201",
+];
+
+#[derive(Debug, Clone, Copy)]
+struct KernelSpec {
+    source_file: &'static str,
+    id_suffix: &'static str,
+    role: &'static str,
+    wave32_dot4: bool,
+    symbols: &'static [&'static str],
+}
+
+const HIP_KERNELS: &[KernelSpec] = &[
+    KernelSpec {
+        source_file: "challenge_blake3.hip",
+        id_suffix: "challenge-v1",
+        role: "challenge",
+        wave32_dot4: false,
+        symbols: &["prl_challenge_blake3_search"],
+    },
+    KernelSpec {
+        source_file: "clock_probe.hip",
+        id_suffix: "clockprobe-v1",
+        role: "clock_probe",
+        wave32_dot4: false,
+        symbols: &["prl_clock_probe"],
+    },
+    KernelSpec {
+        source_file: "gemm_rdna2_dot4.hip",
+        id_suffix: "gemm-dot4-v1",
+        role: "noisygemm",
+        wave32_dot4: true,
+        symbols: &["prl_gemm_rdna2_dot4_slice"],
+    },
+    KernelSpec {
+        source_file: "jobprep.hip",
+        id_suffix: "jobprep-v1",
+        role: "jobprep",
+        wave32_dot4: false,
+        symbols: &[
+            "prl_jobprep_expand_b_and_leaves",
+            "prl_jobprep_gen_a_leaves",
+            "prl_jobprep_gen_uv",
+            "prl_jobprep_merkle_level",
+            "prl_jobprep_zero_cv",
+        ],
+    },
+    KernelSpec {
+        source_file: "vram_check.hip",
+        id_suffix: "vramcheck-v1",
+        role: "vram_check",
+        wave32_dot4: false,
+        symbols: &["prl_vram_check_verify", "prl_vram_check_write"],
+    },
+];
+
+#[derive(Debug, Error)]
+pub enum HipBuildError {
+    #[error("AMD HIP compiler (`amdclang++`) not found (checked TOMINER_AMDCLANG, /opt/rocm/bin/amdclang++, PATH)")]
+    CompilerNotFound,
+
+    #[error("I/O error at '{path}': {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("amdclang++ failed compiling '{source_file}' for '{arch}' (exit {code:?}):\n{stderr}")]
+    CompileFailed {
+        source_file: String,
+        arch: String,
+        code: Option<i32>,
+        stderr: String,
+    },
+
+    #[error("compiled HSACO '{artifact_id}' missing expected kernel symbol(s): {missing}")]
+    MissingSymbols {
+        artifact_id: String,
+        missing: String,
+    },
+
+    #[error("bundle packaging failed: {0}")]
+    Bundle(#[from] BundleError),
+}
+
+#[derive(Debug, Clone)]
+pub struct HipBuildOptions {
+    pub targets: Vec<String>,
+    pub output_path: PathBuf,
+    pub keep_intermediates: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct HipBuildReport {
+    pub output_path: PathBuf,
+    pub build_id: String,
+    pub compiler_version: String,
+    pub targets: Vec<String>,
+    pub entry_count: usize,
+    pub total_bytes: usize,
+    pub bundle_sha256: String,
+}
+
+pub fn resolve_targets(custom_targets: Option<&[String]>, all_amd: bool) -> Vec<String> {
+    if let Some(list) = custom_targets {
+        if !list.is_empty() {
+            return list.to_vec();
+        }
+    }
+    let mut out: Vec<String> = DEFAULT_RDNA2_TARGETS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    if all_amd {
+        out.extend(ALL_AMD_EXTRA_TARGETS.iter().map(|s| (*s).to_string()));
+    }
+    out
+}
+
+pub fn find_amdclang() -> Result<PathBuf, HipBuildError> {
+    if let Ok(env_path) = std::env::var("TOMINER_AMDCLANG") {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    let rocm_default = PathBuf::from("/opt/rocm/bin/amdclang++");
+    if rocm_default.is_file() {
+        return Ok(rocm_default);
+    }
+    if let Ok(output) = Command::new("amdclang++").arg("--version").output() {
+        if output.status.success() {
+            return Ok(PathBuf::from("amdclang++"));
+        }
+    }
+    Err(HipBuildError::CompilerNotFound)
+}
+
+fn query_compiler_version(compiler: &Path) -> Result<String, HipBuildError> {
+    let out = Command::new(compiler)
+        .arg("--version")
+        .output()
+        .map_err(|source| HipBuildError::Io {
+            path: compiler.to_path_buf(),
+            source,
+        })?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let first_line = stdout.lines().next().unwrap_or("amdclang++").trim();
+    Ok(first_line.to_string())
+}
+
+fn hash_hip_source_tree(hip_dir: &Path) -> Result<String, HipBuildError> {
+    let mut files = Vec::new();
+    collect_files_sorted(hip_dir, &mut files)?;
+    files.sort();
+
+    let mut hasher = Sha256::new();
+    for path in files {
+        let rel = path.strip_prefix(hip_dir).unwrap_or(&path);
+        hasher.update(rel.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+        let bytes = fs::read(&path).map_err(|source| HipBuildError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        hasher.update(&bytes);
+        hasher.update(b"\0");
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn collect_files_sorted(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), HipBuildError> {
+    let entries = fs::read_dir(dir).map_err(|source| HipBuildError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files_sorted(&path, out)?;
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Extracts all defined global/weak function symbol names from an ELF64 LE object.
+pub fn extract_elf64_defined_symbols(elf: &[u8]) -> BTreeSet<String> {
+    let mut syms = BTreeSet::new();
+    if elf.len() < 64 || &elf[0..4] != b"\x7fELF" || elf[4] != 2 || elf[5] != 1 {
+        return syms;
+    }
+    let e_shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+    let e_shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+    let e_shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+    if e_shoff == 0 || e_shentsize < 64 || e_shnum == 0 {
+        return syms;
+    }
+
+    let read_shdr = |idx: usize| -> Option<(u32, usize, usize, u32, usize)> {
+        let off = e_shoff.checked_add(idx.checked_mul(e_shentsize)?)?;
+        if off + 64 > elf.len() {
+            return None;
+        }
+        let sh_type = u32::from_le_bytes(elf[off + 4..off + 8].try_into().ok()?);
+        let sh_offset = u64::from_le_bytes(elf[off + 24..off + 32].try_into().ok()?) as usize;
+        let sh_size = u64::from_le_bytes(elf[off + 32..off + 40].try_into().ok()?) as usize;
+        let sh_link = u32::from_le_bytes(elf[off + 40..off + 44].try_into().ok()?);
+        let sh_entsize = u64::from_le_bytes(elf[off + 56..off + 64].try_into().ok()?) as usize;
+        Some((sh_type, sh_offset, sh_size, sh_link, sh_entsize))
+    };
+
+    // SHT_SYMTAB = 2, SHT_DYNSYM = 11
+    for idx in 0..e_shnum {
+        let Some((sh_type, sh_offset, sh_size, sh_link, sh_entsize)) = read_shdr(idx) else {
+            continue;
+        };
+        if (sh_type != 2 && sh_type != 11) || sh_entsize < 24 {
+            continue;
+        }
+        let Some((_, str_offset, str_size, _, _)) = read_shdr(sh_link as usize) else {
+            continue;
+        };
+        if sh_offset + sh_size > elf.len() || str_offset + str_size > elf.len() {
+            continue;
+        }
+        let strtab = &elf[str_offset..str_offset + str_size];
+        let count = sh_size / sh_entsize;
+        for i in 0..count {
+            let sym_off = sh_offset + i * sh_entsize;
+            let st_name = u32::from_le_bytes(elf[sym_off..sym_off + 4].try_into().unwrap()) as usize;
+            let st_shndx = u16::from_le_bytes(elf[sym_off + 6..sym_off + 8].try_into().unwrap());
+            if st_shndx == 0 || st_name >= strtab.len() {
+                continue;
+            }
+            let tail = &strtab[st_name..];
+            let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+            if let Ok(name) = std::str::from_utf8(&tail[..end]) {
+                if !name.is_empty() {
+                    syms.insert(name.to_string());
+                }
+            }
+        }
+    }
+    syms
+}
+
+/// Compiles all 5 HIP kernels across `opts.targets` and emits a verified `.prlkb` bundle.
+pub fn build_hip_bundle(
+    workspace_root: &Path,
+    opts: &HipBuildOptions,
+) -> Result<HipBuildReport, HipBuildError> {
+    let compiler = find_amdclang()?;
+    let compiler_version = query_compiler_version(&compiler)?;
+    let hip_dir = workspace_root.join("kernels/hip");
+    let src_hash = hash_hip_source_tree(&hip_dir)?;
+    let ver_hash = hex::encode(Sha256::digest(compiler_version.as_bytes()));
+    let build_id = format!("rocm-{}-src-{}", &ver_hash[..8], &src_hash[..12]);
+
+    let scratch_dir = workspace_root.join("target/prlkb/hsaco-obj");
+    fs::create_dir_all(&scratch_dir).map_err(|source| HipBuildError::Io {
+        path: scratch_dir.clone(),
+        source,
+    })?;
+
+    let prefix_map = format!("-fdebug-prefix-map={}=.", workspace_root.display());
+    let mut inputs = Vec::with_capacity(opts.targets.len() * HIP_KERNELS.len());
+
+    for arch in &opts.targets {
+        let profile = if arch == "gfx10-3-generic" {
+            "generic_isa"
+        } else {
+            "standard"
+        };
+
+        for spec in HIP_KERNELS {
+            let artifact_id = format!("amd-{arch}-{}", spec.id_suffix);
+            let src_path = hip_dir.join(spec.source_file);
+            let out_hsaco = scratch_dir.join(format!("{artifact_id}.hsaco"));
+
+            let mut cmd = Command::new(&compiler);
+            cmd.arg("-x")
+                .arg("hip")
+                .arg(format!("--offload-arch={arch}"))
+                .arg("--offload-device-only")
+                .arg("--no-gpu-bundle-output")
+                .arg("-O3")
+                .arg("-gline-tables-only")
+                .arg(&prefix_map)
+                .arg("-I")
+                .arg(&hip_dir);
+
+            if spec.wave32_dot4 {
+                cmd.arg("-mno-wavefrontsize64").arg("-DPRL_RDNA2_DOT4=1");
+            }
+
+            cmd.arg("-o").arg(&out_hsaco).arg(&src_path);
+
+            let output = cmd.output().map_err(|source| HipBuildError::Io {
+                path: compiler.clone(),
+                source,
+            })?;
+            if !output.status.success() {
+                return Err(HipBuildError::CompileFailed {
+                    source_file: spec.source_file.to_string(),
+                    arch: arch.clone(),
+                    code: output.status.code(),
+                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                });
+            }
+
+            let payload = fs::read(&out_hsaco).map_err(|source| HipBuildError::Io {
+                path: out_hsaco.clone(),
+                source,
+            })?;
+
+            // Verify every expected kernel symbol is exported in the HSACO ELF.
+            let exported = extract_elf64_defined_symbols(&payload);
+            let missing: Vec<&str> = spec
+                .symbols
+                .iter()
+                .copied()
+                .filter(|sym| !exported.contains(*sym))
+                .collect();
+            if !missing.is_empty() {
+                return Err(HipBuildError::MissingSymbols {
+                    artifact_id,
+                    missing: missing.join(", "),
+                });
+            }
+
+            inputs.push(BundleInput {
+                artifact_id,
+                vendor: "amd".to_string(),
+                arch: arch.clone(),
+                role: spec.role.to_string(),
+                profile: profile.to_string(),
+                format: "hsaco_elf".to_string(),
+                elf_machine: Some(ELF_MACHINE_AMDGPU),
+                min_driver: "6.2".to_string(),
+                symbols: spec.symbols.iter().map(|s| (*s).to_string()).collect(),
+                payload,
+            });
+        }
+    }
+
+    if !opts.keep_intermediates {
+        let _ = fs::remove_dir_all(&scratch_dir);
+    }
+
+    let bundle_bytes = build_prlkb(&build_id, inputs, true)?;
+    let verified = verify_prlkb(&bundle_bytes)?;
+    let bundle_sha256 = hex::encode(Sha256::digest(&bundle_bytes));
+
+    if let Some(parent) = opts.output_path.parent() {
+        fs::create_dir_all(parent).map_err(|source| HipBuildError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let tmp_path = opts.output_path.with_extension("prlkb.tmp");
+    fs::write(&tmp_path, &bundle_bytes).map_err(|source| HipBuildError::Io {
+        path: tmp_path.clone(),
+        source,
+    })?;
+    fs::rename(&tmp_path, &opts.output_path).map_err(|source| HipBuildError::Io {
+        path: opts.output_path.clone(),
+        source,
+    })?;
+
+    Ok(HipBuildReport {
+        output_path: opts.output_path.clone(),
+        build_id,
+        compiler_version,
+        targets: opts.targets.clone(),
+        entry_count: verified.manifest.entries.len(),
+        total_bytes: bundle_bytes.len(),
+        bundle_sha256,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_targets_match_m1_rdna2_set() {
+        let t = resolve_targets(None, false);
+        assert_eq!(
+            t,
+            vec!["gfx1030", "gfx1031", "gfx1032", "gfx10-3-generic"]
+        );
+        let all = resolve_targets(None, true);
+        assert_eq!(all.len(), 10);
+        assert!(all.contains(&"gfx1100".to_string()));
+        assert!(all.contains(&"gfx1201".to_string()));
+    }
+}
