@@ -6,7 +6,7 @@
 //! - Isolated Single-GPU Mode (`TOMINER_INTERNAL_ISOLATE_GPU=<pci>`): zero pool connections and
 //!   zero HTTP server; communicates exclusively with the supervisor broker over `PRLI` IPC.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,21 +32,24 @@ use tominer_core::types::{
     GpuLifecycleState, GpuRuntimeSnapshot, GpuSensors, PauseReason, PciBusId, PoolRuntimeSnapshot,
     RigRuntimeSnapshot, RuntimeStage, WorkerDeviceDescriptor,
 };
-use tominer_hal::{GpuDevice, GpuIdentity, QuarantineConfig, StreamPriority, VerifiedBundle};
+use tominer_hal::{
+    GpuDevice, GpuIdentity, PearlGeometry, QuarantineConfig, StreamPriority, TileDispatchConfig,
+    VerifiedBundle,
+};
 use tominer_hwmon::{RigSensorSnapshot, CONTROL_TICK_SECS, SAMPLER_POLL_INTERVAL};
 use tominer_pearl::{
-    compute_header_hash, encode_plain_proof_wire, launch_gemm_slice_and_collect_hits,
-    prepare_gpu_job, run_startup_selftest, AbortFanout, CandidateHit, CandidateSender,
-    FrozenNonceFrame, GpuChallengeRunner, GpuHashrateMeter, ProofWorker, ProofWorkerConfig,
-    ProofWorkerEvent, SelfTestFaultInjection, MERKLE_CHUNK_BYTES,
+    compute_header_hash, encode_plain_proof_wire, prepare_gpu_job, run_startup_selftest,
+    AbortFanout, CandidateHit, CandidateSender, FrozenNonceFrame, GpuChallengeRunner,
+    GpuHashrateMeter, ProofWorker, ProofWorkerConfig, ProofWorkerEvent, SelfTestFaultInjection,
+    SliceExecutor, MERKLE_CHUNK_BYTES,
 };
 use tominer_stratum::{
     ChallengeSolver, ChannelChallengeSolver, CpuBlake3ChallengeSolver, PoolManager,
-    PoolManagerConfig, PoolSwitchCommand,
+    PoolManagerConfig, PoolManagerHandle, PoolSwitchCommand,
 };
 
 use crate::cli::DaemonRuntimeOpts;
-use crate::gpu_runtime::{discover_compute_targets, start_gpu_runtime};
+use crate::gpu_runtime::{compute_slice_dispatch, discover_compute_targets, start_gpu_runtime};
 use crate::hotkeys;
 use crate::hwmon_wiring;
 use crate::list_devices::discover_devices;
@@ -663,12 +666,36 @@ async fn run_isolated_worker_async(
                     abort_for_gpu.register_pinned_ptr(0, cancel_pinned.host_ptr as *const AtomicU32);
                 }
 
+                let mut slice_exec = match SliceExecutor::new(dev.as_ref(), lane.as_ref()) {
+                    Ok(exec) => exec,
+                    Err(err) => {
+                        abort_for_gpu.unregister_gpu(0);
+                        let _ = dev.free_pinned_mapped(cancel_pinned);
+                        let _ = dev.destroy_stream(shadow_stream);
+                        let _ = dev.destroy_stream(active_stream);
+                        let detail = format!("SliceExecutor init failed: {err}");
+                        write_fault_report_file(pci_bus_id.as_str(), -1, "init", &detail);
+                        send_ipc_locked(
+                            &ipc_for_gpu,
+                            WorkerToSupervisor::FaultReport {
+                                pci_bus_id: pci_bus_id.as_str().to_string(),
+                                driver_code: -1,
+                                stage: "init".to_string(),
+                                detail,
+                            },
+                        );
+                        trigger_for_gpu(EXIT_GPU_FAULT);
+                        return;
+                    }
+                };
+
                 let challenge_runner = GpuChallengeRunner::new();
                 let mut meter = GpuHashrateMeter::new();
                 let mut active_job: Option<Arc<ActiveJob>> = None;
                 let mut active_gpu_job: Option<tominer_pearl::PreparedGpuJob> = None;
                 let mut active_frame: Option<Arc<FrozenNonceFrame>> = None;
                 let mut active_zero_cache: Option<Arc<tominer_pearl::ZeroCvCache>> = None;
+                let mut active_tile_cfg: Option<TileDispatchConfig> = None;
                 let mut nonce_prefix: u64 = 0;
                 let mut nonce_stride: u64 = 1;
                 let mut nonce_counter: u64 = 0;
@@ -729,6 +756,7 @@ async fn run_isolated_worker_async(
                                     .map(|j| j.job_generation != assigned.job.job_generation)
                                     .unwrap_or(true);
                                 if is_new {
+                                    let _ = dev.reset_l2_persistence(active_stream);
                                     if let Some(old) = active_gpu_job.take() {
                                         old.free_all(dev.as_ref());
                                     }
@@ -742,6 +770,25 @@ async fn run_isolated_worker_async(
                                         assigned.job.params,
                                     ) {
                                         Ok(prep) => {
+                                            let geom = PearlGeometry {
+                                                m: assigned.job.params.m,
+                                                n: assigned.job.params.n,
+                                                k: assigned.job.params.k,
+                                                rank: assigned.job.params.rank,
+                                                tile_h: assigned.job.params.rows_pattern,
+                                                tile_w: assigned.job.params.cols_pattern,
+                                            };
+                                            let tile_cfg = lane.default_tile_config(&geom);
+                                            let persist_bytes =
+                                                tile_cfg.a_band_bytes.min(prep.a_buf.bytes);
+                                            if persist_bytes > 0 {
+                                                let _ = dev.configure_l2_persistence(
+                                                    active_stream,
+                                                    prep.a_buf.ptr,
+                                                    persist_bytes,
+                                                    0.75,
+                                                );
+                                            }
                                             let frame = Arc::new(FrozenNonceFrame {
                                                 job_generation: assigned.job.job_generation,
                                                 job_id: assigned.job.job_id.clone(),
@@ -752,10 +799,12 @@ async fn run_isolated_worker_async(
                                                 root_a: prep.root_a,
                                                 root_b: prep.root_b,
                                             });
+                                            slice_exec.reset_sync_warmup();
                                             active_zero_cache =
                                                 Some(Arc::new(prep.zero_cv_cache.clone()));
                                             active_frame = Some(frame);
                                             active_gpu_job = Some(prep);
+                                            active_tile_cfg = Some(tile_cfg);
                                             active_job = Some(Arc::new(assigned.job));
                                             nonce_prefix = assigned.nonce_start;
                                             nonce_stride = assigned.nonce_stride.max(1);
@@ -786,9 +835,11 @@ async fn run_isolated_worker_async(
                                 }
                             }
                             None => {
+                                let _ = dev.reset_l2_persistence(active_stream);
                                 if let Some(old) = active_gpu_job.take() {
                                     old.free_all(dev.as_ref());
                                 }
+                                active_tile_cfg = None;
                                 active_job = None;
                                 if last_hb.elapsed() >= Duration::from_secs(1) {
                                     last_hb = Instant::now();
@@ -813,19 +864,20 @@ async fn run_isolated_worker_async(
                         }
                     }
 
-                    let (Some(job), Some(gpu_job), Some(frame), Some(zero_cache)) = (
+                    let (Some(job), Some(gpu_job), Some(frame), Some(zero_cache), Some(tile_cfg)) = (
                         active_job.as_ref(),
                         active_gpu_job.as_ref(),
                         active_frame.as_ref(),
                         active_zero_cache.as_ref(),
+                        active_tile_cfg,
                     ) else {
                         std::thread::sleep(Duration::from_millis(25));
                         continue;
                     };
 
                     let p = job.params;
-                    let slice_rows = (p.rows_pattern * 8).min(p.m - next_row_start);
-                    let nonce_count = 32u32;
+                    let (slice_rows, nonce_count) =
+                        compute_slice_dispatch(&p, &tile_cfg, next_row_start);
                     let nonce_base = (nonce_prefix & !0xFFFF_FFFF_FFFF)
                         | ((nonce_prefix.wrapping_add(nonce_counter)) & 0xFFFF_FFFF_FFFF);
                     nonce_counter = nonce_counter
@@ -834,9 +886,8 @@ async fn run_isolated_worker_async(
                     let expected_epoch = cancel_atomic.load(Ordering::Acquire);
 
                     let slice_start = Instant::now();
-                    match launch_gemm_slice_and_collect_hits(
+                    match slice_exec.execute_slice(
                         dev.as_ref(),
-                        lane.as_ref(),
                         active_stream,
                         gpu_job,
                         &job.target_be,
@@ -846,6 +897,7 @@ async fn run_isolated_worker_async(
                         nonce_count,
                         job.job_generation,
                         cancel_pinned.device_ptr,
+                        Some(cancel_atomic),
                         expected_epoch,
                     ) {
                         Ok(hits) => {
@@ -876,7 +928,7 @@ async fn run_isolated_worker_async(
                                 );
                             }
 
-                            for rec in hits {
+                            for &rec in hits {
                                 let a_leaf = ((rec.tile_row as u64) * (p.k as u64))
                                     / (MERKLE_CHUNK_BYTES as u64);
                                 let b_leaf = ((rec.tile_col as u64) * (p.k as u64))
@@ -924,6 +976,8 @@ async fn run_isolated_worker_async(
                 }
 
                 abort_for_gpu.unregister_gpu(0);
+                let _ = dev.reset_l2_persistence(active_stream);
+                slice_exec.free_all(dev.as_ref());
                 if let Some(old) = active_gpu_job.take() {
                     old.free_all(dev.as_ref());
                 }
@@ -1405,6 +1459,17 @@ async fn run_shared_worker_core(
     let mut hotkeys_guard = hotkeys::spawn_tty_hotkeys(pool_handle.clone(), cfg.pools.len());
     let mut tips_engine = tips::TipsEngine::from_resolved(&cfg);
     let worker_started_at = Instant::now();
+    let mut share_attribution = ShareAttributionState::new(
+        gpu_runtime.as_ref().map(|rt| rt.submitted_share_queue()),
+    );
+    sync_rig_pool_and_counters(
+        &snapshot,
+        &pool_handle,
+        worker_started_at,
+        &mut share_attribution,
+    );
+    let mut pool_sync_tick = tokio::time::interval(Duration::from_millis(50));
+    pool_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut sensor_tick = tokio::time::interval(SAMPLER_POLL_INTERVAL);
     sensor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut safety_tick = tokio::time::interval(Duration::from_secs(CONTROL_TICK_SECS));
@@ -1423,6 +1488,14 @@ async fn run_shared_worker_core(
         tokio::select! {
             res = &mut exit_rx => break res.unwrap_or(EXIT_OK),
             _ = tokio::signal::ctrl_c() => break EXIT_OK,
+            _ = pool_sync_tick.tick() => {
+                sync_rig_pool_and_counters(
+                    &snapshot,
+                    &pool_handle,
+                    worker_started_at,
+                    &mut share_attribution,
+                );
+            }
             _ = sensor_tick.tick() => {
                 if let Some(ref sampler) = sensor_sampler {
                     let sensor_snap = sampler.snapshot();
@@ -1503,6 +1576,137 @@ async fn run_shared_worker_core(
     }
 
     exit_code
+}
+
+/// Tracks per-GPU share attribution from the `ProofWorker` submission FIFO against
+/// cumulative `PoolManager` `ShareCounters` deltas.
+struct ShareAttributionState {
+    submitted_queue: Option<Arc<Mutex<VecDeque<PciBusId>>>>,
+    last_accepted: u64,
+    last_rejected: u64,
+    last_stale: u64,
+    per_gpu_accepted: HashMap<PciBusId, u64>,
+    per_gpu_rejected: HashMap<PciBusId, u64>,
+}
+
+impl ShareAttributionState {
+    fn new(submitted_queue: Option<Arc<Mutex<VecDeque<PciBusId>>>>) -> Self {
+        Self {
+            submitted_queue,
+            last_accepted: 0,
+            last_rejected: 0,
+            last_stale: 0,
+            per_gpu_accepted: HashMap::new(),
+            per_gpu_rejected: HashMap::new(),
+        }
+    }
+
+    /// Consumes FIFO share attribution deltas before updating the lock-free snapshot via `rcu`.
+    fn advance(&mut self, accepted: u64, rejected: u64, stale: u64) {
+        let delta_stale = stale.saturating_sub(self.last_stale);
+        let delta_acc = accepted.saturating_sub(self.last_accepted);
+        let delta_rej = rejected.saturating_sub(self.last_rejected);
+        self.last_stale = stale;
+        self.last_accepted = accepted;
+        self.last_rejected = rejected;
+
+        if delta_stale == 0 && delta_acc == 0 && delta_rej == 0 {
+            return;
+        }
+        let Some(ref queue) = self.submitted_queue else {
+            return;
+        };
+        let Ok(mut q) = queue.lock() else {
+            return;
+        };
+        for _ in 0..delta_stale {
+            let _ = q.pop_front();
+        }
+        for _ in 0..delta_acc {
+            if let Some(pci) = q.pop_front() {
+                *self.per_gpu_accepted.entry(pci).or_insert(0) += 1;
+            }
+        }
+        for _ in 0..delta_rej {
+            if let Some(pci) = q.pop_front() {
+                *self.per_gpu_rejected.entry(pci).or_insert(0) += 1;
+            }
+        }
+    }
+}
+
+/// Syncs `PoolManager` runtime state, `ShareCounters`, uptime, and per-GPU share counts into
+/// the shared worker's `RigRuntimeSnapshot` (matching `broker.rs::sync_rig_pool_and_counters`).
+fn sync_rig_pool_and_counters(
+    snapshot: &Arc<ArcSwap<RigRuntimeSnapshot>>,
+    pool_handle: &PoolManagerHandle,
+    started_at: Instant,
+    attribution: &mut ShareAttributionState,
+) {
+    let pool_snap = pool_handle.runtime_snapshot().load();
+    let counters = pool_handle.share_counters();
+    let uptime = started_at.elapsed().as_secs();
+    let eff = counters.efficiency_pct();
+
+    attribution.advance(
+        counters.accepted,
+        counters.rejected,
+        counters.stale_dropped_local,
+    );
+
+    let cur = snapshot.load();
+    let per_gpu_needs_update = if cur.gpus.len() == 1 {
+        cur.gpus[0].accepted_shares != counters.accepted
+            || cur.gpus[0].invalid_shares != counters.rejected
+    } else {
+        cur.gpus.iter().any(|g| {
+            attribution
+                .per_gpu_accepted
+                .get(&g.pci_bus_id)
+                .is_some_and(|&v| g.accepted_shares != v)
+                || attribution
+                    .per_gpu_rejected
+                    .get(&g.pci_bus_id)
+                    .is_some_and(|&v| g.invalid_shares != v)
+        })
+    };
+
+    let needs_update = cur.uptime != uptime
+        || cur.pool != **pool_snap
+        || cur.accepted_shares != counters.accepted
+        || cur.invalid_shares != counters.rejected
+        || cur.stale_shares != counters.stale_dropped_local
+        || cur.last_share_at != counters.last_share_at
+        || per_gpu_needs_update;
+
+    if !needs_update {
+        return;
+    }
+
+    snapshot.rcu(|c| {
+        let mut next = (**c).clone();
+        next.uptime = uptime;
+        next.pool = (**pool_snap).clone();
+        next.accepted_shares = counters.accepted;
+        next.invalid_shares = counters.rejected;
+        next.stale_shares = counters.stale_dropped_local;
+        next.efficiency_pct = eff;
+        next.last_share_at = counters.last_share_at;
+        if next.gpus.len() == 1 {
+            next.gpus[0].accepted_shares = counters.accepted;
+            next.gpus[0].invalid_shares = counters.rejected;
+        } else {
+            for g in &mut next.gpus {
+                if let Some(&acc) = attribution.per_gpu_accepted.get(&g.pci_bus_id) {
+                    g.accepted_shares = acc;
+                }
+                if let Some(&rej) = attribution.per_gpu_rejected.get(&g.pci_bus_id) {
+                    g.invalid_shares = rej;
+                }
+            }
+        }
+        next
+    });
 }
 
 #[cfg(feature = "test-harness")]
@@ -2080,5 +2284,266 @@ mod test_scenarios {
             "retire_70" => EXIT_ALL_GPUS_RETIRED,
             _ => EXIT_OK,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+    use tominer_core::config::{resolve_config, CliOverrides, EnvConfig};
+    use tominer_core::protocol::{MerkleProof, PlainProof, VerifiedShare};
+    use tominer_core::types::DeviceVendor;
+
+    use crate::gpu_runtime::update_gpu_snapshot;
+
+    async fn http_get_json(addr: std::net::SocketAddr, path: &str) -> (u16, serde_json::Value) {
+        let mut stream = TcpStream::connect(addr).await.expect("connect HTTP API");
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.expect("write HTTP");
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.expect("read HTTP");
+        let (head, body) = raw
+            .split_once("\r\n\r\n")
+            .or_else(|| raw.split_once("\n\n"))
+            .unwrap_or((raw.as_str(), ""));
+        let status = head
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let json: serde_json::Value =
+            serde_json::from_str(body).expect("parse /summary JSON body");
+        (status, json)
+    }
+
+    fn dummy_verified_share(
+        pci: &PciBusId,
+        job_id: &str,
+        job_generation: u64,
+        header_76b: &[u8; 76],
+        nonce: u64,
+    ) -> VerifiedShare {
+        let mp = MerkleProof {
+            leaf_index: 0,
+            leaf_data: vec![0xAB; 64],
+            sibling_hashes: vec![[0x12; 32]],
+            tree_depth: 1,
+            root_hash: [0x34; 32],
+        };
+        VerifiedShare {
+            pci_bus_id: pci.clone(),
+            job_id: job_id.to_string(),
+            job_generation,
+            plain_proof: PlainProof {
+                header_hash: compute_header_hash(header_76b),
+                nonce,
+                matrix_proof: MatrixMerkleProof {
+                    a_proof: mp.clone(),
+                    b_proof: mp,
+                },
+                checker_coords: vec![(0, 0)],
+                raw_tail: Vec::new(),
+                ticket_digest: [0x01; 32],
+            },
+            reported_hs: 125_000.0,
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_worker_summary_reports_pool_connected_rig_hashrate_and_accepted_shares() {
+        let pool_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock stratum");
+        let pool_addr = pool_listener.local_addr().expect("pool local_addr");
+
+        let header = [0x42u8; 76];
+        let header_hex = hex::encode(header);
+        let target_hex = hex::encode([0xffu8; 32]);
+
+        let mock_pool_task = tokio::spawn(async move {
+            let Ok((socket, _)) = pool_listener.accept().await else {
+                return;
+            };
+            let (rd, mut wr) = socket.into_split();
+            let mut lines = BufReader::new(rd).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                let id = val.get("id").cloned().unwrap_or(serde_json::json!(1));
+                let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                if method == "mining.authorize" {
+                    let resp = format!(
+                        "{{\"id\":{id},\"result\":{{\"authorized\":true,\"type\":\"v2\",\"encoding\":\"zstd\"}},\"error\":null}}\n"
+                    );
+                    let _ = wr.write_all(resp.as_bytes()).await;
+                    let notify = format!(
+                        "{{\"id\":null,\"method\":\"mining.notify\",\"params\":{{\"job_id\":\"unit-job-1\",\"header\":\"{header_hex}\",\"target\":\"{target_hex}\",\"clean_jobs\":true}}}}\n"
+                    );
+                    let _ = wr.write_all(notify.as_bytes()).await;
+                    let _ = wr.flush().await;
+                } else if method == "mining.submit" {
+                    let resp = format!("{{\"id\":{id},\"result\":true,\"error\":null}}\n");
+                    let _ = wr.write_all(resp.as_bytes()).await;
+                    let _ = wr.flush().await;
+                }
+            }
+        });
+
+        let pool_url = format!("stratum+tcp://{pool_addr}");
+        let cli = CliOverrides {
+            urls: Some(vec![pool_url.clone()]),
+            user: Some("prl1qunittest.worker0".to_string()),
+            ..Default::default()
+        };
+        let cfg = resolve_config(&cli, None, None, &EnvConfig::default()).expect("resolve config");
+
+        let pci = PciBusId::parse("0000:09:00.0").expect("valid pci");
+        let gpu_snap = GpuRuntimeSnapshot {
+            id: 0,
+            name: "Simulated GPU 0".to_string(),
+            vendor: DeviceVendor::Amd,
+            arch: "gfx1031".to_string(),
+            pci_bus_id: pci.clone(),
+            sensors: GpuSensors {
+                power_w: Some(150.0),
+                ..GpuSensors::default()
+            },
+            hashrate: 0.0,
+            hashrate_per_watt: None,
+            accepted_shares: 0,
+            invalid_shares: 0,
+            compute_errors: 0,
+            status: GpuLifecycleState::Mining,
+            paused_by: Vec::new(),
+            error: None,
+            quarantined_vram_mib: 0,
+            active_lane: Some("mock_lane".to_string()),
+        };
+
+        let initial_pool = PoolRuntimeSnapshot {
+            url: pool_url.clone(),
+            ping_ms: None,
+            difficulty: None,
+            connected: false,
+            user: cfg.identity.raw_user.clone(),
+            wallet: cfg.identity.raw_user.clone(),
+            worker: cfg.identity.raw_worker.clone().unwrap_or_default(),
+            index: 0,
+            pools: vec![pool_url],
+        };
+        let mut rig_snap = RigRuntimeSnapshot::new("0.1.0", initial_pool, vec![gpu_snap]);
+        rig_snap.stage = RuntimeStage::Mining;
+        let snapshot = Arc::new(ArcSwap::from_pointee(rig_snap));
+
+        let pool_cfg = PoolManagerConfig::from_resolved(&cfg);
+        let (pool_handle, pool_task) = PoolManager::spawn(pool_cfg).expect("spawn PoolManager");
+        let mut job_rx = pool_handle.job_receiver();
+
+        // Wait for mock Stratum authorization + initial job.
+        let active_job = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(job) = job_rx.borrow().clone() {
+                    return job;
+                }
+                if job_rx.changed().await.is_err() {
+                    panic!("job channel closed unexpectedly");
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for mock Stratum job");
+
+        // Update GPU snapshot hashrate via `gpu_runtime::update_gpu_snapshot` (verifies rig aggregation).
+        update_gpu_snapshot(&snapshot, Some(&pci), 0, |g| {
+            g.status = GpuLifecycleState::Mining;
+            g.hashrate = 300_000.0;
+        });
+
+        // Submit 2 shares and track attribution queue.
+        let submitted_q = Arc::new(Mutex::new(VecDeque::new()));
+        for nonce in [101u64, 202u64] {
+            let share = dummy_verified_share(
+                &pci,
+                &active_job.job_id,
+                active_job.job_generation,
+                &header,
+                nonce,
+            );
+            pool_handle.submit_share(share).expect("submit share");
+            submitted_q.lock().unwrap().push_back(pci.clone());
+        }
+
+        // Start Axum HTTP API on an ephemeral port.
+        let api_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind API listener");
+        let api_addr = api_listener.local_addr().expect("api local_addr");
+        let (api_shutdown_tx, api_shutdown_rx) = oneshot::channel::<()>();
+        let bridge = DefaultControlBridge::new(Arc::clone(&snapshot));
+        let api_state = Arc::new(ApiState::new(
+            Arc::clone(&snapshot),
+            Arc::new(cfg),
+            Arc::new(bridge),
+            "0.1.0",
+            0,
+            None,
+        ));
+        let api_task = tokio::spawn(async move {
+            let _ = tominer_api::serve_listener(api_listener, api_state, async {
+                let _ = api_shutdown_rx.await;
+            })
+            .await;
+        });
+
+        // Periodically run `sync_rig_pool_and_counters` until both shares are acknowledged.
+        let started_at = Instant::now();
+        let mut attribution = ShareAttributionState::new(Some(Arc::clone(&submitted_q)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            sync_rig_pool_and_counters(&snapshot, &pool_handle, started_at, &mut attribution);
+            let cur = snapshot.load();
+            if cur.pool.connected && cur.accepted_shares >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let (status, summary) = http_get_json(api_addr, "/summary").await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            summary["pool"]["connected"],
+            serde_json::Value::Bool(true),
+            "expected pool.connected == true, got {summary}"
+        );
+        assert!(
+            summary["hashrate"].as_f64().unwrap_or(0.0) > 0.0,
+            "expected rig hashrate > 0.0, got {summary}"
+        );
+        assert!(
+            summary["hashrate_1m"].as_f64().unwrap_or(0.0) > 0.0,
+            "expected rig hashrate_1m > 0.0, got {summary}"
+        );
+        assert_eq!(summary["power_w"].as_f64(), Some(150.0));
+        assert!((summary["hashrate_per_watt"].as_f64().unwrap() - 2_000.0).abs() < 1e-6);
+        assert!(
+            summary["accepted_shares"].as_u64().unwrap_or(0) >= 2,
+            "expected accepted_shares >= 2, got {summary}"
+        );
+        assert!(
+            summary["gpus"][0]["accepted_shares"].as_u64().unwrap_or(0) >= 2,
+            "expected per-GPU accepted_shares >= 2, got {summary}"
+        );
+
+        pool_handle.shutdown(Duration::from_secs(1));
+        let _ = api_shutdown_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), pool_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), api_task).await;
+        mock_pool_task.abort();
     }
 }

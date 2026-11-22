@@ -5,6 +5,7 @@
 //! failing GPUs fail-closed (`exit 70` if all GPUs retire), runs off-stream `ProofWorker` CPU
 //! `pow_ref` verification, and services `pearl.challenge` requests on GPU.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,25 +17,61 @@ use tokio::sync::{mpsc, watch};
 use tominer_core::config::ResolvedConfig;
 use tominer_core::exit_codes::{EXIT_ALL_GPUS_RETIRED, EXIT_GPU_FAULT};
 use tominer_core::pause_mask::RigPauseTable;
-use tominer_core::protocol::{ActiveJob, MatrixMerkleProof};
-use tominer_core::types::{GpuLifecycleState, RigRuntimeSnapshot, RuntimeStage};
+use tominer_core::protocol::{ActiveJob, MatrixMerkleProof, PearlMiningParams};
+use tominer_core::types::{GpuLifecycleState, PciBusId, RigRuntimeSnapshot, RuntimeStage};
 use tominer_hal::cuda::CudaBackend;
 use tominer_hal::hip::HipBackend;
 use tominer_hal::{
-    ComputeBackend, GpuDevice, GpuIdentity, PearlGeometry, StreamPriority, Vendor, VerifiedBundle,
+    ComputeBackend, ExecutionGraph, GpuDevice, GpuIdentity, GraphBuildSpec, JobDeviceBindings,
+    PearlGeometry, SliceLaunchArgs, StreamPriority, TileDispatchConfig, Vendor, VerifiedBundle,
 };
 use tominer_pearl::{
-    compute_header_hash, launch_gemm_slice_and_collect_hits, prepare_gpu_job,
-    ramp_up_delay_for_gpu, run_startup_selftest, tiles_per_nonce, AbortFanout, CandidateHit,
-    CandidateSender, FleetHealthTracker, FrozenNonceFrame, GpuChallengeRunner, GpuHashrateMeter,
-    NoncePartition, ProofWorker, ProofWorkerConfig, ProofWorkerEvent, SelfTestFaultInjection,
-    MERKLE_CHUNK_BYTES,
+    compute_header_hash, prepare_gpu_job, ramp_up_delay_for_gpu, run_startup_selftest, AbortFanout,
+    CandidateHit, CandidateSender, FleetHealthTracker, FrozenNonceFrame, GpuChallengeRunner,
+    GpuHashrateMeter, NoncePartition, ProofWorker, ProofWorkerConfig, ProofWorkerEvent,
+    SelfTestFaultInjection, SliceExecutor, MERKLE_CHUNK_BYTES,
 };
 use tominer_stratum::{ChallengeDispatchMsg, PoolManagerHandle};
 use tracing::{debug, error, info, warn};
 
 /// Environment variable pointing to a SHA-256-verified `.prlkb` kernel bundle.
 pub const ENV_KERNEL_BUNDLE: &str = "TOMINER_KERNEL_BUNDLE";
+
+/// Target tile-nonce evaluations per micro-slice (~1M), amortizing `A * B_T` GEMM work
+/// while preserving sub-100 ms cancellation responsiveness across compact and full matrices.
+const TARGET_TILE_NONCES_PER_SLICE: u64 = 1_048_576;
+const MIN_NONCES_PER_SLICE: u32 = 1;
+const MAX_NONCES_PER_SLICE: u32 = 128;
+const MAX_SUBMITTED_SHARE_QUEUE: usize = 2048;
+
+/// Computes aligned `slice_rows` from `tile_cfg.slice_rows` (multiple of `params.rows_pattern`,
+/// `>= params.rows_pattern`, capped at `params.m - next_row_start`) and scales `nonce_count`
+/// cleanly for both compact smoke geometries (`256x512x256`) and full `16384x65536x8192` matrices.
+pub(crate) fn compute_slice_dispatch(
+    params: &PearlMiningParams,
+    tile_cfg: &TileDispatchConfig,
+    next_row_start: u32,
+) -> (u32, u32) {
+    let remaining = params.m.saturating_sub(next_row_start);
+    let h = params.rows_pattern.max(1);
+    let w = params.cols_pattern.max(1);
+
+    let raw_rows = tile_cfg.slice_rows.min(remaining);
+    let aligned_rows = (raw_rows / h) * h;
+    let slice_rows = if remaining >= h {
+        aligned_rows.max(h).min(remaining)
+    } else {
+        remaining
+    };
+
+    let tile_rows = (slice_rows / h).max(1) as u64;
+    let tile_cols = (params.n / w).max(1) as u64;
+    let slice_tiles = tile_rows.saturating_mul(tile_cols).max(1);
+    let nonce_count = (TARGET_TILE_NONCES_PER_SLICE / slice_tiles)
+        .clamp(MIN_NONCES_PER_SLICE as u64, MAX_NONCES_PER_SLICE as u64) as u32;
+
+    (slice_rows, nonce_count)
+}
 
 /// Paired GPU device identity, vendor HAL backend, and verified kernel bundle.
 pub struct GpuComputeTarget {
@@ -49,9 +86,16 @@ pub struct GpuComputeRuntime {
     abort_fanout: Arc<AbortFanout>,
     threads: Vec<JoinHandle<()>>,
     proof_worker: Option<ProofWorker>,
+    submitted_shares: Arc<Mutex<VecDeque<PciBusId>>>,
 }
 
 impl GpuComputeRuntime {
+    /// Returns the FIFO queue of GPU PCI IDs for shares enqueued to `PoolManager` for
+    /// per-GPU accepted/rejected share attribution.
+    pub fn submitted_share_queue(&self) -> Arc<Mutex<VecDeque<PciBusId>>> {
+        Arc::clone(&self.submitted_shares)
+    }
+
     /// Stops all GPU mining threads cooperatively and drains the off-stream `ProofWorker`.
     pub fn shutdown(mut self) {
         self.shutdown.store(true, Ordering::Release);
@@ -276,7 +320,9 @@ where
     update_rig_stage(&snapshot, RuntimeStage::GpuSelftest);
 
     let current_job_gen = Arc::new(AtomicU64::new(0));
+    let submitted_shares: Arc<Mutex<VecDeque<PciBusId>>> = Arc::new(Mutex::new(VecDeque::new()));
     let pool_for_proof = pool_handle.clone();
+    let submitted_for_proof = Arc::clone(&submitted_shares);
     let snap_for_proof = Arc::clone(&snapshot);
     let trigger_for_proof = trigger_exit.clone();
 
@@ -289,17 +335,34 @@ where
         Arc::clone(&current_job_gen),
         move |ev| match ev {
             ProofWorkerEvent::Verified(share) => {
+                let pci = share.pci_bus_id.clone();
                 if let Err(err) = pool_for_proof.submit_share(*share) {
                     warn!(error = %err, "failed to enqueue verified share to PoolManager");
+                } else if let Ok(mut q) = submitted_for_proof.lock() {
+                    if q.len() >= MAX_SUBMITTED_SHARE_QUEUE {
+                        q.pop_front();
+                    }
+                    q.push_back(pci);
                 }
             }
             ProofWorkerEvent::StaleDropped { .. } => {}
-            ProofWorkerEvent::ComputeError { gpu_index, .. } => {
-                let mut next = (**snap_for_proof.load()).clone();
-                if let Some(g) = next.gpus.get_mut(gpu_index as usize) {
-                    g.compute_errors = g.compute_errors.saturating_add(1);
-                }
-                snap_for_proof.store(Arc::new(next));
+            ProofWorkerEvent::ComputeError {
+                gpu_index,
+                pci_bus_id,
+                ..
+            } => {
+                snap_for_proof.rcu(|cur| {
+                    let mut next = (**cur).clone();
+                    let target_idx = next
+                        .gpus
+                        .iter()
+                        .position(|g| g.pci_bus_id == pci_bus_id)
+                        .unwrap_or(gpu_index as usize);
+                    if let Some(g) = next.gpus.get_mut(target_idx) {
+                        g.compute_errors = g.compute_errors.saturating_add(1);
+                    }
+                    next
+                });
             }
             ProofWorkerEvent::FaultEscalation { gpu_index, .. } => {
                 error!(gpu = gpu_index, "consecutive CPU pow_ref errors exceeded threshold; exiting 72");
@@ -382,6 +445,7 @@ where
         abort_fanout,
         threads,
         proof_worker: Some(proof_worker),
+        submitted_shares,
     })
 }
 
@@ -407,9 +471,10 @@ fn run_single_gpu_loop<F>(
 {
     let pci_bus_id = identity.pci_bdf.to_pci_bus_id();
     let retire_self = |reason: &str| {
-        update_gpu_snapshot(&snapshot, gpu_idx, |g| {
+        let reason_owned = reason.to_string();
+        update_gpu_snapshot(&snapshot, Some(&pci_bus_id), gpu_idx, |g| {
             g.status = GpuLifecycleState::Retired;
-            g.error = Some(reason.to_string());
+            g.error = Some(reason_owned.clone());
             g.hashrate = 0.0;
         });
         let terminal = fleet
@@ -457,9 +522,10 @@ fn run_single_gpu_loop<F>(
         }
     };
 
-    update_gpu_snapshot(&snapshot, gpu_idx, |g| {
+    let lane_artifact = lane.artifact_id().to_string();
+    update_gpu_snapshot(&snapshot, Some(&pci_bus_id), gpu_idx, |g| {
         g.status = GpuLifecycleState::SelfTesting;
-        g.active_lane = Some(lane.artifact_id().to_string());
+        g.active_lane = Some(lane_artifact.clone());
     });
 
     match run_startup_selftest(
@@ -489,7 +555,7 @@ fn run_single_gpu_loop<F>(
     if let Ok(mut f) = fleet.lock() {
         f.mark_active(gpu_idx as usize);
     }
-    update_gpu_snapshot(&snapshot, gpu_idx, |g| {
+    update_gpu_snapshot(&snapshot, Some(&pci_bus_id), gpu_idx, |g| {
         g.status = GpuLifecycleState::Mining;
         g.error = None;
     });
@@ -513,6 +579,19 @@ fn run_single_gpu_loop<F>(
         abort_fanout.register_pinned_ptr(gpu_idx, cancel_pinned.host_ptr as *const AtomicU32);
     }
 
+    // Pre-allocate zero-alloc hot-loop slice dispatcher once per GPU thread.
+    let mut slice_exec = match SliceExecutor::new(dev.as_ref(), lane.as_ref()) {
+        Ok(exec) => exec,
+        Err(err) => {
+            abort_fanout.unregister_gpu(gpu_idx);
+            let _ = dev.free_pinned_mapped(cancel_pinned);
+            let _ = dev.destroy_stream(shadow_stream);
+            let _ = dev.destroy_stream(active_stream);
+            retire_self(&format!("SliceExecutor init failed: {err}"));
+            return;
+        }
+    };
+
     let challenge_runner = GpuChallengeRunner::new();
     let mut meter = GpuHashrateMeter::new();
     let mut nonce_part = NoncePartition::new(gpu_idx as u8, 0, session_salt);
@@ -520,6 +599,9 @@ fn run_single_gpu_loop<F>(
     let mut active_gpu_job: Option<tominer_pearl::PreparedGpuJob> = None;
     let mut active_frame: Option<Arc<FrozenNonceFrame>> = None;
     let mut active_zero_cache: Option<Arc<tominer_pearl::ZeroCvCache>> = None;
+    let mut active_tile_cfg: Option<TileDispatchConfig> = None;
+    let mut active_graph: Option<Box<dyn ExecutionGraph>> = None;
+    let mut graph_launch_enabled = false;
     let mut next_row_start: u32 = 0;
 
     while !shutdown.load(Ordering::Acquire) {
@@ -543,14 +625,14 @@ fn run_single_gpu_loop<F>(
         }
 
         // 2. Respect ORed pause mask (thermal | schedule | api).
-        let paused = pause_table
-            .get_by_pci(&pci_bus_id)
-            .map(|m| m.is_paused())
-            .unwrap_or(false);
+        let pause_mask = pause_table.get_by_pci(&pci_bus_id);
+        let paused = pause_mask.map(|m| m.is_paused()).unwrap_or(false);
         meter.set_paused(paused);
         if paused {
-            update_gpu_snapshot(&snapshot, gpu_idx, |g| {
+            let reasons = pause_mask.map(|m| m.active_reasons()).unwrap_or_default();
+            update_gpu_snapshot(&snapshot, Some(&pci_bus_id), gpu_idx, |g| {
                 g.status = GpuLifecycleState::Paused;
+                g.paused_by = reasons.clone();
                 g.hashrate = 0.0;
             });
             thread::sleep(Duration::from_millis(50));
@@ -568,6 +650,10 @@ fn run_single_gpu_loop<F>(
                         .unwrap_or(true);
                     if is_new {
                         let _ = dev.reset_l2_persistence(active_stream);
+                        if let Some(old_graph) = active_graph.take() {
+                            let _ = old_graph.teardown();
+                        }
+                        graph_launch_enabled = false;
                         if let Some(old) = active_gpu_job.take() {
                             old.free_all(dev.as_ref());
                         }
@@ -598,6 +684,49 @@ fn run_single_gpu_loop<F>(
                                         0.75,
                                     );
                                 }
+
+                                // Attempt pre-instantiated micro-batch / conditional execution graph;
+                                // cleanly falls back to zero-alloc `SliceExecutor` when unsupported.
+                                let graph_spec = GraphBuildSpec {
+                                    geometry: geom,
+                                    tile_config: tile_cfg,
+                                    enable_conditional_cancel: identity.vendor == Vendor::Nvidia,
+                                    enable_shadow_stream: true,
+                                };
+                                match lane.build_execution_graph(&graph_spec) {
+                                    Ok(mut graph) => {
+                                        let bindings = JobDeviceBindings {
+                                            job_generation: job.job_generation,
+                                            a_buf: prep.a_buf,
+                                            b_t_buf: prep.b_t_buf,
+                                            header_buf: prep.k_job_buf,
+                                            target_buf: slice_exec.target_buf(),
+                                            hit_ring_buf: slice_exec.hit_ring_buf(),
+                                            hit_count_buf: slice_exec.hit_count_buf(),
+                                            hit_ring_capacity: slice_exec.hit_ring_cap(),
+                                        };
+                                        if let Err(err) = graph.update_job_bindings(&bindings) {
+                                            debug!(
+                                                gpu = gpu_idx,
+                                                error = %err,
+                                                "execution graph job binding failed; using SliceExecutor"
+                                            );
+                                            let _ = graph.teardown();
+                                        } else {
+                                            graph_launch_enabled =
+                                                graph.supports_device_conditional();
+                                            active_graph = Some(graph);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        debug!(
+                                            gpu = gpu_idx,
+                                            error = %err,
+                                            "execution graph unavailable; using SliceExecutor"
+                                        );
+                                    }
+                                }
+
                                 let frame = Arc::new(FrozenNonceFrame {
                                     job_generation: job.job_generation,
                                     job_id: job.job_id.clone(),
@@ -606,9 +735,11 @@ fn run_single_gpu_loop<F>(
                                     root_a: prep.root_a,
                                     root_b: prep.root_b,
                                 });
+                                slice_exec.reset_sync_warmup();
                                 active_zero_cache = Some(Arc::new(prep.zero_cv_cache.clone()));
                                 active_frame = Some(frame);
                                 active_gpu_job = Some(prep);
+                                active_tile_cfg = Some(tile_cfg);
                                 active_job = Some(Arc::new(job));
                                 nonce_part.reset_for_new_job();
                                 next_row_start = 0;
@@ -626,9 +757,14 @@ fn run_single_gpu_loop<F>(
                 }
                 None => {
                     let _ = dev.reset_l2_persistence(active_stream);
+                    if let Some(old_graph) = active_graph.take() {
+                        let _ = old_graph.teardown();
+                    }
+                    graph_launch_enabled = false;
                     if let Some(old) = active_gpu_job.take() {
                         old.free_all(dev.as_ref());
                     }
+                    active_tile_cfg = None;
                     active_job = None;
                     thread::sleep(Duration::from_millis(50));
                     continue;
@@ -636,50 +772,96 @@ fn run_single_gpu_loop<F>(
             }
         }
 
-        let (Some(job), Some(gpu_job), Some(frame), Some(zero_cache)) = (
+        let (Some(job), Some(gpu_job), Some(frame), Some(zero_cache), Some(tile_cfg)) = (
             active_job.as_ref(),
             active_gpu_job.as_ref(),
             active_frame.as_ref(),
             active_zero_cache.as_ref(),
+            active_tile_cfg,
         ) else {
             thread::sleep(Duration::from_millis(25));
             continue;
         };
 
-        // 4. Launch a bounded micro-slice on `active_stream`.
+        // 4. Launch a dynamically sized micro-slice on `active_stream` with zero hot-loop allocs.
         let p = job.params;
-        let slice_rows = (p.rows_pattern * 8).min(p.m - next_row_start);
-        let nonce_count = 32u32;
+        let (slice_rows, nonce_count) = compute_slice_dispatch(&p, &tile_cfg, next_row_start);
         let nonce_base = nonce_part.next_range(nonce_count as u64);
         let expected_epoch = cancel_atomic.load(Ordering::Acquire);
 
         let slice_start = Instant::now();
-        match launch_gemm_slice_and_collect_hits(
-            dev.as_ref(),
-            lane.as_ref(),
-            active_stream,
-            gpu_job,
-            &job.target_be,
-            next_row_start,
-            slice_rows,
-            nonce_base,
-            nonce_count,
-            job.job_generation,
-            cancel_pinned.device_ptr,
-            expected_epoch,
-        ) {
+        let mut launched_via_graph = false;
+        if graph_launch_enabled {
+            if let Some(ref mut graph) = active_graph {
+                let launch_args = SliceLaunchArgs {
+                    job_generation: job.job_generation,
+                    nonce_start: nonce_base,
+                    row_start: next_row_start,
+                    row_count: slice_rows,
+                    expected_cancel_epoch: expected_epoch,
+                };
+                match slice_exec
+                    .prepare_buffers_for_launch(dev.as_ref(), active_stream, &job.target_be)
+                    .and_then(|()| graph.launch_slice(active_stream, &launch_args))
+                {
+                    Ok(()) => {
+                        launched_via_graph = true;
+                    }
+                    Err(err) => {
+                        debug!(
+                            gpu = gpu_idx,
+                            error = %err,
+                            "execution graph launch unavailable; falling back to SliceExecutor"
+                        );
+                        graph_launch_enabled = false;
+                    }
+                }
+            } else {
+                graph_launch_enabled = false;
+            }
+        }
+
+        let slice_res = if launched_via_graph {
+            slice_exec
+                .sync_stream(
+                    dev.as_ref(),
+                    active_stream,
+                    Some(cancel_atomic),
+                    expected_epoch,
+                )
+                .and_then(|()| slice_exec.collect_hits(dev.as_ref()))
+        } else {
+            slice_exec.execute_slice(
+                dev.as_ref(),
+                active_stream,
+                gpu_job,
+                &job.target_be,
+                next_row_start,
+                slice_rows,
+                nonce_base,
+                nonce_count,
+                job.job_generation,
+                cancel_pinned.device_ptr,
+                Some(cancel_atomic),
+                expected_epoch,
+            )
+        };
+
+        match slice_res {
             Ok(hits) => {
                 let elapsed = slice_start.elapsed();
                 let slice_tiles = ((slice_rows / p.rows_pattern) as u64)
                     * ((p.n / p.cols_pattern) as u64);
                 let _ = meter.record_slice(slice_tiles, nonce_count as u64, elapsed);
                 let snap = meter.snapshot();
-                update_gpu_snapshot(&snapshot, gpu_idx, |g| {
+                let hs = snap.hashrate_1m_hs.max(snap.hashrate_instant_hs);
+                update_gpu_snapshot(&snapshot, Some(&pci_bus_id), gpu_idx, |g| {
                     g.status = GpuLifecycleState::Mining;
-                    g.hashrate = snap.hashrate_1m_hs.max(snap.hashrate_instant_hs);
+                    g.paused_by.clear();
+                    g.hashrate = hs;
                 });
 
-                for rec in hits {
+                for &rec in hits {
                     let a_leaf =
                         ((rec.tile_row as u64) * (p.k as u64)) / (MERKLE_CHUNK_BYTES as u64);
                     let b_leaf =
@@ -697,7 +879,7 @@ fn run_single_gpu_loop<F>(
                             hit_record: rec,
                             matrix_proof: MatrixMerkleProof { a_proof, b_proof },
                             raw_tail: Vec::new(),
-                            reported_hs: snap.hashrate_1m_hs.max(snap.hashrate_instant_hs),
+                            reported_hs: hs,
                         };
                         let _ = proof_tx.try_send(cand);
                     }
@@ -707,7 +889,6 @@ fn run_single_gpu_loop<F>(
                 if next_row_start >= p.m {
                     next_row_start = 0;
                 }
-                let _ = tiles_per_nonce(&p);
             }
             Err(err) => {
                 error!(gpu = gpu_idx, error = %err, "GPU slice launch failed; triggering exit 72");
@@ -719,6 +900,10 @@ fn run_single_gpu_loop<F>(
 
     abort_fanout.unregister_gpu(gpu_idx);
     let _ = dev.reset_l2_persistence(active_stream);
+    if let Some(old_graph) = active_graph.take() {
+        let _ = old_graph.teardown();
+    }
+    slice_exec.free_all(dev.as_ref());
     if let Some(old) = active_gpu_job.take() {
         old.free_all(dev.as_ref());
     }
@@ -728,18 +913,198 @@ fn run_single_gpu_loop<F>(
 }
 
 fn update_rig_stage(snapshot: &Arc<ArcSwap<RigRuntimeSnapshot>>, stage: RuntimeStage) {
-    let mut next = (**snapshot.load()).clone();
-    next.stage = stage;
-    snapshot.store(Arc::new(next));
+    snapshot.rcu(|cur| {
+        let mut next = (**cur).clone();
+        next.stage = stage;
+        next
+    });
 }
 
-fn update_gpu_snapshot<F>(snapshot: &Arc<ArcSwap<RigRuntimeSnapshot>>, gpu_idx: u32, f: F)
-where
-    F: FnOnce(&mut tominer_core::types::GpuRuntimeSnapshot),
+/// Atomically updates one GPU entry in `snapshot` and recomputes rig-level `hashrate`,
+/// `hashrate_1m`..`hashrate_6h`, `power_w`, and `hashrate_per_watt`.
+pub(crate) fn update_gpu_snapshot<F>(
+    snapshot: &Arc<ArcSwap<RigRuntimeSnapshot>>,
+    pci_bus_id: Option<&PciBusId>,
+    gpu_idx: u32,
+    f: F,
+) where
+    F: Fn(&mut tominer_core::types::GpuRuntimeSnapshot),
 {
-    let mut next = (**snapshot.load()).clone();
-    if let Some(g) = next.gpus.get_mut(gpu_idx as usize) {
-        f(g);
+    snapshot.rcu(|cur| {
+        let mut next = (**cur).clone();
+        let target_idx = pci_bus_id
+            .and_then(|pci| next.gpus.iter().position(|g| g.pci_bus_id == *pci))
+            .unwrap_or(gpu_idx as usize);
+        if let Some(g) = next.gpus.get_mut(target_idx) {
+            f(g);
+        }
+
+        let mut total_hs = 0.0_f64;
+        let mut total_power_w = 0.0_f64;
+        let mut any_power = false;
+
+        for gpu in &mut next.gpus {
+            gpu.hashrate_per_watt = gpu
+                .sensors
+                .power_w
+                .filter(|&w| w.is_finite() && w > 0.0)
+                .map(|w| gpu.hashrate / w);
+
+            if gpu.status != GpuLifecycleState::Retired {
+                total_hs += gpu.hashrate;
+            }
+            if let Some(w) = gpu.sensors.power_w.filter(|&w| w.is_finite() && w >= 0.0) {
+                total_power_w += w;
+                any_power = true;
+            }
+        }
+
+        next.hashrate = total_hs;
+        next.hashrate_1m = total_hs;
+        next.hashrate_15m = total_hs;
+        next.hashrate_1h = total_hs;
+        next.hashrate_6h = total_hs;
+        next.power_w = any_power.then_some(total_power_w);
+        next.hashrate_per_watt = next
+            .power_w
+            .filter(|&w| w.is_finite() && w > 0.0)
+            .map(|w| next.hashrate / w);
+        next
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tominer_core::types::{
+        DeviceVendor, GpuRuntimeSnapshot, GpuSensors, PoolRuntimeSnapshot,
+    };
+
+    #[test]
+    fn compute_slice_dispatch_aligns_rows_and_scales_nonces_across_geometries() {
+        // Small smoke geometry: 256x512x256 (8x16)
+        let smoke = PearlMiningParams {
+            m: 256,
+            n: 512,
+            k: 256,
+            rank: 128,
+            rows_pattern: 8,
+            cols_pattern: 16,
+        };
+        let smoke_cfg = TileDispatchConfig {
+            slice_rows: 256,
+            batch_slices: 2,
+            block_threads: 256,
+            shared_mem_bytes: 0,
+            a_band_bytes: 64 * 1024 * 1024,
+        };
+        let (rows, nonces) = compute_slice_dispatch(&smoke, &smoke_cfg, 0);
+        assert_eq!(rows, 256);
+        assert_eq!(rows % smoke.rows_pattern, 0);
+        assert_eq!(nonces, MAX_NONCES_PER_SLICE);
+
+        // Full default geometry: 16384x65536x8192 (8x16) with 1024-row band
+        let full = PearlMiningParams::default_arch();
+        let full_cfg = TileDispatchConfig {
+            slice_rows: 1024,
+            batch_slices: 4,
+            block_threads: 256,
+            shared_mem_bytes: 0,
+            a_band_bytes: 64 * 1024 * 1024,
+        };
+        let (rows_full, nonces_full) = compute_slice_dispatch(&full, &full_cfg, 0);
+        assert_eq!(rows_full, 1024);
+        assert_eq!(rows_full % full.rows_pattern, 0);
+        assert_eq!(nonces_full, 2);
+
+        // Non-aligned slice_rows & tail remainder cap
+        let unaligned_cfg = TileDispatchConfig {
+            slice_rows: 1027,
+            batch_slices: 2,
+            block_threads: 256,
+            shared_mem_bytes: 0,
+            a_band_bytes: 0,
+        };
+        let (rows_aligned, _) = compute_slice_dispatch(&full, &unaligned_cfg, 0);
+        assert_eq!(rows_aligned, 1024);
+        let (rows_tail, nonces_tail) = compute_slice_dispatch(&full, &unaligned_cfg, 16384 - 512);
+        assert_eq!(rows_tail, 512);
+        assert_eq!(nonces_tail, 4);
+
+        // slice_rows smaller than rows_pattern clamps up to rows_pattern
+        let tiny_cfg = TileDispatchConfig {
+            slice_rows: 3,
+            batch_slices: 1,
+            block_threads: 256,
+            shared_mem_bytes: 0,
+            a_band_bytes: 0,
+        };
+        let (rows_min, _) = compute_slice_dispatch(&smoke, &tiny_cfg, 0);
+        assert_eq!(rows_min, smoke.rows_pattern);
     }
-    snapshot.store(Arc::new(next));
+
+    #[test]
+    fn update_gpu_snapshot_aggregates_rig_hashrate_power_and_efficiency() {
+        let pool = PoolRuntimeSnapshot {
+            url: "stratum+tcp://127.0.0.1:3333".into(),
+            ping_ms: None,
+            difficulty: None,
+            connected: false,
+            user: "prl1qtest".into(),
+            wallet: "prl1qtest".into(),
+            worker: "w0".into(),
+            index: 0,
+            pools: vec!["stratum+tcp://127.0.0.1:3333".into()],
+        };
+        let make_gpu = |id: u32, pci: &str, power_w: Option<f64>| GpuRuntimeSnapshot {
+            id,
+            name: format!("Mock GPU {id}"),
+            vendor: DeviceVendor::Nvidia,
+            arch: "sm_89".into(),
+            pci_bus_id: PciBusId::parse(pci).unwrap(),
+            sensors: GpuSensors {
+                power_w,
+                ..GpuSensors::default()
+            },
+            hashrate: 0.0,
+            hashrate_per_watt: None,
+            accepted_shares: 0,
+            invalid_shares: 0,
+            compute_errors: 0,
+            status: GpuLifecycleState::Mining,
+            paused_by: Vec::new(),
+            error: None,
+            quarantined_vram_mib: 0,
+            active_lane: None,
+        };
+
+        let snap = Arc::new(ArcSwap::from_pointee(RigRuntimeSnapshot::new(
+            "0.1.0",
+            pool,
+            vec![
+                make_gpu(0, "0000:01:00.0", Some(200.0)),
+                make_gpu(1, "0000:02:00.0", Some(100.0)),
+            ],
+        )));
+
+        update_gpu_snapshot(&snap, None, 0, |g| g.hashrate = 400.0);
+        update_gpu_snapshot(&snap, None, 1, |g| g.hashrate = 200.0);
+
+        let cur = snap.load();
+        assert!((cur.hashrate - 600.0).abs() < 1e-9);
+        assert!((cur.hashrate_1m - 600.0).abs() < 1e-9);
+        assert_eq!(cur.power_w, Some(300.0));
+        assert!((cur.hashrate_per_watt.unwrap() - 2.0).abs() < 1e-9);
+        assert!((cur.gpus[0].hashrate_per_watt.unwrap() - 2.0).abs() < 1e-9);
+        assert!((cur.gpus[1].hashrate_per_watt.unwrap() - 2.0).abs() < 1e-9);
+
+        // Retiring GPU 1 excludes its hashrate from rig total.
+        update_gpu_snapshot(&snap, None, 1, |g| {
+            g.status = GpuLifecycleState::Retired;
+            g.hashrate = 0.0;
+        });
+        let cur2 = snap.load();
+        assert!((cur2.hashrate - 400.0).abs() < 1e-9);
+        assert!((cur2.hashrate_1m - 400.0).abs() < 1e-9);
+    }
 }

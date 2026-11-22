@@ -301,10 +301,12 @@ fn live_cuda_mock_pool_smoke() {
 
         let guard = ChildGuard(Some(child));
 
-        // Wait for /readyz -> 200 and >= 2 accepted shares (bounded 30 s budget for cold PTX JIT).
+        // Wait for /readyz -> 200, >= 2 accepted shares, and /summary reflecting connected pool,
+        // non-zero rig hashrate, and >= 2 accepted shares (bounded 30 s budget for cold PTX JIT).
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut ready = false;
         let mut last_summary = String::new();
+        let mut last_summary_json: Option<serde_json::Value> = None;
         while Instant::now() < deadline {
             if let Ok((code, body)) = http_get(&api_addr, "/readyz").await {
                 if code == 200 {
@@ -314,9 +316,19 @@ fn live_cuda_mock_pool_smoke() {
             }
             if ready && accepted.load(Ordering::SeqCst) >= 2 {
                 if let Ok((200, sum)) = http_get(&api_addr, "/summary").await {
-                    last_summary = sum;
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&sum) {
+                        let pool_ok = parsed["pool"]["connected"].as_bool().unwrap_or(false);
+                        let hs_ok = parsed["hashrate"].as_f64().unwrap_or(0.0) > 0.0;
+                        let shares_ok = parsed["accepted_shares"].as_u64().unwrap_or(0) >= 2;
+                        last_summary = sum;
+                        last_summary_json = Some(parsed);
+                        if pool_ok && hs_ok && shares_ok {
+                            break;
+                        }
+                    } else {
+                        last_summary = sum;
+                    }
                 }
-                break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -342,5 +354,28 @@ fn live_cuda_mock_pool_smoke() {
             "expected >= 2 pow_ref-verified CUDA shares accepted, got {acc_cnt}"
         );
         assert_eq!(rej_cnt, 0, "expected 0 rejected shares, got {rej_cnt}");
+
+        let sum = last_summary_json.expect("expected valid JSON from GET /summary");
+        assert_eq!(
+            sum["pool"]["connected"],
+            serde_json::Value::Bool(true),
+            "expected /summary pool.connected == true, got {sum}"
+        );
+        assert!(
+            sum["hashrate"].as_f64().unwrap_or(0.0) > 0.0,
+            "expected /summary rig hashrate > 0.0, got {sum}"
+        );
+        assert!(
+            sum["hashrate_1m"].as_f64().unwrap_or(0.0) > 0.0,
+            "expected /summary rig hashrate_1m > 0.0, got {sum}"
+        );
+        assert!(
+            sum["accepted_shares"].as_u64().unwrap_or(0) >= 2,
+            "expected /summary accepted_shares >= 2, got {sum}"
+        );
+        assert!(
+            sum["gpus"][0]["accepted_shares"].as_u64().unwrap_or(0) >= 2,
+            "expected /summary gpus[0].accepted_shares >= 2, got {sum}"
+        );
     });
 }

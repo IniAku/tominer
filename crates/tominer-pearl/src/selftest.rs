@@ -9,7 +9,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 use thiserror::Error;
@@ -17,7 +17,8 @@ use tominer_core::exit_codes::EXIT_ALL_GPUS_RETIRED;
 use tominer_core::protocol::{ActiveJob, MatrixMerkleProof, PearlMiningParams, PlainProof};
 use tominer_core::types::GpuLifecycleState;
 use tominer_hal::{
-    CompiledLane, DeviceBuf, GpuDevice, HalError, HitRecord, LaneProfile, LaunchDims, StreamHandle,
+    calibrate_os_wakeup_margin, CompiledLane, DeviceBuf, EventHandle, EventSync, FunctionHandle,
+    GpuDevice, HalError, HitRecord, LaneProfile, LaunchDims, StreamHandle, SyncPolicy,
 };
 use tracing::{error, info};
 
@@ -31,8 +32,12 @@ use crate::pow_ref::{
 use crate::proof::frame::{validate_frame_and_coords, FrozenNonceFrame};
 use crate::proof::tail_patch::validate_tail_patch_bytes;
 
-const SELFTEST_HIT_RING_CAP: u32 = 64;
+/// Capacity (in `HitRecord` entries) of the pre-allocated device hit ring buffer.
+pub const SELFTEST_HIT_RING_CAP: u32 = 64;
 const CANCEL_PROBE_TIMEOUT_MS: u64 = 250;
+const SYNC_WARMUP_SLICES: u32 = 4;
+const SYNC_EWMA_ALPHA: f64 = 0.15;
+const SYNC_EWMA_KEEP: f64 = 1.0 - SYNC_EWMA_ALPHA;
 
 /// Deterministic 76-byte self-test header.
 pub const SELFTEST_HEADER_76B: [u8; 76] = [
@@ -511,32 +516,333 @@ fn craft_dual_hit_target(
     }
 }
 
-/// Launches the loaded lane's NoisyGEMM slice kernel on `active_stream` and reads back all recorded `HitRecord`s.
-#[allow(clippy::too_many_arguments)]
-pub fn launch_gemm_slice_and_collect_hits(
-    dev: &dyn GpuDevice,
-    lane: &dyn CompiledLane,
-    active_stream: StreamHandle,
-    gpu_job: &PreparedGpuJob,
-    target_be: &[u8; 32],
-    row_start: u32,
-    row_count: u32,
-    nonce_base: u64,
-    nonce_count: u32,
-    job_gen: u64,
-    cancel_epoch_device_ptr: u64,
-    expected_epoch: u32,
-) -> Result<Vec<HitRecord>, HalError> {
-    let func = dev.get_function(lane.gemm_module(), lane.gemm_symbol())?;
+/// Reusable zero-allocation hot-loop NoisyGEMM slice dispatcher allocated once per GPU thread.
+///
+/// Pre-allocates `target_buf` (`32 B`), `hit_ring_buf` (`SELFTEST_HIT_RING_CAP * 96 B`),
+/// `hit_count_buf` (`4 B`), a reusable host `Vec<HitRecord>` of capacity `SELFTEST_HIT_RING_CAP`,
+/// and a non-blocking GPU completion event (or caller-provided `AdaptiveEventSync` / `EventSync`)
+/// so steady-state slice launches perform zero device or host heap allocations.
+pub struct SliceExecutor {
+    func: FunctionHandle,
+    target_buf: DeviceBuf,
+    hit_ring_buf: DeviceBuf,
+    hit_count_buf: DeviceBuf,
+    hit_ring_cap: u32,
+    last_target_be: Option<[u8; 32]>,
+    hits_buf: Vec<HitRecord>,
+    sync_event: Option<EventHandle>,
+    event_sync: Option<Box<dyn EventSync>>,
+    sync_policy: SyncPolicy,
+    wake_margin: Duration,
+    ewma_us: f64,
+    mad_us: f64,
+    warmup_remaining: u32,
+    freed: bool,
+}
 
-    let target_buf = dev.alloc_device(32, 64)?;
-    let hit_ring_bytes = (SELFTEST_HIT_RING_CAP as usize) * std::mem::size_of::<HitRecord>();
-    let hit_ring_buf = dev.alloc_device(hit_ring_bytes, 256)?;
-    let hit_count_buf = dev.alloc_device(4, 64)?;
+impl SliceExecutor {
+    /// Pre-allocates device buffers, host hit buffer, and calibrated adaptive event sync once per GPU thread.
+    pub fn new(dev: &dyn GpuDevice, lane: &dyn CompiledLane) -> Result<Self, HalError> {
+        Self::with_policy_and_margin(dev, lane, SyncPolicy::Auto, calibrate_os_wakeup_margin())
+    }
 
-    let res = (|| -> Result<Vec<HitRecord>, HalError> {
-        dev.memcpy_htod_async(target_buf, target_be, active_stream)?;
-        dev.memcpy_htod_async(hit_count_buf, &0u32.to_le_bytes(), active_stream)?;
+    /// Pre-allocates `SliceExecutor` with an explicit [`SyncPolicy`] and OS timer wakeup margin.
+    pub fn with_policy_and_margin(
+        dev: &dyn GpuDevice,
+        lane: &dyn CompiledLane,
+        sync_policy: SyncPolicy,
+        wake_margin: Duration,
+    ) -> Result<Self, HalError> {
+        let func = dev.get_function(lane.gemm_module(), lane.gemm_symbol())?;
+        let target_buf = dev.alloc_device(32, 64)?;
+        let hit_ring_bytes = (SELFTEST_HIT_RING_CAP as usize) * std::mem::size_of::<HitRecord>();
+        let hit_ring_buf = match dev.alloc_device(hit_ring_bytes, 256) {
+            Ok(b) => b,
+            Err(err) => {
+                let _ = dev.free_device(target_buf);
+                return Err(err);
+            }
+        };
+        let hit_count_buf = match dev.alloc_device(4, 64) {
+            Ok(b) => b,
+            Err(err) => {
+                let _ = dev.free_device(hit_ring_buf);
+                let _ = dev.free_device(target_buf);
+                return Err(err);
+            }
+        };
+        let blocking_ev = matches!(sync_policy, SyncPolicy::Blocking);
+        let sync_event = dev.create_event(blocking_ev).ok();
+
+        Ok(Self {
+            func,
+            target_buf,
+            hit_ring_buf,
+            hit_count_buf,
+            hit_ring_cap: SELFTEST_HIT_RING_CAP,
+            last_target_be: None,
+            hits_buf: Vec::with_capacity(SELFTEST_HIT_RING_CAP as usize),
+            sync_event,
+            event_sync: None,
+            sync_policy,
+            wake_margin,
+            ewma_us: 0.0,
+            mad_us: 0.0,
+            warmup_remaining: SYNC_WARMUP_SLICES,
+            freed: false,
+        })
+    }
+
+    /// Attaches a concrete backend `EventSync` (e.g., `AdaptiveEventSync<CudaEventOps>` / `HipEventOps`).
+    pub fn with_event_sync(mut self, event_sync: Box<dyn EventSync>) -> Self {
+        self.event_sync = Some(event_sync);
+        self
+    }
+
+    /// Updates the synchronization policy (`Auto`, `Blocking`, or `Spin`).
+    pub fn set_sync_policy(&mut self, policy: SyncPolicy) {
+        self.sync_policy = policy;
+        if let Some(ref mut es) = self.event_sync {
+            es.set_policy(policy);
+        }
+    }
+
+    /// Resets adaptive EWMA/MAD warmup tracking (call on new job geometry).
+    pub fn reset_sync_warmup(&mut self) {
+        self.ewma_us = 0.0;
+        self.mad_us = 0.0;
+        self.warmup_remaining = SYNC_WARMUP_SLICES;
+        self.last_target_be = None;
+    }
+
+    /// Pre-allocated 32-byte target device buffer.
+    pub const fn target_buf(&self) -> DeviceBuf {
+        self.target_buf
+    }
+
+    /// Pre-allocated device hit ring buffer (`SELFTEST_HIT_RING_CAP * 96 B`).
+    pub const fn hit_ring_buf(&self) -> DeviceBuf {
+        self.hit_ring_buf
+    }
+
+    /// Pre-allocated 4-byte device hit counter buffer.
+    pub const fn hit_count_buf(&self) -> DeviceBuf {
+        self.hit_count_buf
+    }
+
+    /// Hit ring capacity in `HitRecord` slots.
+    pub const fn hit_ring_cap(&self) -> u32 {
+        self.hit_ring_cap
+    }
+
+    /// Resolved GEMM kernel function handle.
+    pub const fn gemm_function(&self) -> FunctionHandle {
+        self.func
+    }
+
+    /// Returns the hits collected by the most recent slice execution.
+    pub fn hits(&self) -> &[HitRecord] {
+        &self.hits_buf
+    }
+
+    /// Uploads `target_be` (if changed) and resets `hit_count_buf` to `0` on `active_stream`.
+    /// Zero heap or device allocations.
+    pub fn prepare_buffers_for_launch(
+        &mut self,
+        dev: &dyn GpuDevice,
+        active_stream: StreamHandle,
+        target_be: &[u8; 32],
+    ) -> Result<(), HalError> {
+        if self.last_target_be.as_ref() != Some(target_be) {
+            dev.memcpy_htod_async(self.target_buf, target_be, active_stream)?;
+            self.last_target_be = Some(*target_be);
+        }
+        dev.memcpy_htod_async(self.hit_count_buf, &[0u8; 4], active_stream)?;
+        Ok(())
+    }
+
+    /// Synchronizes `active_stream` using attached `EventSync`, adaptive GPU event polling,
+    /// or `stream_synchronize` fallback. Zero heap allocations.
+    pub fn sync_stream(
+        &mut self,
+        dev: &dyn GpuDevice,
+        active_stream: StreamHandle,
+        cancel_epoch_host: Option<&AtomicU32>,
+        expected_epoch: u32,
+    ) -> Result<(), HalError> {
+        static NO_CANCEL_EPOCH: AtomicU32 = AtomicU32::new(0);
+        if let Some(ref mut es) = self.event_sync {
+            es.record(active_stream)?;
+            let (cancel_ref, exp) = match cancel_epoch_host {
+                Some(c) => (c, expected_epoch),
+                None => (&NO_CANCEL_EPOCH, 0),
+            };
+            let stats = es.wait_calibrated(cancel_ref, exp)?;
+            if stats.cancelled {
+                // Ensure the cooperatively aborting GPU kernel finishes before reading hit buffers.
+                dev.stream_synchronize(active_stream)?;
+            }
+            return Ok(());
+        }
+
+        if let Some(ev) = self.sync_event {
+            dev.event_record(ev, active_stream)?;
+            return self.wait_event_adaptive(
+                dev,
+                ev,
+                active_stream,
+                cancel_epoch_host,
+                expected_epoch,
+            );
+        }
+
+        dev.stream_synchronize(active_stream)
+    }
+
+    fn wait_event_adaptive(
+        &mut self,
+        dev: &dyn GpuDevice,
+        event: EventHandle,
+        active_stream: StreamHandle,
+        cancel_epoch: Option<&AtomicU32>,
+        expected_epoch: u32,
+    ) -> Result<(), HalError> {
+        let wait_start = Instant::now();
+
+        if dev.event_query(event)? {
+            self.update_sync_ewma(wait_start.elapsed());
+            return Ok(());
+        }
+
+        match self.sync_policy {
+            SyncPolicy::Blocking => {
+                dev.event_synchronize(event)?;
+                self.update_sync_ewma(wait_start.elapsed());
+                Ok(())
+            }
+            SyncPolicy::Spin => {
+                let mut cancelled = false;
+                loop {
+                    if dev.event_query(event)? {
+                        break;
+                    }
+                    if cancel_epoch.is_some_and(|c| c.load(Ordering::Relaxed) != expected_epoch) {
+                        cancelled = true;
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+                if cancelled {
+                    dev.stream_synchronize(active_stream)?;
+                } else {
+                    self.update_sync_ewma(wait_start.elapsed());
+                }
+                Ok(())
+            }
+            SyncPolicy::Auto => {
+                if self.warmup_remaining == 0 && self.ewma_us > 0.0 {
+                    let wake_margin_us = self.wake_margin.as_secs_f64() * 1_000_000.0;
+                    let target_sleep_us =
+                        (self.ewma_us - 2.0 * self.mad_us - wake_margin_us).max(0.0);
+                    let elapsed_us = wait_start.elapsed().as_secs_f64() * 1_000_000.0;
+                    let remaining_sleep_us = (target_sleep_us - elapsed_us).max(0.0);
+                    if remaining_sleep_us >= 100.0 {
+                        std::thread::sleep(Duration::from_micros(remaining_sleep_us as u64));
+                    }
+                }
+
+                let mut cancelled = false;
+                let mut backoff_us: u64 = 1;
+                loop {
+                    if dev.event_query(event)? {
+                        break;
+                    }
+                    if cancel_epoch.is_some_and(|c| c.load(Ordering::Relaxed) != expected_epoch) {
+                        cancelled = true;
+                        break;
+                    }
+                    if self.warmup_remaining > 0 {
+                        std::thread::sleep(Duration::from_micros(50));
+                    } else {
+                        for _ in 0..(backoff_us * 8) {
+                            std::hint::spin_loop();
+                        }
+                        backoff_us = (backoff_us * 2).min(4);
+                    }
+                }
+                if cancelled {
+                    dev.stream_synchronize(active_stream)?;
+                } else {
+                    self.update_sync_ewma(wait_start.elapsed());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn update_sync_ewma(&mut self, observed: Duration) {
+        let d_us = observed.as_secs_f64() * 1_000_000.0;
+        if self.ewma_us == 0.0 {
+            self.ewma_us = d_us;
+            self.mad_us = d_us * 0.05;
+        } else {
+            let err = (d_us - self.ewma_us).abs();
+            self.ewma_us = SYNC_EWMA_KEEP * self.ewma_us + SYNC_EWMA_ALPHA * d_us;
+            self.mad_us = SYNC_EWMA_KEEP * self.mad_us + SYNC_EWMA_ALPHA * err;
+        }
+        if self.warmup_remaining > 0 {
+            self.warmup_remaining -= 1;
+        }
+    }
+
+    /// Reads back `hit_count_buf` and any recorded `HitRecord`s into the pre-allocated `hits_buf`
+    /// with zero heap allocations.
+    pub fn collect_hits(&mut self, dev: &dyn GpuDevice) -> Result<&[HitRecord], HalError> {
+        let mut count_bytes = [0u8; 4];
+        dev.memcpy_dtoh(&mut count_bytes, self.hit_count_buf)?;
+        let raw_count = u32::from_le_bytes(count_bytes);
+        let read_count = (raw_count.min(self.hit_ring_cap)) as usize;
+
+        self.hits_buf.clear();
+        if read_count > 0 {
+            self.hits_buf.resize(read_count, HitRecord::default());
+            let byte_len = read_count * std::mem::size_of::<HitRecord>();
+            // SAFETY: `HitRecord` is `#[repr(C)]` plain-old-data (96 B, 8-byte aligned) with
+            // no padding invariants violated by raw device-to-host byte copy, and
+            // `read_count <= self.hit_ring_cap` ensures `byte_len <= self.hit_ring_buf.bytes`.
+            let dst_slice = unsafe {
+                std::slice::from_raw_parts_mut(self.hits_buf.as_mut_ptr().cast::<u8>(), byte_len)
+            };
+            dev.memcpy_dtoh(
+                dst_slice,
+                DeviceBuf {
+                    ptr: self.hit_ring_buf.ptr,
+                    bytes: byte_len,
+                },
+            )?;
+        }
+        Ok(&self.hits_buf)
+    }
+
+    /// Executes one NoisyGEMM slice on `active_stream` using pre-allocated device & host buffers
+    /// and returns the slice of collected `HitRecord`s with zero heap or device allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_slice(
+        &mut self,
+        dev: &dyn GpuDevice,
+        active_stream: StreamHandle,
+        gpu_job: &PreparedGpuJob,
+        target_be: &[u8; 32],
+        row_start: u32,
+        row_count: u32,
+        nonce_base: u64,
+        nonce_count: u32,
+        job_gen: u64,
+        cancel_epoch_device_ptr: u64,
+        cancel_epoch_host: Option<&AtomicU32>,
+        expected_epoch: u32,
+    ) -> Result<&[HitRecord], HalError> {
+        self.prepare_buffers_for_launch(dev, active_stream, target_be)?;
 
         let p = gpu_job.params;
         let mut p_a = gpu_job.a_buf.ptr;
@@ -544,7 +850,7 @@ pub fn launch_gemm_slice_and_collect_hits(
         let mut p_k = gpu_job.k_job_buf.ptr;
         let mut p_ra = gpu_job.root_a_buf.ptr;
         let mut p_rb = gpu_job.root_b_buf.ptr;
-        let mut p_tgt = target_buf.ptr;
+        let mut p_tgt = self.target_buf.ptr;
         let mut m = p.m;
         let mut n = p.n;
         let mut k = p.k;
@@ -558,9 +864,9 @@ pub fn launch_gemm_slice_and_collect_hits(
         let mut j_gen = job_gen;
         let mut p_cancel = cancel_epoch_device_ptr;
         let mut exp_epoch = expected_epoch;
-        let mut p_ring = hit_ring_buf.ptr;
-        let mut p_hcnt = hit_count_buf.ptr;
-        let mut ring_cap = SELFTEST_HIT_RING_CAP;
+        let mut p_ring = self.hit_ring_buf.ptr;
+        let mut p_hcnt = self.hit_count_buf.ptr;
+        let mut ring_cap = self.hit_ring_cap;
 
         let mut args: [*mut c_void; 22] = [
             (&mut p_a as *mut u64).cast(),
@@ -596,36 +902,69 @@ pub fn launch_gemm_slice_and_collect_hits(
 
         // SAFETY: `args` matches the lane GEMM slice kernel exact 22-parameter ABI signature.
         unsafe {
-            dev.launch_kernel(func, dims, 0, active_stream, &mut args)?;
+            dev.launch_kernel(self.func, dims, 0, active_stream, &mut args)?;
         }
-        dev.stream_synchronize(active_stream)?;
 
-        let mut count_bytes = [0u8; 4];
-        dev.memcpy_dtoh(&mut count_bytes, hit_count_buf)?;
-        let raw_count = u32::from_le_bytes(count_bytes);
-        let read_count = (raw_count.min(SELFTEST_HIT_RING_CAP)) as usize;
+        self.sync_stream(dev, active_stream, cancel_epoch_host, expected_epoch)?;
+        self.collect_hits(dev)
+    }
 
-        let mut hits = vec![HitRecord::default(); read_count];
-        if read_count > 0 {
-            let byte_len = read_count * std::mem::size_of::<HitRecord>();
-            // SAFETY: `HitRecord` is `#[repr(C)]` plain-old-data (96 B, 8-byte aligned) with
-            // no padding invariants violated by raw device-to-host byte copy.
-            let dst_slice =
-                unsafe { std::slice::from_raw_parts_mut(hits.as_mut_ptr().cast::<u8>(), byte_len) };
-            dev.memcpy_dtoh(
-                dst_slice,
-                DeviceBuf {
-                    ptr: hit_ring_buf.ptr,
-                    bytes: byte_len,
-                },
-            )?;
+    /// Cleanly frees all pre-allocated device buffers and GPU sync event.
+    pub fn free_all(mut self, dev: &dyn GpuDevice) {
+        if self.freed {
+            return;
         }
-        Ok(hits)
-    })();
+        self.freed = true;
+        if let Some(ev) = self.sync_event.take() {
+            let _ = dev.destroy_event(ev);
+        }
+        let _ = dev.free_device(self.target_buf);
+        let _ = dev.free_device(self.hit_ring_buf);
+        let _ = dev.free_device(self.hit_count_buf);
+        self.hits_buf.clear();
+        self.event_sync = None;
+    }
+}
 
-    let _ = dev.free_device(target_buf);
-    let _ = dev.free_device(hit_ring_buf);
-    let _ = dev.free_device(hit_count_buf);
+/// Launches the loaded lane's NoisyGEMM slice kernel on `active_stream` and reads back all recorded `HitRecord`s.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_gemm_slice_and_collect_hits(
+    dev: &dyn GpuDevice,
+    lane: &dyn CompiledLane,
+    active_stream: StreamHandle,
+    gpu_job: &PreparedGpuJob,
+    target_be: &[u8; 32],
+    row_start: u32,
+    row_count: u32,
+    nonce_base: u64,
+    nonce_count: u32,
+    job_gen: u64,
+    cancel_epoch_device_ptr: u64,
+    expected_epoch: u32,
+) -> Result<Vec<HitRecord>, HalError> {
+    let mut exec = SliceExecutor::with_policy_and_margin(
+        dev,
+        lane,
+        SyncPolicy::Blocking,
+        Duration::from_micros(200),
+    )?;
+    let res = exec
+        .execute_slice(
+            dev,
+            active_stream,
+            gpu_job,
+            target_be,
+            row_start,
+            row_count,
+            nonce_base,
+            nonce_count,
+            job_gen,
+            cancel_epoch_device_ptr,
+            None,
+            expected_epoch,
+        )
+        .map(|hits| hits.to_vec());
+    exec.free_all(dev);
     res
 }
 
@@ -741,4 +1080,201 @@ fn run_cancel_epoch_probe(
     gpu_job.free_all(dev);
 
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    use tominer_hal::{
+        AdaptiveEventSync, ComputeBackend, EventBackendOps, ExecutionGraph, GraphBuildSpec,
+        MockBackend, ModuleHandle, PearlGeometry, StreamPriority, TileDispatchConfig,
+    };
+
+    struct TestCompiledLane {
+        module: ModuleHandle,
+    }
+
+    impl CompiledLane for TestCompiledLane {
+        fn artifact_id(&self) -> &str {
+            "mock_slice_lane"
+        }
+
+        fn gemm_symbol(&self) -> &str {
+            "prl_gemm_mock_slice"
+        }
+
+        fn profile(&self) -> LaneProfile {
+            LaneProfile::Standard
+        }
+
+        fn requires_extended_selftest(&self) -> bool {
+            false
+        }
+
+        fn jobprep_module(&self) -> ModuleHandle {
+            self.module
+        }
+
+        fn gemm_module(&self) -> ModuleHandle {
+            self.module
+        }
+
+        fn challenge_module(&self) -> ModuleHandle {
+            self.module
+        }
+
+        fn default_tile_config(&self, params: &PearlGeometry) -> TileDispatchConfig {
+            TileDispatchConfig {
+                slice_rows: 1024.min(params.m),
+                batch_slices: 2,
+                block_threads: 256,
+                shared_mem_bytes: 0,
+                a_band_bytes: 64 * 1024 * 1024,
+            }
+        }
+
+        fn build_execution_graph(
+            &self,
+            _spec: &GraphBuildSpec,
+        ) -> Result<Box<dyn ExecutionGraph>, HalError> {
+            Err(HalError::UnsupportedArch("mock test lane".into()))
+        }
+    }
+
+    struct CountingEventBackend {
+        records: Arc<AtomicUsize>,
+        queries: Arc<AtomicUsize>,
+    }
+
+    impl EventBackendOps for CountingEventBackend {
+        fn record_event(&self, _stream: StreamHandle) -> Result<(), HalError> {
+            self.records.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn query_event(&self) -> Result<bool, HalError> {
+            self.queries.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        }
+
+        fn sync_event_blocking(&self) -> Result<(), HalError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn slice_executor_reuses_buffers_with_zero_per_slice_vram_allocs() {
+        let launch_count = Arc::new(AtomicUsize::new(0));
+        let launch_count_hook = Arc::clone(&launch_count);
+
+        let backend = MockBackend::single_rx6700xt().with_kernel_hook(Arc::new(
+            move |name, dims, params| {
+                assert_eq!(name, "prl_gemm_mock_slice");
+                assert_eq!(params.len(), 22);
+                assert_eq!(dims.block, [256, 1, 1]);
+                launch_count_hook.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        ));
+        let id = backend.enumerate_devices().unwrap().pop().unwrap();
+        let dev = backend.open_device(&id).unwrap();
+        let stream = dev.create_stream(StreamPriority::High).unwrap();
+        let module = dev.load_module_bytes(b"MOCK_HSACO").unwrap();
+        let lane = TestCompiledLane { module };
+
+        let (free_before_exec, _) = dev.free_and_total_vram().unwrap();
+
+        let records = Arc::new(AtomicUsize::new(0));
+        let queries = Arc::new(AtomicUsize::new(0));
+        let event_sync = AdaptiveEventSync::with_wake_margin(
+            CountingEventBackend {
+                records: Arc::clone(&records),
+                queries: Arc::clone(&queries),
+            },
+            SyncPolicy::Auto,
+            Duration::from_micros(200),
+        );
+
+        let mut exec = SliceExecutor::with_policy_and_margin(
+            dev.as_ref(),
+            &lane,
+            SyncPolicy::Auto,
+            Duration::from_micros(200),
+        )
+        .unwrap()
+        .with_event_sync(Box::new(event_sync));
+
+        let (free_after_alloc, _) = dev.free_and_total_vram().unwrap();
+        let expected_vram = 32
+            + (SELFTEST_HIT_RING_CAP as u64) * (std::mem::size_of::<HitRecord>() as u64)
+            + 4;
+        assert_eq!(free_before_exec - free_after_alloc, expected_vram);
+
+        // Build minimal dummy PreparedGpuJob handles pointing to allocated device memory.
+        let params = QualifiedProfile::SelfTestCompact.params();
+        let dummy_buf = dev.alloc_device(64, 64).unwrap();
+        let gpu_job = PreparedGpuJob {
+            params,
+            k_job: [0u8; 32],
+            zero_cv_cache: crate::pow_ref::compute_zero_cv_cache(&[0u8; 32]),
+            root_a: [0u8; 32],
+            root_b: [0u8; 32],
+            k_job_buf: dummy_buf,
+            zero_cvs_buf: dummy_buf,
+            subtree_root_buf: dummy_buf,
+            a_buf: dummy_buf,
+            b_t_buf: dummy_buf,
+            root_a_buf: dummy_buf,
+            root_b_buf: dummy_buf,
+            a_tree_levels: Vec::new(),
+            b_tree_levels: Vec::new(),
+        };
+
+        let (free_before_loop, _) = dev.free_and_total_vram().unwrap();
+        let initial_cap = exec.hits_buf.capacity();
+        let initial_ptr = exec.hits_buf.as_ptr();
+        let cancel_epoch = AtomicU32::new(1);
+
+        // Execute 10 hot-loop slices and verify zero device or host Vec reallocations.
+        for i in 0..10u64 {
+            let target = [if i < 5 { 0x10 } else { 0x20 }; 32];
+            let hits = exec
+                .execute_slice(
+                    dev.as_ref(),
+                    stream,
+                    &gpu_job,
+                    &target,
+                    0,
+                    params.rows_pattern * 2,
+                    i * 64,
+                    64,
+                    1,
+                    0,
+                    Some(&cancel_epoch),
+                    1,
+                )
+                .unwrap();
+            assert!(hits.is_empty());
+        }
+
+        let (free_after_loop, _) = dev.free_and_total_vram().unwrap();
+        assert_eq!(
+            free_before_loop, free_after_loop,
+            "hot-loop slices must perform zero VRAM allocations/frees"
+        );
+        assert_eq!(exec.hits_buf.capacity(), initial_cap);
+        assert_eq!(exec.hits_buf.as_ptr(), initial_ptr);
+        assert_eq!(launch_count.load(Ordering::Relaxed), 10);
+        assert_eq!(records.load(Ordering::Relaxed), 10);
+        assert_eq!(queries.load(Ordering::Relaxed), 10);
+
+        // Clean up and verify all VRAM is returned.
+        exec.free_all(dev.as_ref());
+        dev.free_device(dummy_buf).unwrap();
+        let (free_after_free, _) = dev.free_and_total_vram().unwrap();
+        assert_eq!(free_before_exec, free_after_free);
+        dev.destroy_stream(stream).unwrap();
+    }
 }

@@ -47,5 +47,6 @@ pub use scheduler::{
 };
 pub use selftest::{
     launch_gemm_slice_and_collect_hits, run_startup_selftest, FleetHealthTracker, SelfTestError,
-    SelfTestFaultInjection, SelfTestReport, SELFTEST_HEADER_76B,
+    SelfTestFaultInjection, SelfTestReport, SliceExecutor, SELFTEST_HEADER_76B,
+    SELFTEST_HIT_RING_CAP,
 };
