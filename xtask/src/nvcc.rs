@@ -673,6 +673,8 @@ pub fn build_cuda_bundle(
         })?;
     }
 
+    let debug_prefix_map = format!("-fdebug-prefix-map={}=.", workspace_root.display());
+    let file_prefix_map = format!("-ffile-prefix-map={}=.", workspace_root.display());
     let mut inputs = Vec::with_capacity(matrix.len());
     for spec in &matrix {
         let src_path = cuda_dir.join(spec.source_file);
@@ -690,6 +692,8 @@ pub fn build_cuda_bundle(
                 .arg("-std=c++17")
                 .arg("-nocudalib")
                 .arg("-nocudainc")
+                .arg(&debug_prefix_map)
+                .arg(&file_prefix_map)
                 .arg("-I")
                 .arg(&shim_inc_dir)
                 .arg("-I")

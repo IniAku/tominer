@@ -1,6 +1,6 @@
 //! Clean-room `.prlkb` (`PRLKB-BUNDLE-V1` / `PRLKBIX1`) container packager and verifier.
 //!
-//! Matches `architecture specification` §3.1 bit-for-bit:
+//! Binary container layout:
 //! - 64-byte header (`PRLKB-BUNDLE-V1\0`, format v1, kernel ABI v1)
 //! - 64-byte aligned, zero-padded contiguous code-object payload region
 //! - Compact canonical UTF-8 JSON manifest (`<= 65,536` bytes, entries sorted by `artifact_id`)

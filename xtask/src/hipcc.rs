@@ -331,7 +331,8 @@ pub fn build_hip_bundle(
         source,
     })?;
 
-    let prefix_map = format!("-fdebug-prefix-map={}=.", workspace_root.display());
+    let debug_prefix_map = format!("-fdebug-prefix-map={}=.", workspace_root.display());
+    let file_prefix_map = format!("-ffile-prefix-map={}=.", workspace_root.display());
     let mut inputs = Vec::with_capacity(opts.targets.len() * 5);
 
     for arch in &opts.targets {
@@ -354,7 +355,8 @@ pub fn build_hip_bundle(
                 .arg("--no-gpu-bundle-output")
                 .arg("-O3")
                 .arg("-gline-tables-only")
-                .arg(&prefix_map)
+                .arg(&debug_prefix_map)
+                .arg(&file_prefix_map)
                 .arg("-I")
                 .arg(&hip_dir);
 

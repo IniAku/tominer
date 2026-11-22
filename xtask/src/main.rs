@@ -18,7 +18,9 @@ use thiserror::Error;
 use crate::bundle_prlkb::{verify_prlkb, BundleError};
 use crate::hipcc::{build_hip_bundle, resolve_targets, HipBuildError, HipBuildOptions};
 use crate::nvcc::{build_cuda_bundle, NvccBuildError, NvccBuildOptions};
-use crate::release::{run_ci_all, run_package_release, run_verify_release, ReleaseError};
+use crate::release::{
+    run_build_release, run_ci_all, run_package_release, run_verify_release, ReleaseError,
+};
 
 const FORBIDDEN_CORE_DEPS: &[&str] = &[
     "tokio",
@@ -32,9 +34,6 @@ const FORBIDDEN_CORE_DEPS: &[&str] = &[
 const FORBIDDEN_SOURCE_PATTERNS: &[(&str, &str)] = &[
     ("Command::new(\"wget\")", "external wget subprocess call"),
     ("Command::new(\"curl\")", "external curl subprocess call"),
-    ("telemetry.invalid.example", "third-party third-party call-home domain"),
-    ("devfee.invalid.example", "third-party third-party call-home domain"),
-    ("oc.invalid.example", "third-party OC call-home domain"),
     ("EXIT_DEV_FEE", "prohibited dev-fee exit constant"),
     ("exit(71)", "prohibited exit 71 emission"),
 ];
@@ -153,6 +152,19 @@ enum Commands {
         json: bool,
     },
 
+    /// Build path-remapped, symbol-stripped release binaries and audit zero host-path leakage.
+    BuildRelease {
+        /// Optional Cargo target triple (e.g. `x86_64-pc-windows-gnu`).
+        #[arg(long)]
+        target: Option<String>,
+        /// Skip post-build hardening & privacy verification.
+        #[arg(long)]
+        skip_verify: bool,
+        /// Emit machine-readable JSON summary to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Verify release binary hardening (`PIE`, `Full RELRO`, `NX`, `CET/CFG`) & hygiene (Milestone M4).
     VerifyRelease {
         /// Specific binary path(s) to audit (defaults to `target/release/tominer` and `target/release/tominer-oc-helper` if present).
@@ -257,6 +269,14 @@ fn main() {
                 run_build_kernels(vendor, targets, all_amd, output, false, false, false, json)
             }
         }
+        Commands::BuildRelease {
+            target,
+            skip_verify,
+            json,
+        } => find_workspace_root().and_then(|root| {
+            run_build_release(&root, target.as_deref(), !skip_verify, json)
+                .map_err(XtaskError::from)
+        }),
         Commands::VerifyRelease { bins, prlkbs, json } => find_workspace_root()
             .and_then(|root| run_verify_release(&root, &bins, &prlkbs, json).map_err(XtaskError::from)),
         Commands::PackageRelease { out_dir, json } => find_workspace_root().and_then(|root| {

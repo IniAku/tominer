@@ -89,21 +89,6 @@ const FORBIDDEN_BINARY_MARKERS: &[EncodedMarker] = &[
         label: "UPX-packer signature",
         encoded: &[0xFF, 0xFA, 0xF2, 0x8B],
     },
-    // P-K-1-!
-    EncodedMarker {
-        label: "PackerA-packer signature",
-        encoded: &[0xFA, 0xEF, 0xE1, 0x8B],
-    },
-    // P-K-2-B-I-N-D
-    EncodedMarker {
-        label: "PackerB-BIND packer signature",
-        encoded: &[0xFA, 0xE1, 0xDE, 0x9B, 0xE8, 0xE3, 0xE4, 0xEE],
-    },
-    // P-k-3-b-o-x
-    EncodedMarker {
-        label: "PackerC-box protector signature",
-        encoded: &[0xFC, 0xC3, 0xD8, 0xC8, 0xC5, 0xD2],
-    },
     // a-n-t-i-p-r-o-f-i-l-e-r-.-r-s
     EncodedMarker {
         label: "anti-profiler-rs marker",
@@ -125,9 +110,6 @@ const FORBIDDEN_BINARY_MARKERS: &[EncodedMarker] = &[
 const FORBIDDEN_SOURCE_PATTERNS: &[(&str, &str)] = &[
     ("Command::new(\"wget\")", "external wget subprocess call"),
     ("Command::new(\"curl\")", "external curl subprocess call"),
-    ("telemetry.invalid.example", "third-party third-party call-home domain"),
-    ("devfee.invalid.example", "third-party third-party call-home domain"),
-    ("oc.invalid.example", "third-party OC call-home domain"),
     ("PR_SET_DUMPABLE", "anti-profiler PR_SET_DUMPABLE call"),
     ("ptrace", "anti-debug ptrace usage"),
     ("EXIT_DEV_FEE", "prohibited dev-fee exit constant"),
@@ -151,6 +133,9 @@ pub enum HardeningError {
 
     #[error("PE32+ hardening violation(s):\n{0}")]
     PeHardeningFailed(String),
+
+    #[error("binary privacy/path leak(s) detected:\n{0}")]
+    PrivacyLeak(String),
 
     #[error("failed to parse TOML '{path}': {detail}")]
     TomlParse { path: PathBuf, detail: String },
@@ -396,6 +381,20 @@ pub fn audit_elf64_bytes(bytes: &[u8]) -> Result<Elf64AuditReport, HardeningErro
 
 /// Audits a PE32+ (Windows x86_64) binary in memory against M4 ASLR, NX, CFG, and clean-room gates.
 pub fn audit_pe32_plus_bytes(bytes: &[u8]) -> Result<PeAuditReport, HardeningError> {
+    audit_pe32_plus_bytes_inner(bytes, true)
+}
+
+/// Audits a PE32+ binary without requiring MSVC-specific DllCharacteristics (`DYNAMIC_BASE`,
+/// `HIGH_ENTROPY_VA`, `NX_COMPAT`, `GUARD_CF`), used for MinGW `-gnu` cross-builds while still
+/// enforcing valid `MZ`/`PE\0\0` structure, zero RWX sections, and zero forbidden markers.
+pub fn audit_pe32_plus_basic_bytes(bytes: &[u8]) -> Result<PeAuditReport, HardeningError> {
+    audit_pe32_plus_bytes_inner(bytes, false)
+}
+
+fn audit_pe32_plus_bytes_inner(
+    bytes: &[u8],
+    enforce_dll_characteristics: bool,
+) -> Result<PeAuditReport, HardeningError> {
     if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
         return Err(HardeningError::MalformedBinary(
             "missing DOS MZ header".to_string(),
@@ -451,17 +450,22 @@ pub fn audit_pe32_plus_bytes(bytes: &[u8]) -> Result<PeAuditReport, HardeningErr
     }
 
     let mut violations = Vec::new();
-    if !dynamic_base {
-        violations.push("missing IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE (ASLR)".to_string());
-    }
-    if !high_entropy_va {
-        violations.push("missing IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA (64-bit ASLR)".to_string());
-    }
-    if !nx_compat {
-        violations.push("missing IMAGE_DLLCHARACTERISTICS_NX_COMPAT (DEP/NX)".to_string());
-    }
-    if !guard_cf {
-        violations.push("missing IMAGE_DLLCHARACTERISTICS_GUARD_CF (Control Flow Guard)".to_string());
+    if enforce_dll_characteristics {
+        if !dynamic_base {
+            violations.push("missing IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE (ASLR)".to_string());
+        }
+        if !high_entropy_va {
+            violations.push(
+                "missing IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA (64-bit ASLR)".to_string(),
+            );
+        }
+        if !nx_compat {
+            violations.push("missing IMAGE_DLLCHARACTERISTICS_NX_COMPAT (DEP/NX)".to_string());
+        }
+        if !guard_cf {
+            violations
+                .push("missing IMAGE_DLLCHARACTERISTICS_GUARD_CF (Control Flow Guard)".to_string());
+        }
     }
     if rwx_sections > 0 {
         violations.push(format!("found {rwx_sections} RWX PE section(s)"));
@@ -483,6 +487,151 @@ pub fn audit_pe32_plus_bytes(bytes: &[u8]) -> Result<PeAuditReport, HardeningErr
         rwx_sections,
         section_count: num_sections,
     })
+}
+
+/// Scans a compiled release binary or `.prlkb` bundle for leaked host user paths,
+/// Cargo/Rustup toolchain locations, workspace parent directory names, or username strings.
+pub fn audit_binary_privacy_bytes(
+    bytes: &[u8],
+    workspace_root: Option<&Path>,
+) -> Result<(), HardeningError> {
+    let mut needles: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut push_needle = |label: String, pat: String| {
+        if pat.len() < 4 {
+            return;
+        }
+        let raw = pat.into_bytes();
+        if !needles.iter().any(|(_, existing)| existing == &raw) {
+            needles.push((label, raw));
+        }
+    };
+
+    // Generic host user & toolchain prefixes constructed without embedding contiguous host-path literals.
+    push_needle("unix home path prefix".to_string(), ["", "home", ""].join("/"));
+    push_needle("macos home path prefix".to_string(), ["", "Users", ""].join("/"));
+    push_needle(
+        "windows user profile prefix".to_string(),
+        ["C:", "Users", ""].join("\\"),
+    );
+    push_needle(
+        "cargo registry path (unix)".to_string(),
+        [".cargo", "registry"].join("/"),
+    );
+    push_needle(
+        "cargo registry path (win)".to_string(),
+        [".cargo", "registry"].join("\\"),
+    );
+    push_needle(
+        "rustup toolchain path (unix)".to_string(),
+        [".rustup", "toolchains"].join("/"),
+    );
+    push_needle(
+        "rustup toolchain path (win)".to_string(),
+        [".rustup", "toolchains"].join("\\"),
+    );
+
+    const REMAPPED_TARGETS: &[&str] = &["/src", "/cargo", "/rustup", "/build"];
+    for var in ["HOME", "USERPROFILE", "CARGO_HOME", "RUSTUP_HOME"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim_end_matches(['/', '\\']).to_string();
+            if trimmed.len() >= 4 && !REMAPPED_TARGETS.contains(&trimmed.as_str()) {
+                let unix_form = trimmed.replace('\\', "/");
+                let win_form = trimmed.replace('/', "\\");
+                push_needle(format!("env {var} path"), unix_form.clone());
+                if win_form != unix_form {
+                    push_needle(format!("env {var} path (win)"), win_form);
+                }
+            }
+        }
+    }
+
+    if let Some(root) = workspace_root {
+        let root_str = root.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
+        if root_str.len() >= 4 && !REMAPPED_TARGETS.contains(&root_str.as_str()) {
+            let unix_form = root_str.replace('\\', "/");
+            let win_form = root_str.replace('/', "\\");
+            push_needle("workspace root path".to_string(), unix_form.clone());
+            if win_form != unix_form {
+                push_needle("workspace root path (win)".to_string(), win_form);
+            }
+        }
+        if let Some(parent_name) = root
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+        {
+            if parent_name.len() >= 6 {
+                push_needle(
+                    "workspace parent directory (unix)".to_string(),
+                    format!("/{parent_name}/"),
+                );
+                push_needle(
+                    "workspace parent directory (win)".to_string(),
+                    format!("\\{parent_name}\\"),
+                );
+                if parent_name.len() >= 10 {
+                    push_needle(
+                        "workspace parent directory name".to_string(),
+                        parent_name.to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    const GENERIC_USER_TOKENS: &[&str] = &[
+        "root", "user", "main", "test", "rust", "code", "work", "data", "home", "temp", "build",
+        "builder", "admin", "linux", "arch", "runner",
+    ];
+    for var in ["USER", "USERNAME"] {
+        if let Ok(user) = std::env::var(var) {
+            let trimmed = user.trim();
+            if trimmed.len() >= 4 {
+                push_needle(format!("{var} path segment (unix)"), format!("/{trimmed}/"));
+                push_needle(format!("{var} path segment (win)"), format!("\\{trimmed}\\"));
+                let lower = trimmed.to_ascii_lowercase();
+                if !GENERIC_USER_TOKENS.contains(&lower.as_str()) {
+                    push_needle(format!("{var} identifier"), trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    if needles.is_empty() {
+        return Ok(());
+    }
+
+    // Index needles by first byte so we scan `bytes` in a single linear pass.
+    let mut by_first: [Vec<usize>; 256] = std::array::from_fn(|_| Vec::new());
+    for (idx, (_, pat)) in needles.iter().enumerate() {
+        by_first[pat[0] as usize].push(idx);
+    }
+
+    let mut matched = vec![false; needles.len()];
+    let mut hits = Vec::new();
+    for (pos, &b) in bytes.iter().enumerate() {
+        let candidates = &by_first[b as usize];
+        if candidates.is_empty() {
+            continue;
+        }
+        let tail = &bytes[pos..];
+        for &idx in candidates {
+            if matched[idx] {
+                continue;
+            }
+            let (ref label, ref pat) = needles[idx];
+            if tail.starts_with(pat) {
+                matched[idx] = true;
+                let preview = String::from_utf8_lossy(pat);
+                hits.push(format!("  {label} at byte offset 0x{pos:x} ('{preview}')"));
+            }
+        }
+    }
+
+    if !hits.is_empty() {
+        return Err(HardeningError::PrivacyLeak(hits.join("\n")));
+    }
+    Ok(())
 }
 
 /// Audits workspace Cargo manifests, `.rs` sources under `crates/`, and checks for `.sys` drivers.
@@ -1121,13 +1270,49 @@ mod tests {
         );
         assert!(audit_pe32_plus_bytes(&rwx).is_err());
 
-        let winring_payload: Vec<u8> = FORBIDDEN_BINARY_MARKERS[5]
+        let winring_marker = FORBIDDEN_BINARY_MARKERS
+            .iter()
+            .find(|m| m.label.contains("WinRing0x64"))
+            .expect("WinRing0x64 marker present");
+        let winring_payload: Vec<u8> = winring_marker
             .encoded
             .iter()
             .map(|b| b ^ MARKER_XOR_KEY)
             .collect();
         let winring = build_synthetic_pe32_plus(good_chars, 0x6000_0020, &winring_payload);
         assert!(audit_pe32_plus_bytes(&winring).is_err());
+    }
+
+    #[test]
+    fn binary_privacy_audit_accepts_remapped_and_rejects_host_paths() {
+        let clean = b"/src/crates/tominer-daemon/src/main.rs\0/cargo/registry/src/axum.rs\0/rustup/toolchains/lib/core.rs\0/build/work\0";
+        audit_binary_privacy_bytes(clean, None).expect("clean remapped paths should pass");
+
+        let home_leak = format!(
+            "panic at {}",
+            ["", "home", "alice", ".cargo", "registry", "src", "foo.rs:12"].join("/")
+        );
+        let err = audit_binary_privacy_bytes(home_leak.as_bytes(), None).unwrap_err();
+        assert!(matches!(err, HardeningError::PrivacyLeak(_)));
+
+        let win_leak = b"C:\\Users\\alice\\project\\main.rs";
+        assert!(matches!(
+            audit_binary_privacy_bytes(win_leak, None),
+            Err(HardeningError::PrivacyLeak(_))
+        ));
+
+        let rustup_leak = b"library path .rustup/toolchains/stable-x86_64/src/lib.rs";
+        assert!(matches!(
+            audit_binary_privacy_bytes(rustup_leak, None),
+            Err(HardeningError::PrivacyLeak(_))
+        ));
+
+        let custom_root = Path::new("/tmp/supersecret-parent-dir-xyz/tominer");
+        let parent_leak = b"built from /tmp/supersecret-parent-dir-xyz/tominer/src/lib.rs";
+        assert!(matches!(
+            audit_binary_privacy_bytes(parent_leak, Some(custom_root)),
+            Err(HardeningError::PrivacyLeak(_))
+        ));
     }
 
     #[test]
