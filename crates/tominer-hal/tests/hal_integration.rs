@@ -1,10 +1,19 @@
 //! Integration tests for `MockBackend`, PCI-BDF inventory sorting, and live RX 6700 XT HIP path.
 
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicU32, Ordering};
+#[cfg(not(target_os = "linux"))]
+use std::sync::atomic::Ordering;
 
+#[cfg(target_os = "linux")]
 use tominer_hal::{
     ComputeBackend, GpuArch, GpuIdentity, GpuInventory, GraphBuildSpec, HalError, MockBackend,
     PciBdf, PearlGeometry, QuarantineConfig, SliceLaunchArgs, StreamPriority, SyncPolicy, Vendor,
+};
+#[cfg(not(target_os = "linux"))]
+use tominer_hal::{
+    ComputeBackend, GpuArch, GpuIdentity, GpuInventory, HalError, MockBackend, PciBdf,
+    QuarantineConfig, StreamPriority, Vendor,
 };
 
 #[test]

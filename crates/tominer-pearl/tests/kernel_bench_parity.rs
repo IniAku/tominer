@@ -15,8 +15,10 @@ use tominer_hal::{
 };
 use tominer_pearl::{
     build_reference_matrices, compute_header_hash, compute_nonce_seed, compute_ticket_digest,
-    compute_tile_digest, pearl_noise32, prepare_gpu_job, verify_candidate, GpuHashrateMeter,
-    JobReferenceMatrices, PreparedGpuJob, VerificationContext, MERKLE_CHUNK_BYTES, PEARL_RANK,
+    compute_tile_digest, compute_zero_cv_cache, derive_job_key, pearl_noise32, prepare_gpu_job,
+    to_hal_geometry, verify_candidate, verify_merkle_proof, GpuHashrateMeter,
+    JobReferenceMatrices, PreparedGpuJob, SliceExecutor, VerificationContext, MERKLE_CHUNK_BYTES,
+    PEARL_RANK,
 };
 
 const ALL_SIX_TILE_SHAPES: [(u32, u32); 6] = [
@@ -739,5 +741,148 @@ fn gpu_sustained_throughput_benchmark() {
     ran_any |= try_run_cuda(run_bench);
     if !ran_any {
         eprintln!("[kernel_bench_parity] skipping benchmark: no supported GPU + .prlkb bundle present");
+    }
+}
+
+fn verify_mainnet_geometry_on_device(
+    backend_label: &str,
+    dev: &dyn GpuDevice,
+    lane: &dyn CompiledLane,
+    shadow_stream: StreamHandle,
+    active_stream: StreamHandle,
+) {
+    let (free_before, total_vram) = dev.free_and_total_vram().expect("free_and_total_vram");
+    let min_vram_bytes = 2048u64 * 1024 * 1024;
+    if free_before < min_vram_bytes {
+        eprintln!(
+            "[kernel_bench_parity] {backend_label} mainnet 16384x65536x8192 skipped: free VRAM {} MiB < 2048 MiB",
+            free_before / (1024 * 1024)
+        );
+        return;
+    }
+
+    let params = PearlMiningParams::default_arch();
+    let header = parity_header();
+    let k_job = derive_job_key(&header);
+    let expected_zero_cvs = compute_zero_cv_cache(&k_job);
+
+    let t_prep = Instant::now();
+    let gpu_job = prepare_gpu_job(dev, lane.jobprep_module(), shadow_stream, &header, params)
+        .unwrap_or_else(|e| panic!("[{backend_label}] mainnet prepare_gpu_job: {e}"));
+    let prep_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
+
+    let (free_after_prep, _) = dev.free_and_total_vram().expect("free_and_total_vram after prep");
+    let vram_used_mib = free_before.saturating_sub(free_after_prep) / (1024 * 1024);
+
+    assert_eq!(
+        gpu_job.zero_cv_cache, expected_zero_cvs,
+        "[{backend_label}] mainnet zero_cv_cache mismatch"
+    );
+
+    // Verify deterministic GPU Merkle leaf openings (`A` leaf 0 and `B_T` last leaf) on mainnet job.
+    let a_proof = gpu_job
+        .open_a_merkle_proof(dev, 0)
+        .expect("mainnet open_a_merkle_proof(0)");
+    verify_merkle_proof(&k_job, &a_proof, "A").expect("mainnet A Merkle leaf 0 verification");
+
+    let last_b_leaf = ((params.n as u64) * (params.k as u64) / (MERKLE_CHUNK_BYTES as u64)) - 1;
+    let b_proof = gpu_job
+        .open_b_merkle_proof(dev, last_b_leaf)
+        .expect("mainnet open_b_merkle_proof(last)");
+    verify_merkle_proof(&k_job, &b_proof, "B").expect("mainnet B Merkle last leaf verification");
+
+    let geom = to_hal_geometry(&params);
+    let tile_cfg = lane.default_tile_config(&geom);
+    let mut slice_rows = tile_cfg
+        .slice_rows
+        .max(params.rows_pattern)
+        .min(params.m);
+    slice_rows = (slice_rows / params.rows_pattern) * params.rows_pattern;
+    if slice_rows == 0 {
+        slice_rows = params.rows_pattern;
+    }
+    let nonce_count = 4u32;
+    let tiles_per_slice = ((slice_rows / params.rows_pattern) as u64)
+        * ((params.n / params.cols_pattern) as u64);
+
+    // Impossible target so all 4 slices complete predictably while exercising full mainnet kernels;
+    // also spot-verify any hit via CPU on-demand `compute_tile_c` if an easier target were used.
+    let impossible_target = [0u8; 32];
+    let mut exec = SliceExecutor::new(dev, lane).expect("SliceExecutor::new");
+
+    // Warmup slice
+    let _ = exec
+        .execute_slice(
+            dev,
+            active_stream,
+            &gpu_job,
+            &impossible_target,
+            0,
+            slice_rows,
+            0,
+            nonce_count,
+            1,
+            0,
+            None,
+            0,
+        )
+        .expect("mainnet warmup slice");
+
+    let mut meter = GpuHashrateMeter::new();
+    let t_slices = Instant::now();
+    for s in 0..4u32 {
+        let row_start = ((s * slice_rows) % params.m) as u32;
+        let actual_rows = slice_rows.min(params.m - row_start);
+        let actual_tiles = ((actual_rows / params.rows_pattern) as u64)
+            * ((params.n / params.cols_pattern) as u64);
+        let t0 = Instant::now();
+        let hits = exec
+            .execute_slice(
+                dev,
+                active_stream,
+                &gpu_job,
+                &impossible_target,
+                row_start,
+                actual_rows,
+                ((s as u64) + 1) * (nonce_count as u64),
+                nonce_count,
+                1,
+                0,
+                None,
+                0,
+            )
+            .expect("mainnet slice execution");
+        assert!(hits.is_empty(), "zero-target slice should emit 0 hits");
+        meter
+            .record_slice(actual_tiles, nonce_count as u64, t0.elapsed())
+            .expect("record mainnet slice");
+    }
+    let slices_elapsed = t_slices.elapsed().as_secs_f64();
+    let total_hashes = 4.0 * (tiles_per_slice as f64) * (nonce_count as f64);
+    let mainnet_hs = total_hashes / slices_elapsed;
+    let snap = meter.snapshot();
+
+    exec.free_all(dev);
+    gpu_job.free_all(dev);
+
+    eprintln!(
+        "[kernel_bench_parity] {backend_label} MAINNET 16384x65536x8192: jobprep={prep_ms:.1}ms, vram_delta={vram_used_mib}MiB (total={}MiB), slice_rows={slice_rows} nonces={nonce_count}: {:.1} H/s (meter={:.1} H/s, avg {:.2} ms/slice)",
+        total_vram / (1024 * 1024),
+        mainnet_hs,
+        snap.hashrate_instant_hs,
+        snap.avg_slice_ms
+    );
+    assert!(mainnet_hs > 0.0);
+}
+
+#[test]
+fn gpu_mainnet_16384x65536x8192_smoke() {
+    let mut ran_any = false;
+    ran_any |= try_run_hip(verify_mainnet_geometry_on_device);
+    ran_any |= try_run_cuda(verify_mainnet_geometry_on_device);
+    if !ran_any {
+        eprintln!(
+            "[kernel_bench_parity] skipping mainnet 16384x65536x8192 smoke: no supported GPU + .prlkb bundle present"
+        );
     }
 }

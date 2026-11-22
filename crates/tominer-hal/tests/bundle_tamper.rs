@@ -5,8 +5,7 @@ use tempfile::NamedTempFile;
 
 use tominer_hal::bundle::{
     build_bundle, BundleBuildInput, BundleFormat, BundleRole, VerifiedBundle, ELF_MACHINE_AMDGPU,
-    ELF_MACHINE_CUDA, HOST_OS_ABI_PE32PLUS, HOST_OS_ABI_PORTABLE, PRLKB_HEADER_SIZE,
-    PRLKB_MAX_MANIFEST_LEN,
+    ELF_MACHINE_CUDA, HOST_OS_ABI_PORTABLE, PRLKB_HEADER_SIZE, PRLKB_MAX_MANIFEST_LEN,
 };
 use tominer_hal::{HalError, Vendor};
 

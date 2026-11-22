@@ -8,11 +8,14 @@
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 use serde::Deserialize;
 use tominer_core::config::{write_overlay_atomic, ConfigOverlay, OverlayConfigSection};
 
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 struct TraceRecord {
     pid: u32,
@@ -63,6 +66,7 @@ fn read_traces(trace_file: &Path) -> Vec<TraceRecord> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 fn wait_for_trace_count(trace_file: &Path, expected: usize, timeout: Duration) -> Vec<TraceRecord> {
     let deadline = Instant::now() + timeout;
     loop {

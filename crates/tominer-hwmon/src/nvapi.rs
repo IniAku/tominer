@@ -23,6 +23,8 @@ pub enum NvApiError {
     Unavailable(String),
     #[error("NVAPI operation '{op}' failed with status {status}")]
     DriverError { op: &'static str, status: i32 },
+    #[error("NVAPI operation '{0}' is not implemented on Windows; NVML controls remain active")]
+    UnsupportedOperation(&'static str),
 }
 
 #[cfg(windows)]
@@ -101,10 +103,9 @@ mod imp {
         }
 
         pub fn set_vddc_offset(&self, _pci: &PciBusId, _offset_mv: i32) -> Result<(), NvApiError> {
-            Err(NvApiError::DriverError {
-                op: "NvAPI_GPU_SetVoltageDomainsStatus",
-                status: -1,
-            })
+            Err(NvApiError::UnsupportedOperation(
+                "NvAPI_GPU_SetVoltageDomainsStatus",
+            ))
         }
 
         pub fn set_pstate_offsets(
@@ -113,10 +114,7 @@ mod imp {
             _core_mhz: Option<i32>,
             _mem_mhz: Option<i32>,
         ) -> Result<(), NvApiError> {
-            Err(NvApiError::DriverError {
-                op: "NvAPI_GPU_SetPstates20",
-                status: -1,
-            })
+            Err(NvApiError::UnsupportedOperation("NvAPI_GPU_SetPstates20"))
         }
 
         pub fn rollback(&self, _baseline: &NvApiBaseline) -> Result<(), NvApiError> {

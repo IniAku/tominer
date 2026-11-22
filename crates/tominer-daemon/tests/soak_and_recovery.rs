@@ -9,6 +9,7 @@
 //!    `SafetyLoop`, `RigPauseTable`, `DefaultControlBridge`, Axum API, and `PoolManagerHandle`.
 
 use std::net::SocketAddr;
+#[cfg(target_os = "linux")]
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -393,20 +394,20 @@ async fn daemon_failover_notify_churn_api_control_and_clean_sigterm_zero_orphans
     .await;
     assert_eq!(resume_st, StatusCode::TOO_MANY_REQUESTS);
 
-    let sup_pid = sup.id();
+    let _sup_pid = sup.id();
     #[cfg(target_os = "linux")]
-    let child_pids = find_child_pids(sup_pid);
+    let child_pids = find_child_pids(_sup_pid);
     #[cfg(target_os = "linux")]
     assert!(
         !child_pids.is_empty(),
-        "expected supervisor {sup_pid} to own at least 1 live worker child process"
+        "expected supervisor {_sup_pid} to own at least 1 live worker child process"
     );
 
     // Clean SIGTERM shutdown and zero orphaned children check.
     #[cfg(unix)]
-    // SAFETY: `sup_pid` belongs to our live child `tominer` supervisor process.
+    // SAFETY: `_sup_pid` belongs to our live child `tominer` supervisor process.
     unsafe {
-        libc::kill(sup_pid as libc::pid_t, libc::SIGTERM);
+        libc::kill(_sup_pid as libc::pid_t, libc::SIGTERM);
     }
     let exit_status = sup.wait().unwrap();
     assert_eq!(

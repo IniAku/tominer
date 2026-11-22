@@ -60,6 +60,7 @@ impl ChildGuard {
         Self(Some(child))
     }
 
+    #[allow(dead_code)]
     fn id(&self) -> u32 {
         self.0.as_ref().expect("child present").id()
     }
@@ -510,12 +511,12 @@ async fn broker_isolate_gpus_single_stratum_disjoint_nonces_api_pause_and_fault_
     assert_eq!(gpu0_runs[1].prior_fault_count, 1);
     assert!(gpu0_runs[1].vram_quarantine_required);
 
-    let gpu1_pid = gpu1_runs[0].pid;
-    let gpu0_new_pid = gpu0_runs[1].pid;
+    let _gpu1_pid = gpu1_runs[0].pid;
+    let _gpu0_new_pid = gpu0_runs[1].pid;
     #[cfg(target_os = "linux")]
     assert!(
-        is_pid_alive(gpu1_pid),
-        "GPU 1 worker PID {gpu1_pid} must remain alive uninterrupted"
+        is_pid_alive(_gpu1_pid),
+        "GPU 1 worker PID {_gpu1_pid} must remain alive uninterrupted"
     );
 
     // Critical M2 invariant: zero Stratum reconnect drop across single-GPU fault/restart!

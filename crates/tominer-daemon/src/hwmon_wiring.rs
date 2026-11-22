@@ -4,6 +4,7 @@
 //! - `PresetCatalog` + `--oc-dry-run` table + opt-in `OcController` with guaranteed `rollback_all()`
 
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;

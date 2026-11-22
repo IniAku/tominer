@@ -30,6 +30,7 @@ pub const ENV_INTERNAL_WORKER: &str = "TOMINER_INTERNAL_WORKER";
 /// Internal env var carrying supervisor PID.
 pub const ENV_INTERNAL_SUPERVISOR_PID: &str = "TOMINER_INTERNAL_SUPERVISOR_PID";
 /// Internal env var carrying inherited Unix `socketpair` FD.
+#[cfg(unix)]
 pub const ENV_INTERNAL_IPC_FD: &str = "TOMINER_INTERNAL_IPC_FD";
 /// Internal env var pinning a worker to one PCI bus ID (`--isolate-gpus`).
 pub const ENV_INTERNAL_ISOLATE_GPU: &str = "TOMINER_INTERNAL_ISOLATE_GPU";
@@ -279,6 +280,8 @@ pub struct SpawnedWorker {
     #[cfg(unix)]
     pub ipc: std::os::unix::net::UnixStream,
     #[cfg(windows)]
+    pub ipc: Option<std::net::TcpStream>,
+    #[cfg(windows)]
     pub _job: windows_job::JobObjectGuard,
     pub fault_report_path: PathBuf,
     pub freeze_report_path: PathBuf,
@@ -297,7 +300,15 @@ impl SpawnedWorker {
         {
             write_frame(&mut self.ipc, &env, flags).map_err(|e| io::Error::other(e.to_string()))
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            if let Some(ref mut ipc) = self.ipc {
+                write_frame(ipc, &env, flags).map_err(|e| io::Error::other(e.to_string()))
+            } else {
+                Ok(())
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (flags, env);
             Ok(())
@@ -617,21 +628,102 @@ pub fn spawn_worker_process(spec: &WorkerSpawnSpec) -> io::Result<SpawnedWorker>
             ENV_INTERNAL_RECONFIG_COUNT,
             spec.reconfig_count.to_string(),
         );
-    if let Some(ref pci) = spec.assigned_pci {
-        cmd.env(ENV_INTERNAL_ISOLATE_GPU, pci);
+    if let Some(ago) = spec.reconfig_last_ago_secs {
+        cmd.env(ENV_INTERNAL_RECONFIG_LAST_AGO, ago.to_string());
+    } else {
+        cmd.env_remove(ENV_INTERNAL_RECONFIG_LAST_AGO);
     }
+
+    // Shared supervisor mode (`assigned_pci.is_none()`) binds an authenticated loopback TCP `PRLI`
+    // endpoint; `--isolate-gpus` (`assigned_pci.is_some()`) is orchestrated by `broker.rs`.
+    let shared_listener = if let Some(ref pci) = spec.assigned_pci {
+        cmd.env(ENV_INTERNAL_ISOLATE_GPU, pci);
+        None
+    } else {
+        cmd.env_remove(ENV_INTERNAL_ISOLATE_GPU);
+        let listener = crate::broker::ipc_transport::LoopbackTokenListener::bind()?;
+        cmd.env(
+            crate::broker::ipc_transport::ENV_INTERNAL_IPC_ADDR,
+            listener.addr().to_string(),
+        );
+        cmd.env(
+            crate::broker::ipc_transport::ENV_INTERNAL_IPC_TOKEN,
+            listener.token(),
+        );
+        Some(listener)
+    };
+
     let mut child = cmd.spawn()?;
     if let Err(err) = job.assign_child(&child) {
         let _ = child.kill();
         let _ = child.wait();
         return Err(err);
     }
+
+    let ipc = if let Some(listener) = shared_listener {
+        match listener.accept_authenticated_once(Duration::from_secs(10)) {
+            Ok(mut stream) => {
+                let hello = IpcEnvelope {
+                    seq: next_ipc_seq(),
+                    sent_at_ms: now_unix_ms(),
+                    body: SupervisorToWorker::HelloAck {
+                        protocol_version: IPC_PROTOCOL_VERSION,
+                        worker_id: spec.worker_id,
+                        assigned_pci: None,
+                        prior_fault_count: spec.prior_fault_count,
+                        prior_freeze_count: spec.prior_freeze_count,
+                        vram_quarantine_required: spec.vram_quarantine_required,
+                    },
+                };
+                if let Err(err) = write_frame(&mut stream, &hello, 0) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::other(format!("failed sending HelloAck: {err}")));
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+                Some(stream)
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
     Ok(SpawnedWorker {
         child,
+        ipc,
         _job: job,
         fault_report_path: spec.fault_report_path.clone(),
         freeze_report_path: spec.freeze_report_path.clone(),
     })
+}
+
+fn poll_shared_worker_ipc_frame(
+    stream: &mut impl io::Read,
+    last_ipc_fault_pci: &mut Option<String>,
+    last_ipc_freeze_pci: &mut Option<String>,
+) {
+    match read_frame::<_, WorkerToSupervisor>(stream) {
+        Ok((_, env)) => match env.body {
+            WorkerToSupervisor::FaultReport { pci_bus_id, .. } => {
+                *last_ipc_fault_pci = Some(pci_bus_id);
+            }
+            WorkerToSupervisor::FreezeReport { pci_bus_id, .. } => {
+                *last_ipc_freeze_pci = Some(pci_bus_id);
+            }
+            _ => {}
+        },
+        Err(tominer_core::ipc::IpcError::Io(ref ioe))
+            if matches!(
+                ioe.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) => {}
+        Err(_) => {}
+    }
 }
 
 /// Runs the default 1-Supervisor + 1-Shared-Worker supervision loop.
@@ -716,28 +808,31 @@ pub fn run_shared_supervisor(
             }
 
             #[cfg(unix)]
-            match read_frame::<_, WorkerToSupervisor>(&mut worker.ipc) {
-                Ok((_, env)) => match env.body {
-                    WorkerToSupervisor::FaultReport { pci_bus_id, .. } => {
-                        last_ipc_fault_pci = Some(pci_bus_id);
-                    }
-                    WorkerToSupervisor::FreezeReport { pci_bus_id, .. } => {
-                        last_ipc_freeze_pci = Some(pci_bus_id);
-                    }
-                    _ => {}
-                },
-                Err(tominer_core::ipc::IpcError::Io(ref ioe))
-                    if matches!(
-                        ioe.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) => {}
-                Err(_) => {}
-            }
+            poll_shared_worker_ipc_frame(
+                &mut worker.ipc,
+                &mut last_ipc_fault_pci,
+                &mut last_ipc_freeze_pci,
+            );
+            #[cfg(windows)]
+            let polled_ipc = if let Some(ref mut ipc) = worker.ipc {
+                poll_shared_worker_ipc_frame(
+                    ipc,
+                    &mut last_ipc_fault_pci,
+                    &mut last_ipc_freeze_pci,
+                );
+                true
+            } else {
+                false
+            };
 
             match worker.child.try_wait() {
                 Ok(Some(st)) => break st,
                 Ok(None) => {
-                    #[cfg(not(unix))]
+                    #[cfg(windows)]
+                    if !polled_ipc {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    #[cfg(not(any(unix, windows)))]
                     std::thread::sleep(Duration::from_millis(25));
                 }
                 Err(err) => {

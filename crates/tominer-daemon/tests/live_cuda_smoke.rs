@@ -124,12 +124,11 @@ async fn http_get(addr: &str, path: &str) -> Result<(u16, String), std::io::Erro
     Ok((code, body.to_string()))
 }
 
-#[test]
-fn live_cuda_mock_pool_smoke() {
+fn run_live_cuda_smoke(mode_label: &str, isolate_gpus: bool) {
     let backend = match CudaBackend::load() {
         Ok(b) => b,
         Err(HalError::DriverMissing(msg)) => {
-            eprintln!("skipping live_cuda_mock_pool_smoke: {msg}");
+            eprintln!("skipping {mode_label}: {msg}");
             return;
         }
         Err(e) => panic!("unexpected CudaBackend::load error: {e}"),
@@ -139,21 +138,21 @@ fn live_cuda_mock_pool_smoke() {
         .enumerate_devices()
         .expect("CudaBackend::enumerate_devices");
     if devs.is_empty() {
-        eprintln!("skipping live_cuda_mock_pool_smoke: no NVIDIA CUDA GPUs present");
+        eprintln!("skipping {mode_label}: no NVIDIA CUDA GPUs present");
         return;
     }
 
     let Some(bundle_path) = find_cuda_bundle() else {
-        eprintln!("skipping live_cuda_mock_pool_smoke: tominer-cuda.prlkb not found");
+        eprintln!("skipping {mode_label}: tominer-cuda.prlkb not found");
         return;
     };
     let Some(bin_path) = find_tominer_bin() else {
-        eprintln!("skipping live_cuda_mock_pool_smoke: tominer binary not found");
+        eprintln!("skipping {mode_label}: tominer binary not found");
         return;
     };
 
     eprintln!(
-        "[live_cuda_smoke] detected {} ({}, {}), bin={}, bundle={}",
+        "[{mode_label}] detected {} ({}, {}), isolate_gpus={isolate_gpus}, bin={}, bundle={}",
         devs[0].name,
         devs[0].pci_bdf,
         devs[0].arch_tag,
@@ -275,30 +274,32 @@ fn live_cuda_mock_pool_smoke() {
         });
 
         let state_dir = tempfile::tempdir().expect("temp state dir");
-        let child = Command::new(&bin_path)
-            .args([
-                "-o",
-                &format!("stratum+tcp://{pool_addr}"),
-                "-u",
-                "prl1qtestcudasmoke.worker0",
-                "-a",
-                &api_addr,
-                "--disable-gpu-amd",
-                "--no-tips",
-                "--no-color",
-                "--log-level",
-                "info",
-                "--kernel-bundle",
-            ])
+        let mut cmd = Command::new(&bin_path);
+        cmd.args([
+            "-o",
+            &format!("stratum+tcp://{pool_addr}"),
+            "-u",
+            "prl1qtestcudasmoke.worker0",
+            "-a",
+            &api_addr,
+            "--disable-gpu-amd",
+            "--no-tips",
+            "--no-color",
+            "--log-level",
+            "info",
+        ]);
+        if isolate_gpus {
+            cmd.arg("--isolate-gpus");
+        }
+        cmd.arg("--kernel-bundle")
             .arg(&bundle_path)
             .arg("--state-dir")
             .arg(state_dir.path())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn tominer");
+            .stderr(Stdio::null());
 
+        let child = cmd.spawn().expect("spawn tominer");
         let guard = ChildGuard(Some(child));
 
         // Wait for /readyz -> 200, >= 2 accepted shares, and /summary reflecting connected pool,
@@ -341,41 +342,51 @@ fn live_cuda_mock_pool_smoke() {
         let rej_cnt = rejected.load(Ordering::SeqCst);
         let auth_cnt = authorized.load(Ordering::SeqCst);
         eprintln!(
-            "[live_cuda_smoke] ready={ready} auth={auth_cnt} accepted={acc_cnt} rejected={rej_cnt}"
+            "[{mode_label}] ready={ready} auth={auth_cnt} accepted={acc_cnt} rejected={rej_cnt}"
         );
         if !last_summary.is_empty() {
-            eprintln!("[live_cuda_smoke] /summary={last_summary}");
+            eprintln!("[{mode_label}] /summary={last_summary}");
         }
 
-        assert!(ready, "tominer /readyz did not become 200 within 30s");
-        assert!(auth_cnt >= 1, "expected mining.authorize from tominer");
+        assert!(ready, "{mode_label}: /readyz did not become 200 within 30s");
+        assert!(auth_cnt >= 1, "{mode_label}: expected mining.authorize");
         assert!(
             acc_cnt >= 2,
-            "expected >= 2 pow_ref-verified CUDA shares accepted, got {acc_cnt}"
+            "{mode_label}: expected >= 2 pow_ref-verified CUDA shares accepted, got {acc_cnt}"
         );
-        assert_eq!(rej_cnt, 0, "expected 0 rejected shares, got {rej_cnt}");
+        assert_eq!(rej_cnt, 0, "{mode_label}: expected 0 rejected shares, got {rej_cnt}");
 
         let sum = last_summary_json.expect("expected valid JSON from GET /summary");
         assert_eq!(
             sum["pool"]["connected"],
             serde_json::Value::Bool(true),
-            "expected /summary pool.connected == true, got {sum}"
+            "{mode_label}: expected /summary pool.connected == true, got {sum}"
         );
         assert!(
             sum["hashrate"].as_f64().unwrap_or(0.0) > 0.0,
-            "expected /summary rig hashrate > 0.0, got {sum}"
+            "{mode_label}: expected /summary rig hashrate > 0.0, got {sum}"
         );
         assert!(
             sum["hashrate_1m"].as_f64().unwrap_or(0.0) > 0.0,
-            "expected /summary rig hashrate_1m > 0.0, got {sum}"
+            "{mode_label}: expected /summary rig hashrate_1m > 0.0, got {sum}"
         );
         assert!(
             sum["accepted_shares"].as_u64().unwrap_or(0) >= 2,
-            "expected /summary accepted_shares >= 2, got {sum}"
+            "{mode_label}: expected /summary accepted_shares >= 2, got {sum}"
         );
         assert!(
             sum["gpus"][0]["accepted_shares"].as_u64().unwrap_or(0) >= 2,
-            "expected /summary gpus[0].accepted_shares >= 2, got {sum}"
+            "{mode_label}: expected /summary gpus[0].accepted_shares >= 2, got {sum}"
         );
     });
+}
+
+#[test]
+fn live_cuda_mock_pool_smoke() {
+    run_live_cuda_smoke("live_cuda_smoke", false);
+}
+
+#[test]
+fn live_cuda_isolate_gpus_smoke() {
+    run_live_cuda_smoke("live_cuda_isolate_gpus", true);
 }

@@ -396,7 +396,11 @@ impl OcBackend for InProcessOcBackend {
                     }
                     Err(NvmlError::NotSupported) => {
                         if let Some(ref nvapi) = self.nvapi {
-                            let _ = nvapi.set_pstate_offsets(&pin.pci_bus_id, Some(off), None);
+                            if let Err(err) =
+                                nvapi.set_pstate_offsets(&pin.pci_bus_id, Some(off), None)
+                            {
+                                result.warnings.push(err.to_string());
+                            }
                         } else {
                             result
                                 .warnings
@@ -407,15 +411,35 @@ impl OcBackend for InProcessOcBackend {
                 }
             }
             if let Some(off) = spec.mem_offset_mhz.filter(|&v| v != 0) {
-                if let Err(NvmlError::NotSupported) = nvml.set_mem_offset(&pin.pci_bus_id, off) {
-                    if let Some(ref nvapi) = self.nvapi {
-                        let _ = nvapi.set_pstate_offsets(&pin.pci_bus_id, None, Some(off));
+                match nvml.set_mem_offset(&pin.pci_bus_id, off) {
+                    Ok(()) => {}
+                    Err(NvmlError::NoPermission) => {
+                        return Ok(OcApplyResult {
+                            status: OcApplyStatus::SkippedUnprivileged,
+                            ..Default::default()
+                        });
                     }
+                    Err(NvmlError::NotSupported) => {
+                        if let Some(ref nvapi) = self.nvapi {
+                            if let Err(err) =
+                                nvapi.set_pstate_offsets(&pin.pci_bus_id, None, Some(off))
+                            {
+                                result.warnings.push(err.to_string());
+                            }
+                        } else {
+                            result
+                                .warnings
+                                .push("nvmlDeviceSetMemClkVfOffset unsupported".into());
+                        }
+                    }
+                    Err(e) => return Err(OcError::Backend(e.to_string())),
                 }
             }
             if let Some(vddc) = spec.vddc_offset_mv.filter(|&v| v != 0) {
                 if let Some(ref nvapi) = self.nvapi {
-                    let _ = nvapi.set_vddc_offset(&pin.pci_bus_id, vddc);
+                    if let Err(err) = nvapi.set_vddc_offset(&pin.pci_bus_id, vddc) {
+                        result.warnings.push(err.to_string());
+                    }
                 } else {
                     result.warnings.push(
                         "NVIDIA Linux NVML does not expose --gpu-vddc-offset on this SKU; skipping"
@@ -447,22 +471,17 @@ impl OcBackend for InProcessOcBackend {
                 }
             }
             if let Some(fan) = spec.fan_pct {
-                let _ = nvml.set_fan_duty(&pin.pci_bus_id, fan);
+                if let Err(err) = nvml.set_fan_duty(&pin.pci_bus_id, fan) {
+                    result
+                        .warnings
+                        .push(format!("NVIDIA NVML fan duty write failed: {err}"));
+                }
             }
             return Ok(result);
         }
 
         if let Some(ref adl2) = self.adl2 {
-            if let Some(pwr) = spec.power_limit {
-                let _ = adl2.set_power_limit(&pin.pci_bus_id, pwr);
-            }
-            if let Some(vddc) = spec.vddc_offset_mv {
-                let _ = adl2.set_vddc_offset(&pin.pci_bus_id, vddc);
-            }
-            return Ok(OcApplyResult {
-                status: OcApplyStatus::Applied,
-                ..Default::default()
-            });
+            return Ok(apply_adl2_with_warnings(adl2, &pin.pci_bus_id, spec));
         }
 
         Err(OcError::DeviceNotFound(pin.pci_bus_id.to_string()))
@@ -513,6 +532,58 @@ impl OcBackend for InProcessOcBackend {
             }
         }
         Ok(())
+    }
+}
+
+/// Evaluates Windows AMD ADL2 OC requests honestly: ADL2 telemetry is supported, while OC
+/// writes currently return `UnsupportedOperation` warnings instead of silently claiming `Applied`.
+fn apply_adl2_with_warnings(
+    adl2: &Adl2Backend,
+    pci: &PciBusId,
+    spec: &GpuOcSpec,
+) -> OcApplyResult {
+    let mut warnings = Vec::new();
+    if let Some(pwr) = spec.power_limit {
+        if let Err(err) = adl2.set_power_limit(pci, pwr) {
+            warnings.push(err.to_string());
+        }
+    }
+    if let Some(vddc) = spec.vddc_offset_mv.filter(|&v| v != 0) {
+        if let Err(err) = adl2.set_vddc_offset(pci, vddc) {
+            warnings.push(err.to_string());
+        }
+    }
+    if spec.lcore_mhz.is_some() {
+        warnings.push(
+            "Windows AMD ADL2 --gpu-lcore OC write is unsupported (telemetry only; use Adrenalin or Linux amdgpu sysfs)"
+                .into(),
+        );
+    }
+    if spec.lmem_mhz.is_some() {
+        warnings.push(
+            "Windows AMD ADL2 --gpu-lmem OC write is unsupported (telemetry only; use Adrenalin or Linux amdgpu sysfs)"
+                .into(),
+        );
+    }
+    if spec.core_offset_mhz.is_some_and(|v| v != 0) {
+        warnings.push(
+            "Windows AMD ADL2 --gpu-core offset write is unsupported (telemetry only)".into(),
+        );
+    }
+    if spec.mem_offset_mhz.is_some_and(|v| v != 0) {
+        warnings.push(
+            "Windows AMD ADL2 --gpu-mem offset write is unsupported (telemetry only)".into(),
+        );
+    }
+    if let Some(fan) = spec.fan_pct {
+        if let Err(err) = adl2.set_fan_duty(pci, fan) {
+            warnings.push(err.to_string());
+        }
+    }
+    OcApplyResult {
+        status: OcApplyStatus::SkippedUnprivileged,
+        warnings,
+        ..Default::default()
     }
 }
 
@@ -673,5 +744,35 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_lcore.validate().is_err());
+    }
+
+    #[test]
+    fn windows_oc_unimplemented_paths_emit_honest_warnings_never_silent_applied() {
+        use crate::adl2::Adl2Error;
+        use crate::nvapi::NvApiError;
+
+        #[cfg(not(windows))]
+        {
+            let pci = PciBusId::parse("03:00.0").unwrap();
+            let adl2 = Adl2Backend;
+            let spec = GpuOcSpec {
+                lcore_mhz: Some(2100),
+                lmem_mhz: Some(1125),
+                core_offset_mhz: Some(-100),
+                mem_offset_mhz: Some(50),
+                vddc_offset_mv: Some(-50),
+                power_limit: Some(PowerLimit::Watts(150)),
+                fan_pct: Some(60),
+                ..Default::default()
+            };
+            let res = apply_adl2_with_warnings(&adl2, &pci, &spec);
+            assert_eq!(res.status, OcApplyStatus::SkippedUnprivileged);
+            assert_eq!(res.warnings.len(), 7);
+        }
+
+        let err_adl = Adl2Error::UnsupportedOperation("ADL2_Overdrive8_Setting_Set");
+        assert!(err_adl.to_string().contains("not implemented on Windows"));
+        let err_nvapi = NvApiError::UnsupportedOperation("NvAPI_GPU_SetPstates20");
+        assert!(err_nvapi.to_string().contains("not implemented on Windows"));
     }
 }

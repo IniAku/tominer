@@ -1127,11 +1127,11 @@ async fn control_oc_gates_validation_roundtrip_and_overlay_persistence() {
     assert_eq!(gpu0["oc"]["fan"]["max_pct"], 90);
 
     // Verify 0600 permissions & preserved config section in config.overlay.json
-    let ov_file = overlay_path(&srv.state.state_dir);
+    let _ov_file = overlay_path(&srv.state.state_dir);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&ov_file).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&_ov_file).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
     let loaded = load_overlay(&srv.state.state_dir).unwrap().unwrap();

@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use tominer_stratum::{PoolManagerHandle, PoolSwitchCommand};
+use tominer_stratum::PoolManagerHandle;
+#[cfg(unix)]
+use tominer_stratum::PoolSwitchCommand;
 
 /// RAII handle for the background `tominer-tty-keys` listener thread.
 ///

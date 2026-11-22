@@ -80,7 +80,7 @@ impl LoopbackTokenListener {
     /// Accepts a single connection within `timeout` and authenticates its 256-bit token.
     ///
     /// Returns `PermissionDenied` immediately if the peer fails authentication.
-    #[cfg(test)]
+    #[cfg(any(windows, test))]
     pub fn accept_authenticated_once(
         &self,
         timeout: std::time::Duration,
@@ -265,7 +265,7 @@ pub fn connect_worker_with(addr: &str, token: &str) -> io::Result<std::net::TcpS
     }
 }
 
-#[cfg(all(any(windows, test), test))]
+#[cfg(any(windows, test))]
 fn verify_client_greeting_sync(stream: &mut std::net::TcpStream, expected_hex: &str) -> io::Result<()> {
     use std::io::{Read, Write};
 

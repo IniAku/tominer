@@ -106,6 +106,8 @@ pub enum Adl2Error {
     DeviceNotFound { pci: String },
     #[error("ADL2 call '{op}' failed with code {code}")]
     DriverError { op: &'static str, code: i32 },
+    #[error("ADL2 OC write operation '{0}' is not implemented on Windows (read-only telemetry only)")]
+    UnsupportedOperation(&'static str),
 }
 
 /// Parses `(bus, device, function)` from a canonical [`PciBusId`] (`dddd:bb:dd.f`).
@@ -584,24 +586,15 @@ mod imp {
         }
 
         pub fn set_power_limit(&self, _pci: &PciBusId, _limit: PowerLimit) -> Result<(), Adl2Error> {
-            Err(Adl2Error::DriverError {
-                op: "ADL2_Overdrive8_Setting_Set",
-                code: -1,
-            })
+            Err(Adl2Error::UnsupportedOperation("ADL2_Overdrive8_Setting_Set(power_limit)"))
         }
 
         pub fn set_vddc_offset(&self, _pci: &PciBusId, _offset_mv: i32) -> Result<(), Adl2Error> {
-            Err(Adl2Error::DriverError {
-                op: "ADL2_Overdrive8_Setting_Set",
-                code: -1,
-            })
+            Err(Adl2Error::UnsupportedOperation("ADL2_Overdrive8_Setting_Set(vddc_offset)"))
         }
 
         pub fn set_fan_duty(&self, _pci: &PciBusId, _duty_pct: u8) -> Result<(), Adl2Error> {
-            Err(Adl2Error::DriverError {
-                op: "ADL2_OverdriveN_FanControl_Set",
-                code: -1,
-            })
+            Err(Adl2Error::UnsupportedOperation("ADL2_OverdriveN_FanControl_Set"))
         }
 
         pub fn rollback(&self, _baseline: &Adl2Baseline) -> Result<(), Adl2Error> {

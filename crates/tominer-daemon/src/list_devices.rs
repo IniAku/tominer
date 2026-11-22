@@ -4,22 +4,29 @@
 //! `/sys/class/kfd/kfd/topology/nodes` for AMD (`0x1002`) and NVIDIA (`0x10de`)
 //! display/3D controllers — **zero** OpenCL ICD or Mesa Rusticl calls.
 
+#[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+#[cfg(target_os = "linux")]
 use std::path::Path;
 
 use tominer_core::exit_codes::{EXIT_ERROR, EXIT_OK};
-use tominer_core::types::{
-    ComputeBackendKind, DeviceDescriptor, DeviceListReport, DeviceVendor, PciBusId,
-};
+#[cfg(target_os = "linux")]
+use tominer_core::types::{ComputeBackendKind, DeviceVendor, PciBusId};
+use tominer_core::types::{DeviceDescriptor, DeviceListReport};
 #[cfg(target_os = "windows")]
 use tominer_hal::Vendor;
 
+#[cfg(target_os = "linux")]
 const PCI_VENDOR_AMD: u16 = 0x1002;
+#[cfg(target_os = "linux")]
 const PCI_VENDOR_NVIDIA: u16 = 0x10de;
+#[cfg(target_os = "linux")]
 const PCI_CLASS_VGA: u32 = 0x0300;
+#[cfg(target_os = "linux")]
 const PCI_CLASS_3D: u32 = 0x0302;
 
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Default)]
 struct KfdNodeInfo {
     arch_target: String,
