@@ -71,8 +71,8 @@ pub fn run_list_devices(json_output: bool, disable_amd: bool, disable_nvidia: bo
 fn write_aligned_table<W: Write>(w: &mut W, report: &DeviceListReport) -> io::Result<()> {
     writeln!(
         w,
-        "{:<3} {:<7} {:<14} {:<10} {:<10} {:<8} {:<10} {}",
-        "ID", "VENDOR", "PCI BUS ID", "TARGET", "VRAM", "CUs/SMs", "TELEMETRY", "NAME"
+        "{:<3} {:<7} {:<14} {:<10} {:<10} {:<8} {:<10} NAME",
+        "ID", "VENDOR", "PCI BUS ID", "TARGET", "VRAM", "CUs/SMs", "TELEMETRY"
     )?;
     for d in &report.devices {
         let vram = if d.vram_mib > 0 {
@@ -245,11 +245,7 @@ fn read_kfd_topology(nodes_root: &Path) -> BTreeMap<String, KfdNodeInfo> {
         let pci = format!("{domain:04x}:{bus:02x}:{dev:02x}.{func:x}");
 
         let arch_target = decode_gfx_target_version(gfx_target_version);
-        let compute_units = if simd_per_cu > 0 {
-            simd_count / simd_per_cu
-        } else {
-            0
-        };
+        let compute_units = simd_count.checked_div(simd_per_cu).unwrap_or(0);
 
         map.insert(
             pci,

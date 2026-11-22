@@ -1,9 +1,12 @@
 //! `tominer` daemon entry point: CLI dispatch, `init-config`, `--list-devices`,
-//! supervisor, and worker runtime.
+//! supervisor, `--isolate-gpus` broker, and worker runtime.
 
+mod broker;
 mod cli;
 mod init_config;
 mod list_devices;
+mod supervisor;
+mod worker;
 
 use std::process;
 
@@ -12,6 +15,7 @@ use clap::Parser;
 use tominer_core::exit_codes::{EXIT_CLI_ERROR, EXIT_OK};
 
 use crate::cli::{Cli, Commands};
+use crate::supervisor::ENV_INTERNAL_WORKER;
 
 fn main() {
     let code = run();
@@ -74,11 +78,21 @@ fn run() -> i32 {
     }
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    match cli.run.resolve_all(&cwd) {
-        Ok((_resolved, _daemon_opts)) => EXIT_OK,
+    let (resolved, daemon_opts) = match cli.run.resolve_all(&cwd) {
+        Ok(pair) => pair,
         Err(err) => {
             eprintln!("error: {err}");
-            err.exit_code()
+            return err.exit_code();
         }
+    };
+
+    if std::env::var(ENV_INTERNAL_WORKER).as_deref() == Ok("1") {
+        return worker::run_worker(resolved, daemon_opts);
+    }
+
+    if resolved.isolate_gpus {
+        broker::run_isolated_broker(&cli.run, resolved, daemon_opts, &cwd)
+    } else {
+        supervisor::run_shared_supervisor(&cli.run, resolved, daemon_opts, &cwd)
     }
 }
