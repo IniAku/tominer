@@ -1,8 +1,10 @@
 //! `tominer` workspace automation (`cargo xtask ...`).
 
 mod bundle_prlkb;
+mod hardening_check;
 mod hipcc;
 mod nvcc;
+mod release;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,6 +18,7 @@ use thiserror::Error;
 use crate::bundle_prlkb::{verify_prlkb, BundleError};
 use crate::hipcc::{build_hip_bundle, resolve_targets, HipBuildError, HipBuildOptions};
 use crate::nvcc::{build_cuda_bundle, NvccBuildError, NvccBuildOptions};
+use crate::release::{run_ci_all, run_package_release, run_verify_release, ReleaseError};
 
 const FORBIDDEN_CORE_DEPS: &[&str] = &[
     "tokio",
@@ -68,6 +71,9 @@ enum XtaskError {
 
     #[error("bundle verification failed: {0}")]
     Bundle(#[from] BundleError),
+
+    #[error("release verification/packaging failed: {0}")]
+    Release(#[from] ReleaseError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -144,8 +150,38 @@ enum Commands {
         json: bool,
     },
 
-    /// Verify release binary hardening (`PIE`, `Full RELRO`, `NX`, `CET/CFG`) (Milestone M4).
-    VerifyRelease,
+    /// Verify release binary hardening (`PIE`, `Full RELRO`, `NX`, `CET/CFG`) & hygiene (Milestone M4).
+    VerifyRelease {
+        /// Specific binary path(s) to audit (defaults to `target/release/tominer` and `target/release/tominer-oc-helper` if present).
+        #[arg(long = "bin")]
+        bins: Vec<PathBuf>,
+        /// Specific `.prlkb` bundle path(s) to verify (defaults to `target/prlkb/*.prlkb` if present).
+        #[arg(long = "prlkb")]
+        prlkbs: Vec<PathBuf>,
+        /// Emit machine-readable JSON summary to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Stage reproducible release bundle and generate deterministic `SHA256SUMS` (Milestone M4).
+    PackageRelease {
+        /// Output staging directory (defaults to `target/release-bundle`).
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Emit machine-readable JSON summary to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Run full workspace CI (`ci-m0` + hygiene + ELF64 hardening audit on built binaries) (Milestone M4).
+    CiAll {
+        /// Skip executing `cargo test --workspace --all-features`.
+        #[arg(long)]
+        skip_tests: bool,
+        /// Emit machine-readable JSON summary to stdout.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -216,10 +252,14 @@ fn main() {
                 run_build_kernels(vendor, targets, all_amd, output, false, false, json)
             }
         }
-        Commands::VerifyRelease => {
-            println!("xtask verify-release: scheduled for Milestone M4 (PIE + Full RELRO + NX + CET/CFG gate).");
-            Ok(())
-        }
+        Commands::VerifyRelease { bins, prlkbs, json } => find_workspace_root()
+            .and_then(|root| run_verify_release(&root, &bins, &prlkbs, json).map_err(XtaskError::from)),
+        Commands::PackageRelease { out_dir, json } => find_workspace_root().and_then(|root| {
+            let dest = out_dir.unwrap_or_else(|| root.join("target/release-bundle"));
+            run_package_release(&root, &dest, json).map_err(XtaskError::from)
+        }),
+        Commands::CiAll { skip_tests, json } => find_workspace_root()
+            .and_then(|root| run_ci_all(&root, skip_tests, json).map_err(XtaskError::from)),
     };
 
     if let Err(err) = res {
