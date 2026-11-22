@@ -208,6 +208,8 @@ impl ExecutionGraph for HipExecutionGraph {
                 "hipSetDevice",
             )?;
             let hip_stream = active_stream.0 as usize as HipStream;
+            // SAFETY: `exec` is a live instantiated `hipGraphExec_t` owned by `self` and
+            // `hip_stream` is a valid stream on the active device.
             hip_check(unsafe { launch(exec, hip_stream) }, "hipGraphLaunch")?;
         }
         Ok(())
