@@ -1,0 +1,779 @@
+//! Pearl Stratum `v2` & legacy V1 NDJSON framing, tolerant JSON-RPC parsing,
+//! and `PlainProof` (`bincode -> zstd|gzip -> base64`) encoding/decoding.
+
+use std::io::{Read, Write};
+
+use base64::engine::general_purpose::STANDARD as B64_STANDARD;
+use base64::Engine;
+use bytes::BytesMut;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use serde_json::{json, Value};
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tominer_core::protocol::{
+    nbits_to_target_be, ActiveJob, ChallengeSolution, ChallengeTask, PearlMiningParams, PlainProof,
+    PoolIdentity, ProofEncoding, ProtocolError,
+};
+use tracing::debug;
+
+/// Hard maximum inbound NDJSON line size (`1 MiB`) to prevent OOM DoS.
+pub const MAX_INBOUND_LINE_BYTES: usize = 1_048_576;
+
+/// Hard maximum compressed `PlainProof` payload size (`512 KiB`) before base64 encoding.
+pub const MAX_SUBMIT_BYTES: usize = 512 * 1024;
+
+/// Maximum consecutive unparseable JSON lines before tearing down a Stratum session.
+pub const MAX_CONSECUTIVE_JSON_ERRORS: usize = 3;
+
+/// Canonical Stratum `agent` string (`tominer/<semver>`).
+pub const DEFAULT_AGENT: &str = concat!("tominer/", env!("CARGO_PKG_VERSION"));
+
+/// Framing, JSON-RPC, and proof serialization errors.
+#[derive(Debug, Error)]
+pub enum CodecError {
+    #[error("pool socket read error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("pool socket closed (EOF)")]
+    Eof,
+
+    #[error("inbound Stratum line exceeded {MAX_INBOUND_LINE_BYTES} byte limit")]
+    FrameTooLarge,
+
+    #[error("pool socket read error: stream did not contain valid UTF-8 (prefix={prefix_hex})")]
+    InvalidUtf8 { prefix_hex: String },
+
+    #[error("malformed JSON-RPC line: {0}")]
+    JsonParse(String),
+
+    #[error("protocol error: {0}")]
+    Protocol(#[from] ProtocolError),
+
+    #[error("PlainProof encode error: {0}")]
+    ProofEncode(String),
+
+    #[error("PlainProof decode error: {0}")]
+    ProofDecode(String),
+
+    #[error("compressed PlainProof size {actual} exceeds {MAX_SUBMIT_BYTES} byte limit")]
+    SubmitTooLarge { actual: usize },
+}
+
+/// Incremental bounded UTF-8 NDJSON line reader.
+///
+/// Enforces [`MAX_INBOUND_LINE_BYTES`] and rejects non-UTF-8 byte streams (such as accidental
+/// raw `gzip` `1f8b` or `zstd` `28b52ffd` TCP streams) immediately without waiting for `\n`.
+pub struct BoundedLineReader<R> {
+    inner: R,
+    buf: BytesMut,
+    max_line_bytes: usize,
+}
+
+impl<R: AsyncRead + Unpin> BoundedLineReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self::with_limit(inner, MAX_INBOUND_LINE_BYTES)
+    }
+
+    pub fn with_limit(inner: R, max_line_bytes: usize) -> Self {
+        Self {
+            inner,
+            buf: BytesMut::with_capacity(8192),
+            max_line_bytes,
+        }
+    }
+
+    /// Reads the next `\n`-delimited UTF-8 line (with optional `\r` stripped).
+    /// Returns `Ok(None)` on clean EOF with an empty buffer.
+    pub async fn read_line(&mut self) -> Result<Option<String>, CodecError> {
+        loop {
+            if let Some(newline_pos) = self.buf.iter().position(|&b| b == b'\n') {
+                if newline_pos > self.max_line_bytes {
+                    return Err(CodecError::FrameTooLarge);
+                }
+                let mut line_bytes = self.buf.split_to(newline_pos + 1);
+                line_bytes.truncate(newline_pos);
+                if line_bytes.last() == Some(&b'\r') {
+                    line_bytes.truncate(line_bytes.len() - 1);
+                }
+                return decode_utf8_bytes(&line_bytes).map(Some);
+            }
+
+            if self.buf.len() > self.max_line_bytes {
+                return Err(CodecError::FrameTooLarge);
+            }
+
+            // Detect definitively invalid UTF-8 (e.g. raw gzip 1f8b / zstd 28b52ffd) immediately
+            // even before a newline arrives.
+            if let Err(err) = std::str::from_utf8(&self.buf) {
+                if err.error_len().is_some() {
+                    let prefix_hex = hex_prefix_8(&self.buf);
+                    debug!(prefix_hex, "inbound Stratum stream contained non-UTF-8 bytes");
+                    return Err(CodecError::InvalidUtf8 { prefix_hex });
+                }
+            }
+
+            let n = self.inner.read_buf(&mut self.buf).await?;
+            if n == 0 {
+                if self.buf.is_empty() {
+                    return Ok(None);
+                }
+                let remaining = self.buf.split();
+                let mut slice = remaining.as_ref();
+                if slice.last() == Some(&b'\r') {
+                    slice = &slice[..slice.len() - 1];
+                }
+                return decode_utf8_bytes(slice).map(Some);
+            }
+        }
+    }
+
+    /// Consumes the reader and returns the underlying stream and any unread buffered bytes.
+    pub fn into_inner(self) -> (R, BytesMut) {
+        (self.inner, self.buf)
+    }
+
+    /// Discards any buffered bytes.
+    pub fn clear_buffer(&mut self) {
+        self.buf.clear();
+    }
+}
+
+fn hex_prefix_8(bytes: &[u8]) -> String {
+    let prefix = &bytes[..bytes.len().min(8)];
+    hex::encode(prefix)
+}
+
+fn decode_utf8_bytes(bytes: &[u8]) -> Result<String, CodecError> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Ok(s.to_string()),
+        Err(_) => {
+            let prefix_hex = hex_prefix_8(bytes);
+            debug!(prefix_hex, "inbound Stratum line failed UTF-8 validation");
+            Err(CodecError::InvalidUtf8 { prefix_hex })
+        }
+    }
+}
+
+/// Parsed inbound JSON-RPC message.
+#[derive(Debug, Clone)]
+pub enum RpcMessage {
+    Response {
+        id: u64,
+        result: Option<Value>,
+        error: Option<Value>,
+        raw: Value,
+    },
+    Notification {
+        id: Option<Value>,
+        method: String,
+        params: Value,
+    },
+}
+
+/// Parses a single JSON-RPC NDJSON line into an [`RpcMessage`].
+pub fn parse_rpc_line(line: &str) -> Result<RpcMessage, CodecError> {
+    let val: Value =
+        serde_json::from_str(line).map_err(|e| CodecError::JsonParse(e.to_string()))?;
+    let Some(obj) = val.as_object() else {
+        return Err(CodecError::JsonParse(
+            "JSON-RPC frame must be a JSON object".to_string(),
+        ));
+    };
+
+    if let Some(method) = obj.get("method").and_then(Value::as_str) {
+        let id = obj.get("id").cloned();
+        let params = obj.get("params").cloned().unwrap_or(Value::Null);
+        return Ok(RpcMessage::Notification {
+            id,
+            method: method.to_string(),
+            params,
+        });
+    }
+
+    if let Some(id) = obj.get("id").and_then(Value::as_u64) {
+        let result = obj.get("result").cloned();
+        let error = obj.get("error").cloned();
+        return Ok(RpcMessage::Response {
+            id,
+            result,
+            error,
+            raw: val,
+        });
+    }
+
+    Err(CodecError::JsonParse(
+        "JSON-RPC frame has neither 'method' nor numeric 'id'".to_string(),
+    ))
+}
+
+/// Outcome of inspecting a `mining.authorize` JSON-RPC response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthorizeOutcome {
+    /// Authorized in Pearl Stratum v2 with negotiated proof compression codec.
+    V2 { encoding: ProofEncoding },
+    /// Authorized (boolean `true`, e.g. Legacy V1 response).
+    Accepted,
+    /// Rejected by pool.
+    Rejected { reason: String },
+}
+
+/// Evaluates a V2 `mining.authorize` response.
+pub fn parse_authorize_v2_response(
+    result: Option<&Value>,
+    error: Option<&Value>,
+    raw: &Value,
+) -> AuthorizeOutcome {
+    if let Some(err) = error.filter(|v| !v.is_null()) {
+        return AuthorizeOutcome::Rejected {
+            reason: err.to_string(),
+        };
+    }
+
+    match result {
+        Some(Value::Bool(true)) => {
+            // Check optional top-level "encoding" extension field; default to zstd.
+            if let Some(enc_str) = raw.get("encoding").and_then(Value::as_str) {
+                match enc_str.parse::<ProofEncoding>() {
+                    Ok(encoding) => AuthorizeOutcome::V2 { encoding },
+                    Err(e) => AuthorizeOutcome::Rejected {
+                        reason: e.to_string(),
+                    },
+                }
+            } else {
+                AuthorizeOutcome::V2 {
+                    encoding: ProofEncoding::Zstd,
+                }
+            }
+        }
+        Some(Value::Object(map)) => {
+            let authorized = map
+                .get("authorized")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if !authorized {
+                return AuthorizeOutcome::Rejected {
+                    reason: "authorized=false".to_string(),
+                };
+            }
+            let enc_opt = map
+                .get("encoding")
+                .and_then(Value::as_str)
+                .or_else(|| raw.get("encoding").and_then(Value::as_str));
+            let encoding = match enc_opt {
+                Some(enc_str) => match enc_str.parse::<ProofEncoding>() {
+                    Ok(e) => e,
+                    Err(e) => {
+                        return AuthorizeOutcome::Rejected {
+                            reason: e.to_string(),
+                        };
+                    }
+                },
+                None => ProofEncoding::Zstd,
+            };
+            AuthorizeOutcome::V2 { encoding }
+        }
+        Some(Value::Bool(false)) => AuthorizeOutcome::Rejected {
+            reason: "result=false".to_string(),
+        },
+        _ => AuthorizeOutcome::Rejected {
+            reason: "unexpected authorize result".to_string(),
+        },
+    }
+}
+
+/// Evaluates a legacy V1 array `mining.authorize` response.
+pub fn parse_authorize_v1_response(
+    result: Option<&Value>,
+    error: Option<&Value>,
+) -> AuthorizeOutcome {
+    if let Some(err) = error.filter(|v| !v.is_null()) {
+        return AuthorizeOutcome::Rejected {
+            reason: err.to_string(),
+        };
+    }
+    match result {
+        Some(Value::Bool(true)) => AuthorizeOutcome::Accepted,
+        Some(Value::Object(map)) if map.get("authorized").and_then(Value::as_bool) == Some(true) => {
+            AuthorizeOutcome::Accepted
+        }
+        Some(Value::Bool(false)) => AuthorizeOutcome::Rejected {
+            reason: "result=false".to_string(),
+        },
+        _ => AuthorizeOutcome::Rejected {
+            reason: "unexpected V1 authorize result".to_string(),
+        },
+    }
+}
+
+/// Parsed `mining.notify` payload (normalized from V2 object or V1 9-element array).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedNotify {
+    pub job_id: String,
+    pub header_76b: [u8; 76],
+    pub target_be: [u8; 32],
+    pub clean_jobs: bool,
+}
+
+/// Parses `mining.notify` permissively across V2 object and V1 9-element array formats while
+/// enforcing strict 76-byte hex header and `target`/`nbits` invariants.
+pub fn parse_notify(params: &Value) -> Result<ParsedNotify, String> {
+    match params {
+        Value::Object(map) => {
+            let job_id = map
+                .get("job_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing job_id".to_string())?
+                .to_string();
+
+            let header_hex = map
+                .get("header")
+                .and_then(Value::as_str)
+                .or_else(|| map.get("coinbase1").and_then(Value::as_str))
+                .ok_or_else(|| "missing header in notify".to_string())?;
+
+            let header_76b = decode_strict_header(header_hex)?;
+            let target_be = if let Some(t_hex) = map.get("target").and_then(Value::as_str) {
+                ActiveJob::decode_target_hex(t_hex)
+                    .map_err(|e| format!("target is not valid hex: {e}"))?
+            } else if let Some(nbits_val) = map.get("nbits") {
+                parse_nbits_value(nbits_val)?
+            } else {
+                return Err("missing target/nbits in notify".to_string());
+            };
+
+            let clean_jobs = map
+                .get("clean_jobs")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+
+            Ok(ParsedNotify {
+                job_id,
+                header_76b,
+                target_be,
+                clean_jobs,
+            })
+        }
+        Value::Array(arr) => {
+            if arr.len() < 9 {
+                return Err(format!(
+                    "V1 notify array has {} elements (need at least 9)",
+                    arr.len()
+                ));
+            }
+            let job_id = arr[0]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing job_id".to_string())?
+                .to_string();
+
+            let header_hex = arr[2]
+                .as_str()
+                .ok_or_else(|| "missing coinbase1/header in V1 notify".to_string())?;
+            let header_76b = decode_strict_header(header_hex)?;
+
+            let target_be = parse_v1_target_or_nbits(&arr[6])?;
+            let clean_jobs = arr[8].as_bool().unwrap_or(false);
+
+            Ok(ParsedNotify {
+                job_id,
+                header_76b,
+                target_be,
+                clean_jobs,
+            })
+        }
+        _ => Err("notify params must be a JSON object or 9-element array".to_string()),
+    }
+}
+
+fn decode_strict_header(header_hex: &str) -> Result<[u8; 76], String> {
+    let bytes = hex::decode(header_hex.trim())
+        .map_err(|_| "header is not valid hex".to_string())?;
+    let actual = bytes.len();
+    bytes.try_into().map_err(|_| {
+        format!("notify: header decoded to {actual} bytes (need 76)")
+    })
+}
+
+fn parse_nbits_value(val: &Value) -> Result<[u8; 32], String> {
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim().trim_start_matches("0x").trim_start_matches("0X");
+        let nbits = u32::from_str_radix(trimmed, 16)
+            .map_err(|_| format!("nbits '{s}' is not valid 32-bit hex"))?;
+        nbits_to_target_be(nbits).map_err(|e| e.to_string())
+    } else if let Some(n) = val.as_u64() {
+        let nbits = u32::try_from(n).map_err(|_| format!("nbits {n} overflows u32"))?;
+        nbits_to_target_be(nbits).map_err(|e| e.to_string())
+    } else {
+        Err("nbits must be hex string or u32".to_string())
+    }
+}
+
+fn parse_v1_target_or_nbits(val: &Value) -> Result<[u8; 32], String> {
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if trimmed.len() == 64 {
+            return ActiveJob::decode_target_hex(trimmed)
+                .map_err(|e| format!("target is not valid hex: {e}"));
+        }
+    }
+    parse_nbits_value(val)
+}
+
+/// Parses `mining.set_difficulty` in V1 array `[diff]` or V2 object `{"difficulty": diff}` form.
+pub fn parse_set_difficulty(params: &Value) -> Result<f64, String> {
+    let raw = match params {
+        Value::Array(arr) => arr.first().and_then(Value::as_f64),
+        Value::Object(map) => map.get("difficulty").and_then(Value::as_f64),
+        Value::Number(n) => n.as_f64(),
+        _ => None,
+    };
+
+    let diff = raw.ok_or_else(|| "missing numeric difficulty".to_string())?;
+    if !diff.is_finite() || diff <= 0.0 {
+        return Err(format!("invalid difficulty {diff}: must be finite and > 0"));
+    }
+    Ok(diff)
+}
+
+/// Parses `pearl.set_mining_params` (accepting `rows_pattern`/`cols_pattern` and `h`/`w` aliases),
+/// inheriting omitted fields from `current` and validating via [`PearlMiningParams::validate`].
+pub fn parse_mining_params(
+    params: &Value,
+    current: PearlMiningParams,
+) -> Result<PearlMiningParams, ProtocolError> {
+    let map = params
+        .as_object()
+        .ok_or_else(|| ProtocolError::InvalidMiningParams {
+            reason: "pearl.set_mining_params params must be a JSON object".to_string(),
+        })?;
+
+    let read_u32 = |keys: &[&str], default: u32| -> Result<u32, ProtocolError> {
+        for &k in keys {
+            if let Some(v) = map.get(k) {
+                let raw = v.as_u64().ok_or_else(|| ProtocolError::InvalidMiningParams {
+                    reason: format!("field '{k}' must be a non-negative integer"),
+                })?;
+                return u32::try_from(raw).map_err(|_| ProtocolError::InvalidMiningParams {
+                    reason: format!("field '{k}'={raw} overflows u32"),
+                });
+            }
+        }
+        Ok(default)
+    };
+
+    let next = PearlMiningParams {
+        m: read_u32(&["m"], current.m)?,
+        n: read_u32(&["n"], current.n)?,
+        k: read_u32(&["k"], current.k)?,
+        rank: read_u32(&["rank"], current.rank)?,
+        rows_pattern: read_u32(&["rows_pattern", "h"], current.rows_pattern)?,
+        cols_pattern: read_u32(&["cols_pattern", "w"], current.cols_pattern)?,
+    };
+
+    next.validate()?;
+    Ok(next)
+}
+
+/// Parses `pearl.challenge` (`{"seed": "<hex>", "difficulty": <u64>}`).
+///
+/// Missing/invalid seed or out-of-range difficulty returns an error that triggers clean reconnect.
+pub fn parse_challenge(challenge_id: u64, params: &Value) -> Result<ChallengeTask, String> {
+    let map = params
+        .as_object()
+        .ok_or_else(|| "missing challenge seed (params not an object)".to_string())?;
+
+    let seed = map
+        .get("seed")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "missing challenge seed".to_string())?;
+
+    let difficulty = map
+        .get("difficulty")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "missing or invalid challenge difficulty".to_string())?;
+
+    ChallengeTask::new(challenge_id, seed, difficulty).map_err(|e| e.to_string())
+}
+
+/// Encodes a [`PlainProof`] through the canonical Pearl pipeline:
+/// `bincode::serialize` (1.3) -> `zstd(level=3)` or `gzip` -> `MAX_SUBMIT_BYTES` guard -> `base64`.
+pub fn encode_plain_proof(
+    proof: &PlainProof,
+    encoding: ProofEncoding,
+) -> Result<String, CodecError> {
+    proof.validate_tail_patch()?;
+
+    let raw = bincode::serialize(proof).map_err(|e| CodecError::ProofEncode(e.to_string()))?;
+    let compressed = match encoding {
+        ProofEncoding::Zstd => {
+            zstd::encode_all(raw.as_slice(), 3).map_err(|e| CodecError::ProofEncode(e.to_string()))?
+        }
+        ProofEncoding::Gzip => {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&raw)
+                .map_err(|e| CodecError::ProofEncode(e.to_string()))?;
+            enc.finish()
+                .map_err(|e| CodecError::ProofEncode(e.to_string()))?
+        }
+    };
+
+    if compressed.len() > MAX_SUBMIT_BYTES {
+        return Err(CodecError::SubmitTooLarge {
+            actual: compressed.len(),
+        });
+    }
+
+    Ok(B64_STANDARD.encode(compressed))
+}
+
+/// Decodes a base64-encoded compressed `PlainProof` (inverse of [`encode_plain_proof`]).
+pub fn decode_plain_proof(
+    encoded_b64: &str,
+    encoding: ProofEncoding,
+) -> Result<PlainProof, CodecError> {
+    let compressed = B64_STANDARD
+        .decode(encoded_b64.trim())
+        .map_err(|e| CodecError::ProofDecode(format!("base64 decode failed: {e}")))?;
+
+    if compressed.len() > MAX_SUBMIT_BYTES {
+        return Err(CodecError::SubmitTooLarge {
+            actual: compressed.len(),
+        });
+    }
+
+    let raw = match encoding {
+        ProofEncoding::Zstd => zstd::decode_all(compressed.as_slice())
+            .map_err(|e| CodecError::ProofDecode(format!("zstd decode failed: {e}")))?,
+        ProofEncoding::Gzip => {
+            let mut dec = GzDecoder::new(compressed.as_slice());
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out)
+                .map_err(|e| CodecError::ProofDecode(format!("gzip decode failed: {e}")))?;
+            out
+        }
+    };
+
+    let proof: PlainProof = bincode::deserialize(&raw)
+        .map_err(|e| CodecError::ProofDecode(format!("bincode deserialize failed: {e}")))?;
+    proof.validate_tail_patch()?;
+    Ok(proof)
+}
+
+/// Encodes default Pearl Stratum `v2` named-object `mining.authorize`.
+pub fn encode_authorize_v2(
+    id: u64,
+    identity: &PoolIdentity,
+    password: &str,
+    agent: &str,
+) -> String {
+    let frame = json!({
+        "id": id,
+        "method": "mining.authorize",
+        "params": {
+            "wallet": identity.effective_wallet,
+            "worker": identity.wire_worker,
+            "agent": agent,
+            "pass": password,
+            "password": password,
+            "type": "v2",
+            "encoding": ["zstd", "gzip"],
+        }
+    });
+    format!("{frame}\n")
+}
+
+/// Encodes legacy Stratum V1 array `mining.authorize`.
+pub fn encode_authorize_v1(id: u64, identity: &PoolIdentity, password: &str) -> String {
+    let frame = json!({
+        "id": id,
+        "method": "mining.authorize",
+        "params": [identity.effective_wallet, password]
+    });
+    format!("{frame}\n")
+}
+
+/// Encodes optional legacy `mining.subscribe`.
+pub fn encode_subscribe(id: u64, agent: &str) -> String {
+    let frame = json!({
+        "id": id,
+        "method": "mining.subscribe",
+        "params": [agent]
+    });
+    format!("{frame}\n")
+}
+
+/// Encodes Pearl Stratum `v2` object `mining.submit`.
+pub fn encode_submit_v2(id: u64, job_id: &str, encoded_proof: &str, hs: f64) -> String {
+    let frame = json!({
+        "id": id,
+        "method": "mining.submit",
+        "params": {
+            "job_id": job_id,
+            "plain_proof": encoded_proof,
+            "hs": hs,
+        }
+    });
+    format!("{frame}\n")
+}
+
+/// Encodes legacy Stratum V1 3-element array `mining.submit`.
+pub fn encode_submit_v1(
+    id: u64,
+    effective_wallet: &str,
+    job_id: &str,
+    encoded_proof: &str,
+) -> String {
+    let frame = json!({
+        "id": id,
+        "method": "mining.submit",
+        "params": [effective_wallet, job_id, encoded_proof]
+    });
+    format!("{frame}\n")
+}
+
+/// Encodes `pearl.challenge_response`.
+pub fn encode_challenge_response(id: u64, sol: &ChallengeSolution) -> String {
+    let frame = json!({
+        "id": id,
+        "method": "pearl.challenge_response",
+        "params": {
+            "seed": sol.seed_hex,
+            "nonce": sol.nonce,
+            "hash": sol.hash_hex,
+        }
+    });
+    format!("{frame}\n")
+}
+
+/// Encodes `mining.ping` keepalive probe.
+pub fn encode_ping(id: u64) -> String {
+    let frame = json!({
+        "id": id,
+        "method": "mining.ping",
+        "params": []
+    });
+    format!("{frame}\n")
+}
+
+/// Encodes opt-in `mining.stats` push.
+pub fn encode_stats(id: u64, stats: &Value) -> String {
+    let frame = json!({
+        "id": id,
+        "method": "mining.stats",
+        "params": stats
+    });
+    format!("{frame}\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tominer_core::protocol::{MatrixMerkleProof, MerkleProof};
+
+    fn sample_proof(tail_len: usize) -> PlainProof {
+        let mp = MerkleProof {
+            leaf_index: 42,
+            leaf_data: vec![0xAB; 64],
+            sibling_hashes: vec![[0x11; 32], [0x22; 32]],
+            tree_depth: 2,
+            root_hash: [0x33; 32],
+        };
+        PlainProof {
+            header_hash: [0x44; 32],
+            nonce: 0x1234_5678_9abc_def0,
+            matrix_proof: MatrixMerkleProof {
+                a_proof: mp.clone(),
+                b_proof: mp,
+            },
+            checker_coords: vec![(0, 1), (7, 15)],
+            raw_tail: vec![0x55; tail_len],
+            ticket_digest: [0x66; 32],
+        }
+    }
+
+    #[test]
+    fn plain_proof_zstd_and_gzip_roundtrip() {
+        for enc in [ProofEncoding::Zstd, ProofEncoding::Gzip] {
+            for tail in [0usize, 64usize] {
+                let proof = sample_proof(tail);
+                let b64 = encode_plain_proof(&proof, enc).unwrap();
+                let decoded = decode_plain_proof(&b64, enc).unwrap();
+                assert_eq!(decoded, proof);
+            }
+        }
+
+        // Invalid tail patch length (e.g. 32 B) must be rejected.
+        let bad = sample_proof(32);
+        assert!(encode_plain_proof(&bad, ProofEncoding::Zstd).is_err());
+    }
+
+    #[test]
+    fn parse_notify_v2_and_v1_and_guards() {
+        let hdr = "aa".repeat(76);
+        let tgt = "00".repeat(4) + &"ff".repeat(28);
+
+        let v2 = json!({
+            "job_id": "j1",
+            "header": hdr,
+            "target": tgt,
+            "clean_jobs": true
+        });
+        let p2 = parse_notify(&v2).unwrap();
+        assert_eq!(p2.job_id, "j1");
+        assert_eq!(p2.header_76b, [0xaa; 76]);
+        assert!(p2.clean_jobs);
+
+        let v1 = json!(["j2", "prev", hdr, "cb2", [], "ver", "1d00ffff", "ntime", false]);
+        let p1 = parse_notify(&v1).unwrap();
+        assert_eq!(p1.job_id, "j2");
+        assert!(!p1.clean_jobs);
+
+        // Malformed frames must return Err (never panic).
+        assert!(parse_notify(&json!({"header": hdr, "target": tgt})).is_err());
+        assert!(parse_notify(&json!({"job_id": "j", "header": "zzzz", "target": tgt})).is_err());
+        assert!(parse_notify(&json!({"job_id": "j", "header": "aa".repeat(4), "target": tgt})).is_err());
+        assert!(parse_notify(&json!({"job_id": "j", "header": "aa".repeat(80), "target": tgt})).is_err());
+        assert!(parse_notify(&json!({"job_id": "j", "header": hdr})).is_err());
+    }
+
+    #[test]
+    fn parse_mining_params_aliases_and_validation() {
+        let base = PearlMiningParams::default_arch();
+        let valid = parse_mining_params(
+            &json!({"m": 5120, "n": 261120, "k": 32768, "rank": 128, "h": 8, "w": 16}),
+            base,
+        )
+        .unwrap();
+        assert_eq!(valid.m, 5120);
+        assert_eq!(valid.n, 261_120);
+        assert_eq!(valid.k, 32_768);
+        assert_eq!(valid.rows_pattern, 8);
+        assert_eq!(valid.cols_pattern, 16);
+
+        assert!(parse_mining_params(&json!({"m": 1}), base).is_err());
+        assert!(parse_mining_params(&json!({"n": 100}), base).is_err());
+        assert!(parse_mining_params(&json!({"k": 64}), base).is_err());
+        assert!(parse_mining_params(&json!({"rank": 64}), base).is_err());
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_rejects_raw_gzip_and_oversized_lines() {
+        // Raw gzip stream (1f 8b 08 00 ...) without newline -> immediate InvalidUtf8.
+        let gzip_bytes: &[u8] = &[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff];
+        let mut reader = BoundedLineReader::new(gzip_bytes);
+        let err = reader.read_line().await.unwrap_err();
+        assert!(err.to_string().contains("stream did not contain valid UTF-8"));
+
+        // Oversized line -> FrameTooLarge.
+        let long_line = vec![b'a'; 128];
+        let mut small_reader = BoundedLineReader::with_limit(long_line.as_slice(), 64);
+        assert!(matches!(
+            small_reader.read_line().await,
+            Err(CodecError::FrameTooLarge)
+        ));
+    }
+}
