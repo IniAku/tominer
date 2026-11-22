@@ -1,5 +1,49 @@
+# Build & Rust artifacts
 /target
+.worktrees/
 **/*.rs.bk
-*.log
+
+# Compiled kernel bundles & intermediates
+*.prlkb
+*.hsaco
+*.cubin
+*.ptx
+
+# Local agent / contributor instructions, private design docs & IDE settings
+AGENTS.md
+/docs/
+CLAUDE.md
+.cursor/
+.gemini/
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Sensitive user configs, wallets, secrets, keys & runtime state
+config.toml
+config.local.toml
 config.overlay.json
 config.overlay.json.tmp.*
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+*.crt
+*secret*
+*private*
+id_rsa*
+id_ed25519*
+tominer-fault-*.json
+tominer-freeze-*.json
+oc-baselines.json
+*.log
+*.log.*
+
+# Unoptimized root logo originals (tracked web-optimized logo lives in assets/)
+/tominer-detail.jpg
+/tominer-vector.svg

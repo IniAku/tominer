@@ -1,6 +1,6 @@
 [Unit]
 Description=tominer PearlHash GPU Miner
-Documentation=https://github.com/tominer/tominer
+Documentation=https://github.com/pearl-tom/tominer
 After=network-online.target
 Wants=network-online.target
 After=tominer-oc-helper.service

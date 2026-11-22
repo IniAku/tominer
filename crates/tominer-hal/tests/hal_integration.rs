@@ -126,7 +126,7 @@ fn live_rx6700xt_hip_smoke() {
     );
 
     let gpu = &devices[0];
-    // On our local RX 6700 XT test host, verify exact KFD + HIP identity.
+    // On RX 6700 XT test hosts, verify exact KFD + HIP identity.
     if gpu.pci_bdf == PciBdf::new(0, 0x09, 0x00, 0) {
         assert_eq!(gpu.arch_tag, "gfx1031");
         assert_eq!(gpu.compute_units, 40);

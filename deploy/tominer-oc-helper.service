@@ -1,6 +1,6 @@
 [Unit]
 Description=tominer Privileged OC Helper (Least-Privilege Socket Service)
-Documentation=https://github.com/tominer/tominer
+Documentation=https://github.com/pearl-tom/tominer
 Before=tominer.service
 
 [Service]
