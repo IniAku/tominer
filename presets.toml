@@ -1,0 +1,186 @@
+# tominer offline OC preset catalog (Schema v1 — zero cloud endpoints)
+schema_version = 1
+
+[meta]
+catalog_id = "tominer-builtin-2026.11"
+
+# --- NVIDIA GeForce RTX 4080 (AD103 / sm_89) ---
+
+[profiles."nvidia:sm_89:10de:2704".eco]
+label = "RTX 4080 Eco (405 MHz GDDR6X + Locked Core)"
+lcore_mhz = 2100
+lmem_mhz = 405
+vddc_offset_mv = -75
+power_limit = "70%"
+fan_target_c = 62
+
+[profiles."nvidia:sm_89:10de:2704".balanced]
+label = "RTX 4080 Balanced (405 MHz GDDR6X)"
+lcore_mhz = 2355
+lmem_mhz = 405
+core_offset_mhz = 120
+power_limit = "80%"
+fan_target_c = 65
+
+[profiles."nvidia:sm_89:10de:2704".max]
+label = "RTX 4080 Max Throughput"
+lcore_mhz = 2580
+lmem_mhz = 810
+core_offset_mhz = 150
+power_limit = "95%"
+fan_target_c = 70
+
+# --- NVIDIA GeForce RTX 3080 (GA102 / sm_86) ---
+
+[profiles."nvidia:sm_86:10de:2206".eco]
+label = "RTX 3080 Eco (405 MHz GDDR6X + Undervolt)"
+lcore_mhz = 1650
+lmem_mhz = 405
+vddc_offset_mv = -80
+power_limit = "68%"
+fan_target_c = 63
+
+[profiles."nvidia:sm_86:10de:2206".balanced]
+label = "RTX 3080 Balanced (405 MHz GDDR6X)"
+lcore_mhz = 1830
+lmem_mhz = 405
+core_offset_mhz = 105
+power_limit = "78%"
+fan_target_c = 66
+
+[profiles."nvidia:sm_86:10de:2206".max]
+label = "RTX 3080 Max Throughput"
+lcore_mhz = 1980
+lmem_mhz = 810
+core_offset_mhz = 135
+power_limit = "92%"
+fan_target_c = 72
+
+# --- NVIDIA GeForce RTX 5090 (GB202 / sm_120) ---
+
+[profiles."nvidia:sm_120:10de:2b85".eco]
+label = "RTX 5090 Eco (405 MHz Low-Power Envelope)"
+lcore_mhz = 2250
+lmem_mhz = 405
+vddc_offset_mv = -70
+power_limit = "68%"
+fan_target_c = 62
+
+[profiles."nvidia:sm_120:10de:2b85".balanced]
+label = "RTX 5090 Balanced (405 MHz GDDR7)"
+lcore_mhz = 2490
+lmem_mhz = 405
+core_offset_mhz = 120
+power_limit = "80%"
+fan_target_c = 65
+
+[profiles."nvidia:sm_120:10de:2b85".max]
+label = "RTX 5090 Max Throughput"
+lcore_mhz = 2730
+lmem_mhz = 810
+core_offset_mhz = 150
+power_limit = "95%"
+fan_target_c = 70
+
+# --- NVIDIA CMP 50HX (TU102 / sm_75) ---
+
+[profiles."nvidia:sm_75:10de:2189".eco]
+label = "CMP 50HX Eco (AZV3 405 MHz)"
+lcore_mhz = 1470
+lmem_mhz = 405
+power_limit = "65%"
+fan_target_c = 64
+
+[profiles."nvidia:sm_75:10de:2189".balanced]
+label = "CMP 50HX Balanced (AZV3 405 MHz)"
+lcore_mhz = 1650
+lmem_mhz = 405
+core_offset_mhz = 90
+power_limit = "78%"
+fan_target_c = 68
+
+[profiles."nvidia:sm_75:10de:2189".max]
+label = "CMP 50HX Max Throughput"
+lcore_mhz = 1800
+lmem_mhz = 810
+core_offset_mhz = 120
+power_limit = "95%"
+fan_target_c = 74
+
+# --- AMD Radeon RX 6700 XT (Navi 22 / gfx1031) ---
+
+[profiles."amd:gfx1031:1002:73df".eco]
+label = "RX 6700 XT Eco (RDNA2 dot4 Undervolt)"
+lcore_mhz = 2150
+lmem_mhz = 500
+vddc_offset_mv = -90
+power_limit = "75%"
+fan_target_c = 64
+
+[profiles."amd:gfx1031:1002:73df".balanced]
+label = "RX 6700 XT Balanced (RDNA2 dot4)"
+lcore_mhz = 2350
+lmem_mhz = 675
+vddc_offset_mv = -60
+power_limit = "88%"
+fan_target_c = 67
+
+[profiles."amd:gfx1031:1002:73df".max]
+label = "RX 6700 XT Max Throughput"
+lcore_mhz = 2550
+lmem_mhz = 1000
+vddc_offset_mv = -30
+power_limit = "100%"
+fan_target_c = 72
+
+# --- AMD Radeon RX 7900 XTX (Navi 31 / gfx1100) ---
+
+[profiles."amd:gfx1100:1002:744c".eco]
+label = "RX 7900 XTX Eco (RDNA3 WMMA Undervolt)"
+lcore_mhz = 2050
+lmem_mhz = 500
+vddc_offset_mv = -85
+power_limit = "72%"
+fan_target_c = 63
+
+[profiles."amd:gfx1100:1002:744c".balanced]
+label = "RX 7900 XTX Balanced (RDNA3 WMMA)"
+lcore_mhz = 2300
+lmem_mhz = 500
+vddc_offset_mv = -65
+power_limit = "82%"
+fan_target_c = 66
+
+[profiles."amd:gfx1100:1002:744c".max]
+label = "RX 7900 XTX Max Throughput"
+lcore_mhz = 2550
+lmem_mhz = 1000
+vddc_offset_mv = -35
+power_limit = "100%"
+fan_target_c = 72
+
+# --- AMD Radeon RX 9070 XT (Navi 48 / gfx1201) ---
+
+[profiles."amd:gfx1201:1002:7550".eco]
+label = "RX 9070 XT Eco (RDNA4 WMMA Undervolt)"
+lcore_mhz = 2250
+lmem_mhz = 500
+vddc_offset_mv = -80
+power_limit = "72%"
+fan_target_c = 62
+
+[profiles."amd:gfx1201:1002:7550".balanced]
+label = "RX 9070 XT Balanced (RDNA4 WMMA)"
+lcore_mhz = 2520
+lmem_mhz = 500
+vddc_offset_mv = -55
+power_limit = "85%"
+fan_target_c = 66
+
+[profiles."amd:gfx1201:1002:7550".max]
+label = "RX 9070 XT Max Throughput"
+lcore_mhz = 2780
+lmem_mhz = 1000
+vddc_offset_mv = -25
+power_limit = "100%"
+fan_target_c = 71
