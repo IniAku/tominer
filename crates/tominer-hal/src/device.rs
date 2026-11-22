@@ -157,7 +157,38 @@ impl GpuArch {
                 major,
                 minor,
                 stepping,
-            } => format!("gfx{major}{minor}{stepping}"),
+            } => format!("gfx{major}{minor:x}{stepping:x}"),
+        }
+    }
+
+    /// Parses an AMDGPU `gcnArchName` string (e.g., `"gfx1031:xnack-"`, `"gfx1102"`, `"gfx803"`,
+    /// `"gfx90a"`) into a normalized `GpuArch::AmdGfx`.
+    pub fn from_gcn_arch_name(raw: &str) -> Option<Self> {
+        let lower = raw.trim().to_ascii_lowercase();
+        let base = lower.split(':').next()?;
+        let rest = base.strip_prefix("gfx")?;
+        match rest.len() {
+            3 => {
+                let major = rest[0..1].parse::<u8>().ok()?;
+                let minor = u8::from_str_radix(&rest[1..2], 16).ok()?;
+                let stepping = u8::from_str_radix(&rest[2..3], 16).ok()?;
+                Some(Self::AmdGfx {
+                    major,
+                    minor,
+                    stepping,
+                })
+            }
+            4 => {
+                let major = rest[0..2].parse::<u8>().ok()?;
+                let minor = u8::from_str_radix(&rest[2..3], 16).ok()?;
+                let stepping = u8::from_str_radix(&rest[3..4], 16).ok()?;
+                Some(Self::AmdGfx {
+                    major,
+                    minor,
+                    stepping,
+                })
+            }
+            _ => None,
         }
     }
 
@@ -579,5 +610,68 @@ mod tests {
             stepping: 0
         }
         .is_supported());
+
+        assert_eq!(
+            GpuArch::from_gcn_arch_name("gfx1031:xnack-"),
+            Some(GpuArch::AmdGfx {
+                major: 10,
+                minor: 3,
+                stepping: 1
+            })
+        );
+        assert_eq!(
+            GpuArch::from_gcn_arch_name("gfx1032"),
+            Some(GpuArch::AmdGfx {
+                major: 10,
+                minor: 3,
+                stepping: 2
+            })
+        );
+        assert_eq!(
+            GpuArch::from_gcn_arch_name("gfx1102"),
+            Some(GpuArch::AmdGfx {
+                major: 11,
+                minor: 0,
+                stepping: 2
+            })
+        );
+        assert_eq!(
+            GpuArch::from_gcn_arch_name("gfx1201"),
+            Some(GpuArch::AmdGfx {
+                major: 12,
+                minor: 0,
+                stepping: 1
+            })
+        );
+        assert_eq!(
+            GpuArch::from_gcn_arch_name("gfx1010"),
+            Some(GpuArch::AmdGfx {
+                major: 10,
+                minor: 1,
+                stepping: 0
+            })
+        );
+        assert_eq!(
+            GpuArch::from_gcn_arch_name("gfx1012"),
+            Some(GpuArch::AmdGfx {
+                major: 10,
+                minor: 1,
+                stepping: 2
+            })
+        );
+        assert_eq!(
+            GpuArch::from_gcn_arch_name("gfx803"),
+            Some(GpuArch::AmdGfx {
+                major: 8,
+                minor: 0,
+                stepping: 3
+            })
+        );
+        let gfx90a = GpuArch::from_gcn_arch_name("gfx90a").unwrap();
+        assert_eq!(gfx90a.arch_tag(), "gfx90a");
+        assert!(!gfx90a.is_supported());
+        assert_eq!(GpuArch::from_gcn_arch_name("sm_89"), None);
+        assert_eq!(GpuArch::from_gcn_arch_name("gfx"), None);
+        assert_eq!(GpuArch::from_gcn_arch_name(""), None);
     }
 }

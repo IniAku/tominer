@@ -29,7 +29,10 @@ use crate::hip::sys::{
     HIP_DEVICE_ATTRIBUTE_CLOCK_RATE, HIP_DEVICE_ATTRIBUTE_L2_CACHE_SIZE,
     HIP_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE, HIP_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
     HIP_ERROR_NOT_READY, HIP_EVENT_BLOCKING_SYNC, HIP_EVENT_DISABLE_TIMING,
-    HIP_HOST_MALLOC_COHERENT, HIP_HOST_MALLOC_MAPPED, HIP_STREAM_NON_BLOCKING, HIP_SUCCESS,
+    HIP_HOST_MALLOC_COHERENT, HIP_HOST_MALLOC_MAPPED, HIP_PROP_R0600_GCN_ARCH_NAME_OFFSET,
+    HIP_PROP_R0600_L2_CACHE_SIZE_OFFSET, HIP_PROP_R0600_MIN_SIZE,
+    HIP_PROP_R0600_MULTI_PROCESSOR_COUNT_OFFSET, HIP_PROP_R0600_NAME_OFFSET,
+    HIP_PROP_R0600_TOTAL_GLOBAL_MEM_OFFSET, HIP_STREAM_NON_BLOCKING, HIP_SUCCESS,
 };
 use crate::quarantine::{QuarantineOps, VramQuarantineManager};
 use crate::router::{resolve_role_entry, select_gemm_route};
@@ -105,6 +108,85 @@ impl HipBackend {
             0
         }
     }
+
+    fn query_hip_device_props(
+        &self,
+        ordinal: c_int,
+    ) -> Option<(String, Option<GpuArch>, u64, u32, u64)> {
+        let get_props = self.api.hip_get_device_properties?;
+        // 8-byte-aligned 4096 B buffer strictly larger than `hipDeviceProp_tR0600` (1472 B).
+        let mut words = [0u64; 512];
+        const { assert!(512 * 8 >= HIP_PROP_R0600_MIN_SIZE) };
+        // SAFETY: `words` is zero-initialized, 8-byte aligned, and oversized (`4096 >= 1472` bytes)
+        // for `hipDeviceProp_tR0600`; offsets below match verified LP64/LLP64 struct layout.
+        let rc = unsafe { get_props(words.as_mut_ptr().cast::<c_void>(), ordinal) };
+        if rc != HIP_SUCCESS {
+            return None;
+        }
+
+        // SAFETY: `words` spans 4096 initialized bytes; converting `[u64; 512]` to `&[u8; 4096]`
+        // preserves alignment and lifetime within this stack frame.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8)
+        };
+
+        let parse_cstr_at = |offset: usize, max_len: usize| -> String {
+            let slice = &bytes[offset..offset + max_len];
+            let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+            String::from_utf8_lossy(&slice[..end]).trim().to_string()
+        };
+
+        let name = parse_cstr_at(HIP_PROP_R0600_NAME_OFFSET, 256);
+        let gcn_arch_raw = parse_cstr_at(HIP_PROP_R0600_GCN_ARCH_NAME_OFFSET, 256);
+        let arch = GpuArch::from_gcn_arch_name(&gcn_arch_raw);
+
+        let total_mem_sz = size_of::<usize>();
+        let total_vram = if total_mem_sz == 8 {
+            u64::from_ne_bytes(
+                bytes[HIP_PROP_R0600_TOTAL_GLOBAL_MEM_OFFSET
+                    ..HIP_PROP_R0600_TOTAL_GLOBAL_MEM_OFFSET + 8]
+                    .try_into()
+                    .unwrap_or([0; 8]),
+            )
+        } else {
+            u32::from_ne_bytes(
+                bytes[HIP_PROP_R0600_TOTAL_GLOBAL_MEM_OFFSET
+                    ..HIP_PROP_R0600_TOTAL_GLOBAL_MEM_OFFSET + 4]
+                    .try_into()
+                    .unwrap_or([0; 4]),
+            ) as u64
+        };
+        let cu_i32 = i32::from_ne_bytes(
+            bytes[HIP_PROP_R0600_MULTI_PROCESSOR_COUNT_OFFSET
+                ..HIP_PROP_R0600_MULTI_PROCESSOR_COUNT_OFFSET + 4]
+                .try_into()
+                .unwrap_or([0; 4]),
+        );
+        let l2_i32 = i32::from_ne_bytes(
+            bytes[HIP_PROP_R0600_L2_CACHE_SIZE_OFFSET..HIP_PROP_R0600_L2_CACHE_SIZE_OFFSET + 4]
+                .try_into()
+                .unwrap_or([0; 4]),
+        );
+
+        Some((name, arch, total_vram, cu_i32.max(0) as u32, l2_i32.max(0) as u64))
+    }
+
+    fn query_hip_device_name(&self, ordinal: c_int) -> Option<String> {
+        let get_name = self.api.hip_device_get_name?;
+        let mut buf = [0u8; 256];
+        // SAFETY: `buf` is a writable 256-byte NUL-terminated buffer passed to `hipDeviceGetName`.
+        let rc = unsafe { get_name(buf.as_mut_ptr().cast::<c_char>(), buf.len() as c_int, ordinal) };
+        if rc != HIP_SUCCESS {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let name = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    }
 }
 
 impl ComputeBackend for HipBackend {
@@ -150,31 +232,68 @@ impl ComputeBackend for HipBackend {
                 });
             } else {
                 // Fallback when KFD sysfs is unavailable (e.g., Windows Adrenalin HIP).
-                let cu_count = self
-                    .hip_device_attr(ordinal, HIP_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
-                    .max(0) as u32;
-                // SAFETY: Selecting HIP device to query total VRAM via `hipMemGetInfo`.
-                let _ = unsafe { (self.api.hip_set_device)(ordinal) };
-                let mut free_b: usize = 0;
-                let mut total_b: usize = 0;
-                // SAFETY: `free_b` and `total_b` are valid mutable `usize` out-pointers.
-                let _ = unsafe { (self.api.hip_mem_get_info)(&mut free_b, &mut total_b) };
-                let arch = GpuArch::AmdGfx {
-                    major: 10,
-                    minor: 3,
-                    stepping: 0,
+                let props = self.query_hip_device_props(ordinal);
+                let (name, arch, total_vram_bytes, cu_count, prop_l2_bytes) =
+                    if let Some((prop_name, prop_arch, prop_vram, prop_cu, prop_l2)) = props {
+                        let resolved_name = if prop_name.is_empty() {
+                            self.query_hip_device_name(ordinal)
+                                .unwrap_or_else(|| format!("AMD GPU ({pci_bdf})"))
+                        } else {
+                            prop_name
+                        };
+                        let resolved_arch = prop_arch.unwrap_or(GpuArch::AmdGfx {
+                            major: 0,
+                            minor: 0,
+                            stepping: 0,
+                        });
+                        (
+                            resolved_name,
+                            resolved_arch,
+                            prop_vram,
+                            prop_cu,
+                            prop_l2,
+                        )
+                    } else {
+                        let cu = self
+                            .hip_device_attr(ordinal, HIP_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+                            .max(0) as u32;
+                        // SAFETY: Selecting HIP device to query total VRAM via `hipMemGetInfo`.
+                        let _ = unsafe { (self.api.hip_set_device)(ordinal) };
+                        let mut free_b: usize = 0;
+                        let mut total_b: usize = 0;
+                        // SAFETY: `free_b` and `total_b` are valid mutable `usize` out-pointers.
+                        let _ = unsafe { (self.api.hip_mem_get_info)(&mut free_b, &mut total_b) };
+                        let resolved_name = self
+                            .query_hip_device_name(ordinal)
+                            .unwrap_or_else(|| format!("AMD GPU ({pci_bdf})"));
+                        (
+                            resolved_name,
+                            GpuArch::AmdGfx {
+                                major: 0,
+                                minor: 0,
+                                stepping: 0,
+                            },
+                            total_b as u64,
+                            cu,
+                            0,
+                        )
+                    };
+                let resolved_l2 = if l2_cache_bytes > 0 {
+                    l2_cache_bytes
+                } else {
+                    prop_l2_bytes
                 };
                 devices.push(GpuIdentity {
                     vendor: Vendor::Amd,
                     backend_ordinal: ordinal as u32,
                     pci_bdf,
                     uuid: format!("amd-hip:{pci_bdf}"),
-                    name: format!("AMD GPU ({pci_bdf})"),
+                    name,
                     arch,
                     arch_tag: arch.arch_tag(),
                     compute_units: cu_count,
-                    total_vram_bytes: total_b as u64,
-                    l2_cache_bytes,
+                    total_vram_bytes,
+                    l2_cache_bytes: resolved_l2,
                     max_l2_persist_bytes: 0,
                     pci_vendor_device: (0x1002, 0),
                 });
@@ -1234,7 +1353,8 @@ impl CompiledLane for HipLane {
             slice_rows: 1024.min(params.m),
             batch_slices: 2,
             block_threads: 256,
-            shared_mem_bytes: 16_384,
+            // All HIP NoisyGEMM kernels allocate static `__shared__` LDS only (0 B dynamic).
+            shared_mem_bytes: 0,
             a_band_bytes: 64 * 1024 * 1024,
         }
     }
@@ -1245,5 +1365,38 @@ impl CompiledLane for HipLane {
     ) -> Result<Box<dyn ExecutionGraph>, HalError> {
         let g = HipExecutionGraph::new(Arc::clone(&self.api), self.ordinal, *spec)?;
         Ok(Box::new(g))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_hip_device_props_matches_live_amd_gpu() {
+        let backend = match HipBackend::load() {
+            Ok(b) => b,
+            Err(HalError::DriverMissing(_)) | Err(HalError::PermissionDenied(_)) => return,
+            Err(e) => panic!("unexpected HipBackend::load error: {e}"),
+        };
+        let devs = backend.enumerate_devices().expect("enumerate_devices");
+        if devs.is_empty() {
+            return;
+        }
+        let props = backend
+            .query_hip_device_props(0)
+            .expect("hipGetDevicePropertiesR0600 should return valid properties");
+        let (name, arch_opt, vram_bytes, cu_count, _l2) = props;
+        assert!(!name.is_empty(), "device name must not be empty");
+        assert!(vram_bytes > 0, "totalGlobalMem must be > 0");
+        assert!(cu_count > 0, "multiProcessorCount must be > 0");
+        let arch = arch_opt.expect("gcnArchName should parse into GpuArch::AmdGfx");
+        if let Some(kfd) = backend
+            .kfd_nodes()
+            .iter()
+            .find(|n| n.pci_bdf == devs[0].pci_bdf)
+        {
+            assert_eq!(arch, kfd.arch, "HIP gcnArchName must match KFD gfx target");
+        }
     }
 }

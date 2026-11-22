@@ -23,6 +23,8 @@ pub struct HipApi {
     pub hip_set_device: FnHipSetDevice,
     pub hip_device_get_pci_bus_id: FnHipDeviceGetPciBusId,
     pub hip_device_get_attribute: FnHipDeviceGetAttribute,
+    pub hip_device_get_name: Option<FnHipDeviceGetName>,
+    pub hip_get_device_properties: Option<FnHipGetDeviceProperties>,
     pub hip_device_synchronize: FnHipDeviceSynchronize,
 
     pub hip_malloc: FnHipMalloc,
@@ -84,7 +86,7 @@ impl HipApi {
             "/opt/rocm/lib/libamdhip64.so",
         ];
         #[cfg(target_os = "windows")]
-        let candidates = ["amdhip64_6.dll", "amdhip64.dll"];
+        let candidates = ["amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll"];
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let candidates: [&str; 0] = [];
 
@@ -146,6 +148,12 @@ impl HipApi {
             hip_set_device: load_sym!("hipSetDevice", FnHipSetDevice),
             hip_device_get_pci_bus_id: load_sym!("hipDeviceGetPCIBusId", FnHipDeviceGetPciBusId),
             hip_device_get_attribute: load_sym!("hipDeviceGetAttribute", FnHipDeviceGetAttribute),
+            hip_device_get_name: load_opt_sym!("hipDeviceGetName", FnHipDeviceGetName),
+            hip_get_device_properties: load_opt_sym!(
+                "hipGetDevicePropertiesR0600",
+                FnHipGetDeviceProperties
+            )
+            .or_else(|| load_opt_sym!("hipGetDeviceProperties", FnHipGetDeviceProperties)),
             hip_device_synchronize: load_sym!("hipDeviceSynchronize", FnHipDeviceSynchronize),
 
             hip_malloc: load_sym!("hipMalloc", FnHipMalloc),

@@ -204,17 +204,19 @@ fn route_nvidia(
 }
 
 fn nvidia_ptx_route(sm: u16) -> LaneRoute {
-    let ptx_arch = if sm >= 90 {
-        "compute_90"
+    let (ptx_arch, fallback_artifact_id) = if sm >= 90 {
+        ("compute_90", Some("nvidia-compute_80-gemm-ptx-v1".into()))
     } else if sm >= 89 {
-        "compute_89"
+        ("compute_89", Some("nvidia-compute_80-gemm-ptx-v1".into()))
+    } else if sm >= 80 {
+        ("compute_80", Some("nvidia-compute_75-gemm-ptx-v1".into()))
     } else {
-        "compute_80"
+        ("compute_75", None)
     };
     LaneRoute {
         vendor: Vendor::Nvidia,
         artifact_id: format!("nvidia-{ptx_arch}-gemm-ptx-v1"),
-        fallback_artifact_id: Some("nvidia-compute_80-gemm-ptx-v1".into()),
+        fallback_artifact_id,
         target_arch: ptx_arch.into(),
         profile: LaneProfile::VerifiedPtxFallback,
         requires_extended_selftest: true,
@@ -323,11 +325,20 @@ pub fn resolve_role_entry<'a>(
             }
         }
         GpuArch::CudaSm(sm) if sm >= 75 => {
-            for ptx_arch in ["compute_90", "compute_89", "compute_80", "compute_75"] {
+            let candidates: &[&str] = if sm >= 90 {
+                &["compute_90", "compute_89", "compute_80", "compute_75"]
+            } else if sm >= 89 {
+                &["compute_89", "compute_80", "compute_75"]
+            } else if sm >= 80 {
+                &["compute_80", "compute_75"]
+            } else {
+                &["compute_75"]
+            };
+            for ptx_arch in candidates {
                 if let Some(entry) = bundle
                     .entries()
                     .iter()
-                    .find(|e| e.vendor == Vendor::Nvidia && e.arch == ptx_arch && e.role == role)
+                    .find(|e| e.vendor == Vendor::Nvidia && e.arch == *ptx_arch && e.role == role)
                 {
                     if let Ok(bytes) = bundle.payload_for(entry) {
                         return Some((entry, bytes, true));

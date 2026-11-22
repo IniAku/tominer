@@ -122,13 +122,15 @@ pub fn resolve_cuda_lane<'a>(
         }
     }
 
-    // 3. Verified PTX forward-compatibility cascade (`compute_90` -> `compute_89` -> `compute_80`).
+    // 3. Verified PTX forward-compatibility cascade (`compute_90` -> `compute_89` -> `compute_80` -> `compute_75`).
     let ptx_candidates: &[&str] = if sm >= 90 {
-        &["compute_90", "compute_89", "compute_80"]
+        &["compute_90", "compute_89", "compute_80", "compute_75"]
     } else if sm >= 89 {
-        &["compute_89", "compute_80"]
+        &["compute_89", "compute_80", "compute_75"]
+    } else if sm >= 80 {
+        &["compute_80", "compute_75"]
     } else {
-        &["compute_80"]
+        &["compute_75"]
     };
 
     for ptx_arch in ptx_candidates {

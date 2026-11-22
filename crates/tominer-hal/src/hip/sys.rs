@@ -53,7 +53,15 @@ pub type HipGraph = *mut c_void;
 pub type HipGraphExec = *mut c_void;
 pub type HipGraphNode = *mut c_void;
 
-// Function pointer typedefs matching `libamdhip64.so` C ABI.
+/// `hipDeviceProp_tR0600` x86_64 ABI byte offsets (identical across SysV LP64 and Windows LLP64).
+pub const HIP_PROP_R0600_NAME_OFFSET: usize = 0;
+pub const HIP_PROP_R0600_TOTAL_GLOBAL_MEM_OFFSET: usize = 288;
+pub const HIP_PROP_R0600_MULTI_PROCESSOR_COUNT_OFFSET: usize = 388;
+pub const HIP_PROP_R0600_L2_CACHE_SIZE_OFFSET: usize = 616;
+pub const HIP_PROP_R0600_GCN_ARCH_NAME_OFFSET: usize = 1160;
+pub const HIP_PROP_R0600_MIN_SIZE: usize = 1472;
+
+// Function pointer typedefs matching `libamdhip64.so` / `amdhip64.dll` C ABI.
 pub type FnHipInit = unsafe extern "C" fn(flags: c_uint) -> HipError;
 pub type FnHipDriverGetVersion = unsafe extern "C" fn(driver_version: *mut c_int) -> HipError;
 pub type FnHipRuntimeGetVersion = unsafe extern "C" fn(runtime_version: *mut c_int) -> HipError;
@@ -63,6 +71,10 @@ pub type FnHipDeviceGetPciBusId =
     unsafe extern "C" fn(pci_bus_id: *mut c_char, len: c_int, device: c_int) -> HipError;
 pub type FnHipDeviceGetAttribute =
     unsafe extern "C" fn(pi: *mut c_int, attr: c_int, device_id: c_int) -> HipError;
+pub type FnHipDeviceGetName =
+    unsafe extern "C" fn(name: *mut c_char, len: c_int, device: c_int) -> HipError;
+pub type FnHipGetDeviceProperties =
+    unsafe extern "C" fn(prop: *mut c_void, device_id: c_int) -> HipError;
 pub type FnHipDeviceSynchronize = unsafe extern "C" fn() -> HipError;
 
 pub type FnHipMalloc = unsafe extern "C" fn(ptr: *mut *mut c_void, size: usize) -> HipError;

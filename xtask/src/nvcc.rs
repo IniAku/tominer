@@ -283,6 +283,15 @@ pub fn build_cuda_matrix(custom_targets: Option<&[String]>) -> Vec<CudaArtifactS
             symbols: &["prl_gemm_sm120_tile"],
         },
         GemmMatrixRow {
+            artifact_id: "nvidia-compute_75-gemm-ptx-v1",
+            source_file: "gemm_sm75_dp4a.cu",
+            arch: "compute_75",
+            profile: "verified_ptx",
+            format: CudaOutputFormat::PtxText,
+            extra_defines: &[],
+            symbols: &["prl_gemm_sm75_dp4a_tile"],
+        },
+        GemmMatrixRow {
             artifact_id: "nvidia-compute_80-gemm-ptx-v1",
             source_file: "gemm_ptx_fallback.cu",
             arch: "compute_80",
@@ -325,7 +334,7 @@ pub fn build_cuda_matrix(custom_targets: Option<&[String]>) -> Vec<CudaArtifactS
         });
     }
 
-    // 2. Tier-1 GPU Jobprep across all SM targets + compute_80 PTX
+    // 2. Tier-1 GPU Jobprep across all SM targets + compute_75 / compute_80 PTX
     let jobprep_arches: &[(&str, CudaOutputFormat, &str)] = &[
         ("sm_75", CudaOutputFormat::CubinElf, "standard"),
         ("sm_80", CudaOutputFormat::CubinElf, "standard"),
@@ -335,6 +344,7 @@ pub fn build_cuda_matrix(custom_targets: Option<&[String]>) -> Vec<CudaArtifactS
         ("sm_100a", CudaOutputFormat::CubinElf, "standard"),
         ("sm_103a", CudaOutputFormat::CubinElf, "standard"),
         ("sm_120", CudaOutputFormat::CubinElf, "standard"),
+        ("compute_75", CudaOutputFormat::PtxText, "verified_ptx"),
         ("compute_80", CudaOutputFormat::PtxText, "verified_ptx"),
     ];
     for &(arch, format, profile) in jobprep_arches {
@@ -814,8 +824,8 @@ mod tests {
     #[test]
     fn cuda_matrix_matches_hal_router_artifact_ids_and_sources_exist() {
         let matrix = build_cuda_matrix(None);
-        // 15 GEMM + 9 jobprep + (7 * 3) support = 45 entries
-        assert_eq!(matrix.len(), 45);
+        // 16 GEMM + 10 jobprep + (7 * 3) support = 47 entries
+        assert_eq!(matrix.len(), 47);
 
         let ids: BTreeSet<&str> = matrix.iter().map(|s| s.artifact_id.as_str()).collect();
         assert_eq!(ids.len(), matrix.len(), "artifact IDs must be unique");
@@ -834,9 +844,11 @@ mod tests {
             "nvidia-sm103a-gemm-stock-v1",
             "nvidia-sm120-gemm-stock-v1",
             "nvidia-sm120-gemm-mem405-v1",
+            "nvidia-compute_75-gemm-ptx-v1",
             "nvidia-compute_80-gemm-ptx-v1",
             "nvidia-compute_89-gemm-ptx-v1",
             "nvidia-compute_90-gemm-ptx-v1",
+            "nvidia-compute_75-jobprep-v1",
             "nvidia-compute_80-jobprep-v1",
             "nvidia-compute_75-challenge-v1",
             "nvidia-compute_75-vramcheck-v1",
@@ -876,7 +888,7 @@ mod tests {
         )
         .unwrap();
         assert!(report.dry_run);
-        assert_eq!(report.entry_count, 45);
+        assert_eq!(report.entry_count, 47);
     }
 
     #[test]
