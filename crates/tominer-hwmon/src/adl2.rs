@@ -17,14 +17,17 @@ pub const ADL_PMLOG_MAX_SENSORS: usize = 256;
 /// AMD ADL2 `ADL_PMLOG_SENSORS` enum indices (`adl_defines.h`).
 pub const ADL_PMLOG_CLK_GFXCLK: usize = 1;
 pub const ADL_PMLOG_CLK_MEMCLK: usize = 2;
-pub const ADL_PMLOG_TEMPERATURE_EDGE: usize = 7;
-pub const ADL_PMLOG_TEMPERATURE_MEM: usize = 8;
-pub const ADL_PMLOG_FAN_RPM: usize = 13;
-pub const ADL_PMLOG_FAN_PERCENTAGE: usize = 14;
-pub const ADL_PMLOG_INFO_ACTIVITY_GFX: usize = 18;
-pub const ADL_PMLOG_ASIC_POWER: usize = 22;
-pub const ADL_PMLOG_TEMPERATURE_HOTSPOT: usize = 26;
-pub const ADL_PMLOG_BOARD_POWER: usize = 65;
+pub const ADL_PMLOG_TEMPERATURE_EDGE: usize = 8;
+pub const ADL_PMLOG_TEMPERATURE_MEM: usize = 9;
+pub const ADL_PMLOG_FAN_RPM: usize = 14;
+pub const ADL_PMLOG_FAN_PERCENTAGE: usize = 15;
+pub const ADL_PMLOG_INFO_ACTIVITY_GFX: usize = 19;
+pub const ADL_PMLOG_ASIC_POWER: usize = 23;
+pub const ADL_PMLOG_TEMPERATURE_HOTSPOT: usize = 27;
+pub const ADL_PMLOG_TEMPERATURE_GFX: usize = 28;
+pub const ADL_PMLOG_GFX_POWER: usize = 30;
+pub const ADL_PMLOG_TEMPERATURE_HOTSPOT_GCD: usize = 50;
+pub const ADL_PMLOG_BOARD_POWER: usize = 73;
 
 /// AMD ADL2 OverdriveN temperature sensor selectors (`adl_defines.h`).
 pub const ADL_ODN_TEMPERATURE_EDGE: i32 = 1;
@@ -177,15 +180,18 @@ pub fn decode_pmlog_sample(pci: &PciBusId, pmlog: &AdlPmLogDataOutput) -> Adl2Sa
         u32::try_from(v).ok()
     };
 
-    // Prefer total board power (TBP) when reported; fall back to ASIC power on older drivers.
+    // Prefer total board power (TBP), then ASIC power, then GFX power.
     let power_w = supported_i32(ADL_PMLOG_BOARD_POWER)
         .or_else(|| supported_i32(ADL_PMLOG_ASIC_POWER))
+        .or_else(|| supported_i32(ADL_PMLOG_GFX_POWER))
         .and_then(|w| if (0..=2000).contains(&w) { Some(w as f32) } else { None });
 
     Adl2Sample {
         pci_bus_id: pci.as_str().to_string(),
-        temperature_c: decode_temp(ADL_PMLOG_TEMPERATURE_EDGE),
-        hotspot_c: decode_temp(ADL_PMLOG_TEMPERATURE_HOTSPOT),
+        temperature_c: decode_temp(ADL_PMLOG_TEMPERATURE_EDGE)
+            .or_else(|| decode_temp(ADL_PMLOG_TEMPERATURE_GFX)),
+        hotspot_c: decode_temp(ADL_PMLOG_TEMPERATURE_HOTSPOT)
+            .or_else(|| decode_temp(ADL_PMLOG_TEMPERATURE_HOTSPOT_GCD)),
         memory_temp_c: decode_temp(ADL_PMLOG_TEMPERATURE_MEM),
         fan_pct: decode_pct(ADL_PMLOG_FAN_PERCENTAGE),
         fan_rpm: decode_u32(ADL_PMLOG_FAN_RPM),
@@ -709,6 +715,17 @@ mod tests {
         assert_eq!(sample.mem_clock_mhz, Some(1000));
         assert_eq!(sample.utilization_pct, Some(99));
 
+        assert_eq!(ADL_PMLOG_TEMPERATURE_EDGE, 8);
+        assert_eq!(ADL_PMLOG_TEMPERATURE_MEM, 9);
+        assert_eq!(ADL_PMLOG_FAN_RPM, 14);
+        assert_eq!(ADL_PMLOG_FAN_PERCENTAGE, 15);
+        assert_eq!(ADL_PMLOG_INFO_ACTIVITY_GFX, 19);
+        assert_eq!(ADL_PMLOG_ASIC_POWER, 23);
+        assert_eq!(ADL_PMLOG_TEMPERATURE_HOTSPOT, 27);
+        assert_eq!(ADL_PMLOG_TEMPERATURE_GFX, 28);
+        assert_eq!(ADL_PMLOG_TEMPERATURE_HOTSPOT_GCD, 50);
+        assert_eq!(ADL_PMLOG_BOARD_POWER, 73);
+
         // Unsupported sensors must yield None (never fabricated 0), and ASIC power is used
         // when board power is unsupported.
         let mut partial = AdlPmLogDataOutput::default();
@@ -735,6 +752,25 @@ mod tests {
         assert_eq!(p_sample.core_clock_mhz, None);
         assert_eq!(p_sample.mem_clock_mhz, None);
         assert_eq!(p_sample.utilization_pct, None);
+
+        // RDNA3/4 chiplet temperature & GFX power fallbacks when EDGE / HOTSPOT / BOARD_POWER are absent.
+        let mut rdna3 = AdlPmLogDataOutput::default();
+        rdna3.sensors[ADL_PMLOG_TEMPERATURE_GFX] = AdlSingleSensorData {
+            supported: 1,
+            value: 61,
+        };
+        rdna3.sensors[ADL_PMLOG_TEMPERATURE_HOTSPOT_GCD] = AdlSingleSensorData {
+            supported: 1,
+            value: 79,
+        };
+        rdna3.sensors[ADL_PMLOG_GFX_POWER] = AdlSingleSensorData {
+            supported: 1,
+            value: 132,
+        };
+        let r3_sample = decode_pmlog_sample(&pci, &rdna3);
+        assert_eq!(r3_sample.temperature_c, Some(61.0));
+        assert_eq!(r3_sample.hotspot_c, Some(79.0));
+        assert_eq!(r3_sample.power_w, Some(132.0));
     }
 
     #[test]
