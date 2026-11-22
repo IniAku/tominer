@@ -1,58 +1,160 @@
 //! `--isolate-gpus` multi-worker supervisor broker.
 //!
-//! Spawns one isolated worker subprocess per selected GPU (`TOMINER_INTERNAL_ISOLATE_GPU=<pci>`),
-//! multiplexes `PRLI` IPC, restarts ONLY a faulted worker (`exit 72`/`74`) while healthy sibling
-//! workers remain running uninterrupted, and exits `70` only when 0 healthy workers remain.
+//! Owns the single `tominer_stratum::PoolManager` (zero N-way pool connection multiplication),
+//! the single `tominer_api::serve` HTTP control plane, the shared `Arc<ArcSwap<RigRuntimeSnapshot>>`,
+//! and the authoritative `RigPauseTable`. Spawns one isolated worker subprocess per selected PCI GPU
+//! (`TOMINER_INTERNAL_ISOLATE_GPU=<pci>`), multiplexes bidirectional `PRLI` IPC, routes
+//! `pearl.challenge` to the fastest healthy unpaused worker, and restarts ONLY a faulted/frozen
+//! GPU (`exit 72`/`74`) while healthy sibling GPUs and the Stratum connection remain uninterrupted.
 
-use std::collections::BTreeMap;
-use std::fs;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
+use std::process::Child;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tominer_api::{
+    ApiState, ControlBridge, ControlError, ControlStateResponse, DefaultControlBridge,
+    GpuPauseStatus, PoolSwitchRequest, PoolSwitchResponse,
+};
 use tominer_core::config::{DeviceFilter, ResolvedConfig};
 use tominer_core::exit_codes::{
-    classify_wait_status, ExitClassification, EXIT_ALL_GPUS_RETIRED, EXIT_CLI_ERROR, EXIT_ERROR,
-    EXIT_OK,
+    classify_wait_status, ExitClassification, DRAIN_ALL_RETIRED_SECS, DRAIN_GPU_FAULT_SECS,
+    EXIT_ALL_GPUS_RETIRED, EXIT_CLI_ERROR, EXIT_ERROR, EXIT_OK,
 };
-use tominer_core::ipc::{read_frame, ShutdownReason, WorkerToSupervisor};
-#[cfg(feature = "test-harness")]
-use tominer_core::types::PciBusId;
+use tominer_core::ipc::{
+    decode_frame_header, decode_frame_payload, encode_frame, IpcEnvelope, IpcError,
+    IpcFrameHeader, ShutdownReason, SupervisorToWorker, WorkerToSupervisor, IPC_HEADER_BYTES,
+};
+use tominer_core::logging::{init_logging, LogConfig};
+use tominer_core::pause_mask::RigPauseTable;
+use tominer_core::protocol::{
+    ActiveJob, ChallengeSolution, ChallengeTask, PearlMiningParams, VerifiedShare,
+};
+use tominer_core::types::{
+    DeviceDescriptor, DeviceVendor, GpuLifecycleState, GpuRuntimeSnapshot, GpuSensors, PciBusId,
+    PoolRuntimeSnapshot, RigRuntimeSnapshot, RuntimeStage,
+};
+use tominer_pearl::NoncePartition;
+use tominer_stratum::{
+    decode_plain_proof, ChallengeDispatchMsg, ChallengeSolver, ChannelChallengeSolver,
+    CpuBlake3ChallengeSolver, PoolManager, PoolManagerConfig, PoolManagerHandle, PoolSwitchCommand,
+};
+use tracing::{debug, error, info, warn};
 
 use crate::cli::{DaemonRuntimeOpts, RunArgs};
 use crate::list_devices::discover_devices;
 use crate::supervisor::{
     effective_clean_run_secs, effective_max_reconfigs_per_hour, effective_stale_log_secs,
-    install_signal_handlers, prune_reconfig_window, purge_stale_reports, read_fault_report_pci,
-    read_freeze_report_pci, run_reboot_hook_if_configured, run_startup_hook_if_configured,
-    shutdown_requested, spawn_worker_process, SpawnedWorker, WorkerSpawnSpec, SHUTDOWN_GRACE_SECS,
+    install_signal_handlers, next_ipc_seq, now_unix_ms, prune_reconfig_window, purge_stale_reports,
+    read_fault_report_pci, read_freeze_report_pci, run_reboot_hook_if_configured,
+    run_startup_hook_if_configured, shutdown_requested, spawn_worker_process, WorkerSpawnSpec,
+    SHUTDOWN_GRACE_SECS,
 };
 
 struct ManagedSlot {
+    slot_idx: usize,
     pci: String,
-    worker: Option<SpawnedWorker>,
+    pci_bus_id: PciBusId,
+    worker_gen: u64,
+    child: Option<Child>,
+    ipc_tx: Option<mpsc::UnboundedSender<SupervisorToWorker>>,
+    ipc_reader_open: bool,
+    ipc_tasks: Vec<JoinHandle<()>>,
+    fault_report_path: std::path::PathBuf,
+    freeze_report_path: std::path::PathBuf,
     spawned_at: Instant,
     fault_count: u32,
     freeze_count: u32,
+    restart_epoch: u32,
     vram_quarantine_required: bool,
     retired: bool,
     cleanly_exited: bool,
+    ready: bool,
+    last_hashrate_hs: f64,
+    last_sent_pause_mask: u8,
     last_ipc_fault_pci: Option<String>,
     last_ipc_freeze_pci: Option<String>,
 }
 
-/// Resolves the list of PCI bus IDs to spawn isolated workers for.
-fn resolve_target_pcis(cfg: &ResolvedConfig) -> Vec<String> {
+enum BrokerIpcEvent {
+    Message {
+        slot_idx: usize,
+        worker_gen: u64,
+        body: WorkerToSupervisor,
+    },
+    Eof {
+        slot_idx: usize,
+        worker_gen: u64,
+    },
+}
+
+struct PendingChallenge {
+    slot_idx: usize,
+    task: ChallengeTask,
+    cancel: CancellationToken,
+    resp_tx: oneshot::Sender<ChallengeSolution>,
+}
+
+/// Control bridge delegating to [`DefaultControlBridge`] while immediately waking the broker loop
+/// so `POST /control/pause` and `POST /control/resume` push `SetPauseMask` over `PRLI` IPC.
+struct BrokerControlBridge {
+    inner: DefaultControlBridge,
+    pause_notify: Arc<Notify>,
+}
+
+impl ControlBridge for BrokerControlBridge {
+    fn control_state(&self) -> ControlStateResponse {
+        self.inner.control_state()
+    }
+
+    fn pause_gpus(&self, gpus: Option<Vec<u32>>) -> Result<Vec<GpuPauseStatus>, ControlError> {
+        let res = self.inner.pause_gpus(gpus)?;
+        self.pause_notify.notify_one();
+        Ok(res)
+    }
+
+    fn resume_gpus(&self, gpus: Option<Vec<u32>>) -> Result<Vec<GpuPauseStatus>, ControlError> {
+        let res = self.inner.resume_gpus(gpus)?;
+        self.pause_notify.notify_one();
+        Ok(res)
+    }
+
+    fn switch_pool(&self, req: PoolSwitchRequest) -> Result<PoolSwitchResponse, ControlError> {
+        self.inner.switch_pool(req)
+    }
+
+    fn trigger_config_reload_exit_73(&self) {
+        self.inner.trigger_config_reload_exit_73();
+    }
+}
+
+/// Resolves the ordered list of target PCI bus IDs and matching discovered metadata.
+fn resolve_target_devices(cfg: &ResolvedConfig) -> Vec<(String, Option<DeviceDescriptor>)> {
+    let discovered = discover_devices(cfg.disable_gpu_amd, cfg.disable_gpu_nvidia);
+
     #[cfg(feature = "test-harness")]
     if let Ok(raw) = std::env::var("TOMINER_TEST_ISOLATE_DEVICES") {
-        let synthetic: Vec<String> = raw
+        let synthetic: Vec<(String, Option<DeviceDescriptor>)> = raw
             .split(',')
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(|s| {
-                PciBusId::parse(s)
+                let norm = PciBusId::parse(s)
                     .map(|p| p.as_str().to_string())
-                    .unwrap_or_else(|_| s.to_string())
+                    .unwrap_or_else(|_| s.to_string());
+                let matched = discovered
+                    .iter()
+                    .find(|d| d.pci_bus_id.as_str() == norm)
+                    .cloned();
+                (norm, matched)
             })
             .collect();
         if !synthetic.is_empty() {
@@ -60,25 +162,26 @@ fn resolve_target_pcis(cfg: &ResolvedConfig) -> Vec<String> {
         }
     }
 
-    let discovered = discover_devices(cfg.disable_gpu_amd, cfg.disable_gpu_nvidia);
     match &cfg.devices {
         DeviceFilter::All => discovered
             .into_iter()
-            .map(|d| d.pci_bus_id.as_str().to_string())
+            .map(|d| (d.pci_bus_id.as_str().to_string(), Some(d)))
             .collect(),
         DeviceFilter::Indices(indices) => discovered
             .into_iter()
             .filter(|d| indices.contains(&d.id))
-            .map(|d| d.pci_bus_id.as_str().to_string())
+            .map(|d| (d.pci_bus_id.as_str().to_string(), Some(d)))
             .collect(),
         DeviceFilter::PciIds(pcis) => {
-            let matched: Vec<String> = discovered
+            let matched: Vec<(String, Option<DeviceDescriptor>)> = discovered
                 .into_iter()
                 .filter(|d| pcis.contains(&d.pci_bus_id))
-                .map(|d| d.pci_bus_id.as_str().to_string())
+                .map(|d| (d.pci_bus_id.as_str().to_string(), Some(d)))
                 .collect();
             if matched.is_empty() {
-                pcis.iter().map(|p| p.as_str().to_string()).collect()
+                pcis.iter()
+                    .map(|p| (p.as_str().to_string(), None))
+                    .collect()
             } else {
                 matched
             }
@@ -95,191 +198,699 @@ pub fn run_isolated_broker(
 ) -> i32 {
     install_signal_handlers();
 
-    let mut cfg = initial_cfg;
-    if let Err(code) = run_startup_hook_if_configured(&cfg, &daemon_opts) {
+    if let Err(code) = run_startup_hook_if_configured(&initial_cfg, &daemon_opts) {
         return code;
     }
 
-    let _ = fs::create_dir_all(&cfg.state_dir);
-    let _ = purge_stale_reports(&cfg.state_dir, effective_stale_log_secs());
+    let _ = init_logging(&LogConfig {
+        level: initial_cfg.log_level,
+        format: initial_cfg.log_format,
+        file: initial_cfg.log_file.clone(),
+        append: initial_cfg.log_append,
+        max_size_mb: initial_cfg.log_max_size_mb,
+        max_files: initial_cfg.log_max_files,
+        rotation: initial_cfg.log_rotation,
+        timezone: initial_cfg.timezone,
+        no_color: initial_cfg.no_color,
+        force_color: false,
+    });
 
-    let target_pcis = resolve_target_pcis(&cfg);
-    if target_pcis.is_empty() {
+    let _ = std::fs::create_dir_all(&initial_cfg.state_dir);
+    let _ = purge_stale_reports(&initial_cfg.state_dir, effective_stale_log_secs());
+
+    let targets = resolve_target_devices(&initial_cfg);
+    if targets.is_empty() {
         eprintln!("error: no usable GPUs found for --isolate-gpus");
         return EXIT_ALL_GPUS_RETIRED;
     }
 
-    let mut slots: Vec<ManagedSlot> = target_pcis
-        .into_iter()
-        .map(|pci| ManagedSlot {
-            pci,
-            worker: None,
-            spawned_at: Instant::now(),
-            fault_count: 0,
-            freeze_count: 0,
-            vram_quarantine_required: false,
-            retired: false,
-            cleanly_exited: false,
-            last_ipc_fault_pci: None,
-            last_ipc_freeze_pci: None,
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("tominer-broker")
+        .build()
+    {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("error: failed to create broker Tokio runtime: {err}");
+            return EXIT_ERROR;
+        }
+    };
+
+    rt.block_on(run_isolated_broker_async(
+        run_args,
+        initial_cfg,
+        daemon_opts,
+        cwd,
+        targets,
+    ))
+}
+
+async fn run_isolated_broker_async(
+    run_args: &RunArgs,
+    initial_cfg: ResolvedConfig,
+    initial_daemon_opts: DaemonRuntimeOpts,
+    cwd: &Path,
+    targets: Vec<(String, Option<DeviceDescriptor>)>,
+) -> i32 {
+    let session_salt = NoncePartition::resolve_session_salt();
+    let started_at = Instant::now();
+
+    let mut cfg = initial_cfg;
+    let mut daemon_opts = initial_daemon_opts;
+
+    let mut slots: Vec<ManagedSlot> = targets
+        .iter()
+        .enumerate()
+        .map(|(idx, (pci, _))| {
+            let pci_bus_id = PciBusId::parse(pci)
+                .unwrap_or_else(|_| PciBusId::parse("0000:00:00.0").expect("valid fallback pci"));
+            ManagedSlot {
+                slot_idx: idx,
+                pci: pci.clone(),
+                pci_bus_id,
+                worker_gen: 0,
+                child: None,
+                ipc_tx: None,
+                ipc_reader_open: false,
+                ipc_tasks: Vec::new(),
+                fault_report_path: std::path::PathBuf::new(),
+                freeze_report_path: std::path::PathBuf::new(),
+                spawned_at: Instant::now(),
+                fault_count: 0,
+                freeze_count: 0,
+                restart_epoch: 0,
+                vram_quarantine_required: false,
+                retired: false,
+                cleanly_exited: false,
+                ready: false,
+                last_hashrate_hs: 0.0,
+                last_sent_pause_mask: 0,
+                last_ipc_fault_pci: None,
+                last_ipc_freeze_pci: None,
+            }
         })
         .collect();
 
     let mut reconfig_timestamps: Vec<Instant> = Vec::new();
     let mut spawn_seq: u32 = 0;
-
-    // Initial spawn of all GPU workers (with optional PSU inrush ramp-up stagger).
-    for (idx, slot) in slots.iter_mut().enumerate() {
-        if idx > 0 && cfg.enable_workers_ramp_up {
-            std::thread::sleep(Duration::from_secs(daemon_opts.ramp_up_delay_secs));
-        }
-        spawn_seq = spawn_seq.wrapping_add(1);
-        if let Err(err) = spawn_slot(slot, &cfg, spawn_seq, &reconfig_timestamps) {
-            eprintln!("error: failed to spawn isolated worker for {}: {err}", slot.pci);
-            slot.retired = true;
-        }
-    }
+    let mut worker_gen_seq: u64 = 0;
 
     loop {
-        if shutdown_requested() {
-            terminate_all_slots(&mut slots, ShutdownReason::Signal);
-            return EXIT_OK;
+        // Build fresh RigRuntimeSnapshot + RigPauseTable for this config epoch.
+        let gpu_snaps: Vec<GpuRuntimeSnapshot> = targets
+            .iter()
+            .enumerate()
+            .map(|(idx, (pci, desc_opt))| {
+                let slot = &slots[idx];
+                let status = if slot.retired {
+                    GpuLifecycleState::Retired
+                } else {
+                    GpuLifecycleState::Initializing
+                };
+                match desc_opt {
+                    Some(d) => GpuRuntimeSnapshot {
+                        id: idx as u32,
+                        name: d.name.clone(),
+                        vendor: d.vendor,
+                        arch: d.arch_target.clone(),
+                        pci_bus_id: d.pci_bus_id.clone(),
+                        sensors: GpuSensors::default(),
+                        hashrate: 0.0,
+                        hashrate_per_watt: None,
+                        accepted_shares: 0,
+                        invalid_shares: 0,
+                        compute_errors: 0,
+                        status,
+                        paused_by: Vec::new(),
+                        error: None,
+                        quarantined_vram_mib: 0,
+                        active_lane: None,
+                    },
+                    None => GpuRuntimeSnapshot {
+                        id: idx as u32,
+                        name: format!("GPU {pci}"),
+                        vendor: DeviceVendor::Amd,
+                        arch: "isolated".to_string(),
+                        pci_bus_id: slot.pci_bus_id.clone(),
+                        sensors: GpuSensors::default(),
+                        hashrate: 0.0,
+                        hashrate_per_watt: None,
+                        accepted_shares: 0,
+                        invalid_shares: 0,
+                        compute_errors: 0,
+                        status,
+                        paused_by: Vec::new(),
+                        error: None,
+                        quarantined_vram_mib: 0,
+                        active_lane: None,
+                    },
+                }
+            })
+            .collect();
+
+        let pcis: Vec<PciBusId> = slots.iter().map(|s| s.pci_bus_id.clone()).collect();
+        let pause_table = Arc::new(RigPauseTable::new(pcis));
+
+        let pool_urls: Vec<String> = cfg.pools.iter().map(|p| p.display_url()).collect();
+        let initial_pool = PoolRuntimeSnapshot {
+            url: pool_urls.first().cloned().unwrap_or_default(),
+            ping_ms: None,
+            difficulty: None,
+            connected: false,
+            user: cfg.identity.raw_user.clone(),
+            wallet: cfg.identity.raw_user.clone(),
+            worker: cfg.identity.raw_worker.clone().unwrap_or_default(),
+            index: 0,
+            pools: pool_urls,
+        };
+        let mut rig_snap =
+            RigRuntimeSnapshot::new(env!("CARGO_PKG_VERSION"), initial_pool, gpu_snaps);
+        rig_snap.stage = RuntimeStage::Initializing;
+        let snapshot = Arc::new(ArcSwap::from_pointee(rig_snap));
+
+        // 1. Start the single Stratum PoolManager.
+        let (challenge_tx, mut challenge_rx) = mpsc::channel::<ChallengeDispatchMsg>(16);
+        let challenge_solver = Arc::new(ChannelChallengeSolver::new(challenge_tx));
+        let pool_cfg = PoolManagerConfig::from_resolved(&cfg);
+        let (pool_handle, pool_task) =
+            match PoolManager::spawn_with_solver(pool_cfg, challenge_solver) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    error!(error = %err, "broker failed to start PoolManager");
+                    return EXIT_ERROR;
+                }
+            };
+        let mut job_rx = pool_handle.job_receiver();
+
+        // 2. Start the single Axum HTTP telemetry & control plane (if enabled).
+        let pause_notify = Arc::new(Notify::new());
+        let reload_notify = Arc::new(Notify::new());
+        let api_reload_flag = Arc::new(AtomicBool::new(false));
+        let (api_shutdown_tx, api_shutdown_rx) = oneshot::channel::<()>();
+
+        let api_task = if let Some(bind_addr) = cfg.api_bind.socket_addr() {
+            let reconfig_count = reconfig_timestamps.len() as u32;
+            let reconfig_last_ago = reconfig_timestamps.last().map(|t| t.elapsed().as_secs());
+
+            let pool_for_switch = pool_handle.clone();
+            let flag_for_reload = Arc::clone(&api_reload_flag);
+            let notify_for_reload = Arc::clone(&reload_notify);
+
+            let inner_bridge = DefaultControlBridge::new(Arc::clone(&snapshot))
+                .with_pause_table(Arc::clone(&pause_table))
+                .with_on_pool_switch(move |resp: PoolSwitchResponse| {
+                    let _ = pool_for_switch.switch_pool(PoolSwitchCommand::Index(resp.index));
+                })
+                .with_on_reload_exit_73(move || {
+                    flag_for_reload.store(true, Ordering::Release);
+                    notify_for_reload.notify_one();
+                });
+
+            let bridge = BrokerControlBridge {
+                inner: inner_bridge,
+                pause_notify: Arc::clone(&pause_notify),
+            };
+
+            let api_state = Arc::new(ApiState::new(
+                Arc::clone(&snapshot),
+                Arc::new(cfg.clone()),
+                Arc::new(bridge),
+                env!("CARGO_PKG_VERSION"),
+                reconfig_count,
+                reconfig_last_ago,
+            ));
+
+            Some(tokio::spawn(async move {
+                if let Err(err) = tominer_api::serve(bind_addr, api_state, async {
+                    let _ = api_shutdown_rx.await;
+                })
+                .await
+                {
+                    error!(error = %err, "broker HTTP API server exited with error");
+                }
+            }))
+        } else {
+            None
+        };
+
+        // 3. Spawn isolated worker children (respecting --enable-workers-ramp-up).
+        let (ipc_event_tx, mut ipc_event_rx) = mpsc::unbounded_channel::<BrokerIpcEvent>();
+        let mut spawned_any = false;
+        for slot in &mut slots {
+            if slot.retired {
+                continue;
+            }
+            if spawned_any && cfg.enable_workers_ramp_up {
+                let ramp = Duration::from_secs(daemon_opts.ramp_up_delay_secs);
+                let step = Duration::from_millis(25);
+                let mut waited = Duration::ZERO;
+                while waited < ramp {
+                    if shutdown_requested() {
+                        terminate_all_slots(&mut slots, ShutdownReason::Signal).await;
+                        shutdown_control_plane(
+                            &pool_handle,
+                            pool_task,
+                            api_shutdown_tx,
+                            api_task,
+                            Duration::from_secs(1),
+                        )
+                        .await;
+                        return EXIT_OK;
+                    }
+                    tokio::time::sleep(step).await;
+                    waited += step;
+                }
+            }
+            spawn_seq = spawn_seq.wrapping_add(1);
+            worker_gen_seq = worker_gen_seq.wrapping_add(1);
+            slot.cleanly_exited = false;
+            slot.ready = false;
+            if let Err(err) = spawn_slot(
+                slot,
+                &cfg,
+                spawn_seq,
+                worker_gen_seq,
+                &reconfig_timestamps,
+                &ipc_event_tx,
+            ) {
+                error!(pci = %slot.pci, error = %err, "failed to spawn isolated worker");
+                slot.retired = true;
+                update_gpu_in_snapshot(&snapshot, slot.slot_idx, |g| {
+                    g.status = GpuLifecycleState::Retired;
+                    g.error = Some(format!("spawn failed: {err}"));
+                });
+            } else {
+                spawned_any = true;
+            }
         }
 
+        let mut active_job: Option<ActiveJob> = job_rx.borrow().clone();
+        let mut last_params: PearlMiningParams = active_job
+            .as_ref()
+            .map(|j| j.params)
+            .unwrap_or_else(PearlMiningParams::default_arch);
+        let mut pending_challenges: HashMap<u64, PendingChallenge> = HashMap::new();
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
         let mut reload_requested = false;
+        let mut exit_code_override: Option<i32> = None;
 
-        for slot in &mut slots {
-            let Some(ref mut worker) = slot.worker else {
-                continue;
-            };
+        'broker_epoch: loop {
+            tokio::select! {
+                Some(ev) = ipc_event_rx.recv() => {
+                    handle_ipc_event(
+                        ev,
+                        &mut slots,
+                        &snapshot,
+                        &pause_table,
+                        &pool_handle,
+                        active_job.as_ref(),
+                        &last_params,
+                        session_salt,
+                        &mut pending_challenges,
+                    );
+                }
 
-            // Drain any pending IPC frames non-blockingly / short-timeout.
-            #[cfg(unix)]
-            {
-                let _ = worker
-                    .ipc
-                    .set_read_timeout(Some(Duration::from_millis(5)));
-                match read_frame::<_, WorkerToSupervisor>(&mut worker.ipc) {
-                    Ok((_, env)) => match env.body {
-                        WorkerToSupervisor::FaultReport { pci_bus_id, .. } => {
-                            slot.last_ipc_fault_pci = Some(pci_bus_id);
+                Ok(()) = job_rx.changed() => {
+                    let prev_gen = active_job.as_ref().map(|j| j.job_generation);
+                    let next_job = job_rx.borrow_and_update().clone();
+
+                    if let Some(ref job) = next_job {
+                        if let Some(pg) = prev_gen {
+                            if job.clean_jobs {
+                                broadcast_to_active_slots(
+                                    &slots,
+                                    SupervisorToWorker::CancelJob {
+                                        superseded_generation: pg,
+                                    },
+                                );
+                            }
                         }
-                        WorkerToSupervisor::FreezeReport { pci_bus_id, .. } => {
-                            slot.last_ipc_freeze_pci = Some(pci_bus_id);
+                        if job.params != last_params {
+                            last_params = job.params;
+                            broadcast_to_active_slots(
+                                &slots,
+                                SupervisorToWorker::UpdateMiningParams {
+                                    m: job.params.m,
+                                    n: job.params.n,
+                                    k: job.params.k,
+                                    rank: job.params.rank,
+                                    rows_pattern: job.params.rows_pattern.to_string(),
+                                    cols_pattern: job.params.cols_pattern.to_string(),
+                                },
+                            );
                         }
-                        _ => {}
-                    },
-                    Err(tominer_core::ipc::IpcError::Io(ref ioe))
-                        if matches!(
-                            ioe.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) => {}
-                    Err(_) => {}
+                        for slot in &slots {
+                            if slot.child.is_some() && !slot.retired {
+                                send_assign_job_to_slot(slot, job, session_salt);
+                            }
+                        }
+                    } else if let Some(pg) = prev_gen {
+                        broadcast_to_active_slots(
+                            &slots,
+                            SupervisorToWorker::CancelJob {
+                                superseded_generation: pg,
+                            },
+                        );
+                    }
+                    active_job = next_job;
+                }
+
+                Some((task, cancel, resp_tx)) = challenge_rx.recv() => {
+                    dispatch_challenge(
+                        task,
+                        cancel,
+                        resp_tx,
+                        &slots,
+                        &pause_table,
+                        &mut pending_challenges,
+                    );
+                }
+
+                _ = pause_notify.notified() => {
+                    sync_pause_masks(&mut slots, &pause_table, &pool_handle);
+                }
+
+                _ = reload_notify.notified() => {
+                    if api_reload_flag.load(Ordering::Acquire) {
+                        reload_requested = true;
+                        break 'broker_epoch;
+                    }
+                }
+
+                _ = tick.tick() => {
+                    if shutdown_requested() {
+                        exit_code_override = Some(EXIT_OK);
+                        break 'broker_epoch;
+                    }
+
+                    if api_reload_flag.load(Ordering::Acquire) {
+                        reload_requested = true;
+                        break 'broker_epoch;
+                    }
+
+                    // Cancel any in-flight challenge whose CancellationToken fired.
+                    cancel_aborted_challenges(&slots, &mut pending_challenges);
+
+                    // Sync pause masks in case any external update occurred.
+                    sync_pause_masks(&mut slots, &pause_table, &pool_handle);
+
+                    // Sync PoolManager runtime snapshot, share counters, and uptime into RigRuntimeSnapshot.
+                    sync_rig_pool_and_counters(&snapshot, &pool_handle, started_at);
+
+                    // Poll child exit statuses without blocking sibling GPUs.
+                    let mut exited_indices = Vec::new();
+                    for (idx, slot) in slots.iter_mut().enumerate() {
+                        let Some(ref mut child) = slot.child else {
+                            continue;
+                        };
+                        match child.try_wait() {
+                            Ok(Some(status)) => exited_indices.push((idx, Ok(status))),
+                            Ok(None) => {}
+                            Err(err) => exited_indices.push((idx, Err(err))),
+                        }
+                    }
+
+                    for (idx, wait_res) in exited_indices {
+                        // Drain any trailing IPC frames (e.g. FaultReport/FreezeReport/VerifiedShare)
+                        // emitted immediately before process exit.
+                        drain_slot_ipc_before_reap(
+                            idx,
+                            slots[idx].worker_gen,
+                            &mut ipc_event_rx,
+                            &mut slots,
+                            &snapshot,
+                            &pause_table,
+                            &pool_handle,
+                            active_job.as_ref(),
+                            &last_params,
+                            session_salt,
+                            &mut pending_challenges,
+                        )
+                        .await;
+
+                        {
+                            let slot = &mut slots[idx];
+                            slot.child = None;
+                            slot.ipc_tx = None;
+                            for t in slot.ipc_tasks.drain(..) {
+                                t.abort();
+                            }
+                            slot.ready = false;
+                            slot.last_hashrate_hs = 0.0;
+                        }
+
+                        // Reassign any pending challenge that was running on this exited worker.
+                        requeue_slot_challenges(
+                            idx,
+                            &slots,
+                            &pause_table,
+                            &mut pending_challenges,
+                        );
+
+                        let slot = &mut slots[idx];
+                        let status = match wait_res {
+                            Ok(st) => st,
+                            Err(err) => {
+                                error!(pci = %slot.pci, error = %err, "try_wait failed; retiring GPU slot");
+                                slot.retired = true;
+                                update_gpu_in_snapshot(&snapshot, slot.slot_idx, |g| {
+                                    g.status = GpuLifecycleState::Retired;
+                                    g.hashrate = 0.0;
+                                    g.error = Some(format!("wait error: {err}"));
+                                });
+                                continue;
+                            }
+                        };
+
+                        let fault_path = slot.fault_report_path.clone();
+                        let freeze_path = slot.freeze_report_path.clone();
+                        let elapsed_secs = slot.spawned_at.elapsed().as_secs();
+                        let classification = classify_wait_status(status);
+
+                        match classification {
+                            ExitClassification::Clean => {
+                                slot.cleanly_exited = true;
+                                update_gpu_in_snapshot(&snapshot, slot.slot_idx, |g| {
+                                    g.hashrate = 0.0;
+                                });
+                            }
+                            ExitClassification::CliError => {
+                                exit_code_override = Some(EXIT_CLI_ERROR);
+                                break 'broker_epoch;
+                            }
+                            ExitClassification::Error
+                            | ExitClassification::AllGpusRetired
+                            | ExitClassification::UnknownAbnormal(_) => {
+                                slot.retired = true;
+                                update_gpu_in_snapshot(&snapshot, slot.slot_idx, |g| {
+                                    g.status = GpuLifecycleState::Retired;
+                                    g.hashrate = 0.0;
+                                    if g.error.is_none() {
+                                        g.error = Some(format!("worker exited: {classification:?}"));
+                                    }
+                                });
+                            }
+                            ExitClassification::GpuFault | ExitClassification::Signal(_) => {
+                                let _ = purge_stale_reports(
+                                    &cfg.state_dir,
+                                    effective_stale_log_secs(),
+                                );
+                                let failed_pci = read_fault_report_pci(&fault_path)
+                                    .or_else(|| slot.last_ipc_fault_pci.take())
+                                    .unwrap_or_else(|| slot.pci.clone());
+
+                                if elapsed_secs >= effective_clean_run_secs() {
+                                    slot.fault_count = 0;
+                                    slot.freeze_count = 0;
+                                }
+                                slot.fault_count += 1;
+                                slot.restart_epoch = slot.restart_epoch.wrapping_add(1);
+                                slot.vram_quarantine_required = true;
+
+                                if slot.fault_count > daemon_opts.max_gpu_restarts {
+                                    run_reboot_hook_if_configured(&cfg, "fault", &failed_pci);
+                                    slot.retired = true;
+                                    update_gpu_in_snapshot(&snapshot, slot.slot_idx, |g| {
+                                        g.status = GpuLifecycleState::Retired;
+                                        g.hashrate = 0.0;
+                                        if g.error.is_none() {
+                                            g.error = Some("max GPU restarts exceeded after fault".to_string());
+                                        }
+                                    });
+                                } else {
+                                    spawn_seq = spawn_seq.wrapping_add(1);
+                                    worker_gen_seq = worker_gen_seq.wrapping_add(1);
+                                    update_gpu_in_snapshot(&snapshot, slot.slot_idx, |g| {
+                                        g.status = GpuLifecycleState::Initializing;
+                                        g.hashrate = 0.0;
+                                    });
+                                    if let Err(err) = spawn_slot(
+                                        slot,
+                                        &cfg,
+                                        spawn_seq,
+                                        worker_gen_seq,
+                                        &reconfig_timestamps,
+                                        &ipc_event_tx,
+                                    ) {
+                                        error!(
+                                            pci = %slot.pci,
+                                            error = %err,
+                                            "failed to respawn isolated worker after fault"
+                                        );
+                                        slot.retired = true;
+                                        update_gpu_in_snapshot(&snapshot, slot.slot_idx, |g| {
+                                            g.status = GpuLifecycleState::Retired;
+                                            g.hashrate = 0.0;
+                                            g.error = Some(format!("respawn failed: {err}"));
+                                        });
+                                    }
+                                }
+                            }
+                            ExitClassification::FreezeWatchdog => {
+                                let _ = purge_stale_reports(
+                                    &cfg.state_dir,
+                                    effective_stale_log_secs(),
+                                );
+                                let failed_pci = read_freeze_report_pci(&freeze_path)
+                                    .or_else(|| slot.last_ipc_freeze_pci.take())
+                                    .unwrap_or_else(|| slot.pci.clone());
+
+                                if elapsed_secs >= effective_clean_run_secs() {
+                                    slot.fault_count = 0;
+                                    slot.freeze_count = 0;
+                                }
+                                slot.freeze_count += 1;
+                                slot.restart_epoch = slot.restart_epoch.wrapping_add(1);
+                                slot.vram_quarantine_required = false;
+
+                                if slot.freeze_count > daemon_opts.max_gpu_restarts {
+                                    run_reboot_hook_if_configured(&cfg, "freeze", &failed_pci);
+                                    slot.retired = true;
+                                    update_gpu_in_snapshot(&snapshot, slot.slot_idx, |g| {
+                                        g.status = GpuLifecycleState::Retired;
+                                        g.hashrate = 0.0;
+                                        if g.error.is_none() {
+                                            g.error = Some("max GPU restarts exceeded after freeze".to_string());
+                                        }
+                                    });
+                                } else {
+                                    spawn_seq = spawn_seq.wrapping_add(1);
+                                    worker_gen_seq = worker_gen_seq.wrapping_add(1);
+                                    update_gpu_in_snapshot(&snapshot, slot.slot_idx, |g| {
+                                        g.status = GpuLifecycleState::Initializing;
+                                        g.hashrate = 0.0;
+                                    });
+                                    if let Err(err) = spawn_slot(
+                                        slot,
+                                        &cfg,
+                                        spawn_seq,
+                                        worker_gen_seq,
+                                        &reconfig_timestamps,
+                                        &ipc_event_tx,
+                                    ) {
+                                        error!(
+                                            pci = %slot.pci,
+                                            error = %err,
+                                            "failed to respawn isolated worker after freeze"
+                                        );
+                                        slot.retired = true;
+                                        update_gpu_in_snapshot(&snapshot, slot.slot_idx, |g| {
+                                            g.status = GpuLifecycleState::Retired;
+                                            g.hashrate = 0.0;
+                                            g.error = Some(format!("respawn failed: {err}"));
+                                        });
+                                    }
+                                }
+                            }
+                            ExitClassification::ConfigReload => {
+                                reload_requested = true;
+                            }
+                        }
+                    }
+
+                    if reload_requested {
+                        break 'broker_epoch;
+                    }
+
+                    let active_count = slots.iter().filter(|s| s.child.is_some()).count();
+                    if active_count == 0 {
+                        if slots.iter().all(|s| s.cleanly_exited) {
+                            exit_code_override = Some(EXIT_OK);
+                        } else {
+                            snapshot.rcu(|cur| {
+                                let mut next = (**cur).clone();
+                                next.stage = RuntimeStage::Draining;
+                                next
+                            });
+                            exit_code_override = Some(EXIT_ALL_GPUS_RETIRED);
+                        }
+                        break 'broker_epoch;
+                    }
                 }
             }
+        }
 
-            let status = match worker.child.try_wait() {
-                Ok(Some(st)) => st,
-                Ok(None) => continue,
-                Err(_) => {
-                    slot.worker = None;
-                    slot.retired = true;
-                    continue;
-                }
+        if let Some(code) = exit_code_override {
+            let reason = match code {
+                EXIT_OK => ShutdownReason::Signal,
+                EXIT_ALL_GPUS_RETIRED => ShutdownReason::AllGpusRetired,
+                _ => ShutdownReason::SupervisorShutdown,
             };
-
-            let fault_path = worker.fault_report_path.clone();
-            let freeze_path = worker.freeze_report_path.clone();
-            slot.worker = None;
-
-            let elapsed_secs = slot.spawned_at.elapsed().as_secs();
-            let classification = classify_wait_status(status);
-
-            match classification {
-                ExitClassification::Clean => {
-                    slot.cleanly_exited = true;
-                }
-                ExitClassification::CliError => {
-                    terminate_all_slots(&mut slots, ShutdownReason::SupervisorShutdown);
-                    return EXIT_CLI_ERROR;
-                }
-                ExitClassification::Error | ExitClassification::AllGpusRetired => {
-                    slot.retired = true;
-                }
-                ExitClassification::GpuFault | ExitClassification::Signal(_) => {
-                    let _ = purge_stale_reports(&cfg.state_dir, effective_stale_log_secs());
-                    let failed_pci = read_fault_report_pci(&fault_path)
-                        .or_else(|| slot.last_ipc_fault_pci.take())
-                        .unwrap_or_else(|| slot.pci.clone());
-
-                    if elapsed_secs >= effective_clean_run_secs() {
-                        slot.fault_count = 0;
-                        slot.freeze_count = 0;
-                    }
-                    slot.fault_count += 1;
-                    slot.vram_quarantine_required = true;
-
-                    if slot.fault_count > daemon_opts.max_gpu_restarts {
-                        run_reboot_hook_if_configured(&cfg, "fault", &failed_pci);
-                        slot.retired = true;
-                    } else {
-                        spawn_seq = spawn_seq.wrapping_add(1);
-                        if let Err(err) = spawn_slot(slot, &cfg, spawn_seq, &reconfig_timestamps) {
-                            eprintln!(
-                                "error: failed to respawn isolated worker for {}: {err}",
-                                slot.pci
-                            );
-                            slot.retired = true;
-                        }
-                    }
-                }
-                ExitClassification::FreezeWatchdog => {
-                    let _ = purge_stale_reports(&cfg.state_dir, effective_stale_log_secs());
-                    let failed_pci = read_freeze_report_pci(&freeze_path)
-                        .or_else(|| slot.last_ipc_freeze_pci.take())
-                        .unwrap_or_else(|| slot.pci.clone());
-
-                    if elapsed_secs >= effective_clean_run_secs() {
-                        slot.fault_count = 0;
-                        slot.freeze_count = 0;
-                    }
-                    slot.freeze_count += 1;
-                    slot.vram_quarantine_required = false;
-
-                    if slot.freeze_count > daemon_opts.max_gpu_restarts {
-                        run_reboot_hook_if_configured(&cfg, "freeze", &failed_pci);
-                        slot.retired = true;
-                    } else {
-                        spawn_seq = spawn_seq.wrapping_add(1);
-                        if let Err(err) = spawn_slot(slot, &cfg, spawn_seq, &reconfig_timestamps) {
-                            eprintln!(
-                                "error: failed to respawn isolated worker for {}: {err}",
-                                slot.pci
-                            );
-                            slot.retired = true;
-                        }
-                    }
-                }
-                ExitClassification::ConfigReload => {
-                    reload_requested = true;
-                }
-                ExitClassification::UnknownAbnormal(_) => {
-                    slot.retired = true;
-                }
-            }
+            terminate_all_slots(&mut slots, reason).await;
+            let drain_secs = if code == EXIT_ALL_GPUS_RETIRED {
+                DRAIN_ALL_RETIRED_SECS
+            } else {
+                1
+            };
+            shutdown_control_plane(
+                &pool_handle,
+                pool_task,
+                api_shutdown_tx,
+                api_task,
+                Duration::from_secs(drain_secs),
+            )
+            .await;
+            return code;
         }
 
         if reload_requested {
             prune_reconfig_window(&mut reconfig_timestamps);
             if (reconfig_timestamps.len() as u32) >= effective_max_reconfigs_per_hour() {
-                terminate_all_slots(&mut slots, ShutdownReason::SupervisorShutdown);
+                terminate_all_slots(&mut slots, ShutdownReason::SupervisorShutdown).await;
+                shutdown_control_plane(
+                    &pool_handle,
+                    pool_task,
+                    api_shutdown_tx,
+                    api_task,
+                    Duration::from_secs(1),
+                )
+                .await;
                 return EXIT_ERROR;
             }
             reconfig_timestamps.push(Instant::now());
-            terminate_all_slots(&mut slots, ShutdownReason::ApiConfigReload);
+
+            // Give Axum a brief moment to flush the HTTP 202 response before graceful shutdown.
+            if api_reload_flag.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+
+            terminate_all_slots(&mut slots, ShutdownReason::ApiConfigReload).await;
+            shutdown_control_plane(
+                &pool_handle,
+                pool_task,
+                api_shutdown_tx,
+                api_task,
+                Duration::from_secs(DRAIN_GPU_FAULT_SECS),
+            )
+            .await;
 
             match run_args.resolve_all(cwd) {
-                Ok((new_cfg, _)) => cfg = new_cfg,
+                Ok((new_cfg, new_opts)) => {
+                    cfg = new_cfg;
+                    daemon_opts = new_opts;
+                }
                 Err(err) => {
                     eprintln!("error: failed to reload config after exit 73: {err}");
                     return err.exit_code();
@@ -289,35 +900,573 @@ pub fn run_isolated_broker(
                 if !slot.retired {
                     slot.cleanly_exited = false;
                     slot.vram_quarantine_required = false;
-                    spawn_seq = spawn_seq.wrapping_add(1);
-                    if let Err(err) = spawn_slot(slot, &cfg, spawn_seq, &reconfig_timestamps) {
-                        eprintln!(
-                            "error: failed to respawn isolated worker for {}: {err}",
-                            slot.pci
-                        );
-                        slot.retired = true;
-                    }
                 }
             }
         }
-
-        let active_count = slots.iter().filter(|s| s.worker.is_some()).count();
-        if active_count == 0 {
-            if slots.iter().all(|s| s.cleanly_exited) {
-                return EXIT_OK;
-            }
-            return EXIT_ALL_GPUS_RETIRED;
-        }
-
-        std::thread::sleep(Duration::from_millis(15));
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_ipc_event(
+    ev: BrokerIpcEvent,
+    slots: &mut [ManagedSlot],
+    snapshot: &Arc<ArcSwap<RigRuntimeSnapshot>>,
+    pause_table: &Arc<RigPauseTable>,
+    pool_handle: &PoolManagerHandle,
+    active_job: Option<&ActiveJob>,
+    last_params: &PearlMiningParams,
+    session_salt: u8,
+    pending_challenges: &mut HashMap<u64, PendingChallenge>,
+) {
+    match ev {
+        BrokerIpcEvent::Eof {
+            slot_idx,
+            worker_gen,
+        } => {
+            if let Some(slot) = slots.get_mut(slot_idx) {
+                if slot.worker_gen == worker_gen {
+                    slot.ipc_reader_open = false;
+                }
+            }
+        }
+        BrokerIpcEvent::Message {
+            slot_idx,
+            worker_gen,
+            body,
+        } => {
+            let Some(slot) = slots.get_mut(slot_idx) else {
+                return;
+            };
+            if slot.worker_gen != worker_gen {
+                return;
+            }
+
+            match body {
+                WorkerToSupervisor::WorkerReady { devices, .. } => {
+                    slot.ready = true;
+                    let dev_desc = devices
+                        .iter()
+                        .find(|d| d.pci_bus_id == slot.pci_bus_id)
+                        .or_else(|| devices.first())
+                        .cloned();
+                    let mask_bits = pause_table
+                        .get_by_index(slot_idx)
+                        .map(|m| m.load())
+                        .unwrap_or(0);
+                    let is_paused = mask_bits != 0;
+
+                    snapshot.rcu(|cur| {
+                        let mut next = (**cur).clone();
+                        if let Some(g) = next.gpus.get_mut(slot_idx) {
+                            if let Some(ref d) = dev_desc {
+                                g.name = d.name.clone();
+                                g.vendor = d.vendor;
+                                g.arch = d.arch_target.clone();
+                                g.active_lane = if d.active_lane.is_empty() {
+                                    None
+                                } else {
+                                    Some(d.active_lane.clone())
+                                };
+                            }
+                            g.error = None;
+                            g.status = if is_paused {
+                                GpuLifecycleState::Paused
+                            } else {
+                                GpuLifecycleState::Mining
+                            };
+                        }
+                        if next.gpus.iter().any(|g| g.status.is_ready())
+                            && matches!(
+                                next.stage,
+                                RuntimeStage::Initializing
+                                    | RuntimeStage::VramCheck
+                                    | RuntimeStage::GpuSelftest
+                            )
+                        {
+                            next.stage = RuntimeStage::Mining;
+                        }
+                        next
+                    });
+
+                    // Send any non-default params, active pause mask, and current job immediately.
+                    if *last_params != PearlMiningParams::default_arch() {
+                        send_to_slot(
+                            slot,
+                            SupervisorToWorker::UpdateMiningParams {
+                                m: last_params.m,
+                                n: last_params.n,
+                                k: last_params.k,
+                                rank: last_params.rank,
+                                rows_pattern: last_params.rows_pattern.to_string(),
+                                cols_pattern: last_params.cols_pattern.to_string(),
+                            },
+                        );
+                    }
+                    if mask_bits != 0 {
+                        slot.last_sent_pause_mask = mask_bits;
+                        send_to_slot(
+                            slot,
+                            SupervisorToWorker::SetPauseMask {
+                                pci_bus_id: slot.pci.clone(),
+                                mask: mask_bits,
+                            },
+                        );
+                    }
+                    if let Some(job) = active_job {
+                        send_assign_job_to_slot(slot, job, session_salt);
+                    }
+                }
+
+                WorkerToSupervisor::TelemetryHeartbeat {
+                    state,
+                    hashrate_hs,
+                    pow_ref_rejected_hits,
+                    quarantined_vram_mib,
+                    active_lane,
+                    ..
+                } => {
+                    slot.last_hashrate_hs = hashrate_hs;
+                    let mask = pause_table.get_by_index(slot_idx);
+                    let is_paused = mask.is_some_and(|m| m.is_paused());
+                    let paused_by = mask.map(|m| m.active_reasons()).unwrap_or_default();
+
+                    snapshot.rcu(|cur| {
+                        let mut next = (**cur).clone();
+                        if let Some(g) = next.gpus.get_mut(slot_idx) {
+                            g.status = if is_paused && state == GpuLifecycleState::Mining {
+                                GpuLifecycleState::Paused
+                            } else {
+                                state
+                            };
+                            g.paused_by = paused_by.clone();
+                            g.hashrate = hashrate_hs;
+                            g.compute_errors = pow_ref_rejected_hits;
+                            g.quarantined_vram_mib = quarantined_vram_mib;
+                            g.active_lane = if active_lane.is_empty() {
+                                None
+                            } else {
+                                Some(active_lane.clone())
+                            };
+                        }
+                        let total_hs: f64 = next
+                            .gpus
+                            .iter()
+                            .filter(|g| g.status != GpuLifecycleState::Retired)
+                            .map(|g| g.hashrate)
+                            .sum();
+                        next.hashrate = total_hs;
+                        next.hashrate_1m = total_hs;
+                        next.hashrate_15m = total_hs;
+                        next.hashrate_1h = total_hs;
+                        next.hashrate_6h = total_hs;
+                        if next.gpus.iter().any(|g| g.status.is_ready())
+                            && matches!(
+                                next.stage,
+                                RuntimeStage::Initializing
+                                    | RuntimeStage::VramCheck
+                                    | RuntimeStage::GpuSelftest
+                            )
+                        {
+                            next.stage = RuntimeStage::Mining;
+                        }
+                        next
+                    });
+                }
+
+                WorkerToSupervisor::VerifiedShare {
+                    pci_bus_id,
+                    job_generation,
+                    job_id,
+                    plain_proof_encoded,
+                    encoding,
+                    reported_hs,
+                } => {
+                    match decode_plain_proof(&plain_proof_encoded, encoding) {
+                        Ok(plain_proof) => {
+                            let parsed_pci = PciBusId::parse(&pci_bus_id)
+                                .unwrap_or_else(|_| slot.pci_bus_id.clone());
+                            let share = VerifiedShare {
+                                pci_bus_id: parsed_pci,
+                                job_id,
+                                job_generation,
+                                plain_proof,
+                                reported_hs,
+                            };
+                            if let Err(err) = pool_handle.submit_share(share) {
+                                warn!(
+                                    pci = %slot.pci,
+                                    error = %err,
+                                    "failed to submit verified worker share to PoolManager"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            warn!(
+                                pci = %slot.pci,
+                                error = %err,
+                                "failed to decode PlainProof from worker IPC"
+                            );
+                        }
+                    }
+                }
+
+                WorkerToSupervisor::ChallengeResponse {
+                    challenge_id,
+                    solution_hex,
+                } => {
+                    if let Some(pending) = pending_challenges.remove(&challenge_id) {
+                        if let Some((nonce, hash_hex)) = parse_challenge_solution_hex(&solution_hex)
+                        {
+                            let _ = pending.resp_tx.send(ChallengeSolution {
+                                challenge_id,
+                                seed_hex: pending.task.seed_hex,
+                                nonce,
+                                hash_hex,
+                            });
+                        }
+                    }
+                }
+
+                WorkerToSupervisor::GpuStateChanged { state, error, .. } => {
+                    let is_paused = pause_table
+                        .get_by_index(slot_idx)
+                        .is_some_and(|m| m.is_paused());
+                    snapshot.rcu(|cur| {
+                        let mut next = (**cur).clone();
+                        if let Some(g) = next.gpus.get_mut(slot_idx) {
+                            g.status = if is_paused && state == GpuLifecycleState::Mining {
+                                GpuLifecycleState::Paused
+                            } else {
+                                state
+                            };
+                            g.error = error.clone();
+                            if matches!(
+                                state,
+                                GpuLifecycleState::Faulted | GpuLifecycleState::Retired
+                            ) {
+                                g.hashrate = 0.0;
+                            }
+                        }
+                        next
+                    });
+                }
+
+                WorkerToSupervisor::FaultReport {
+                    pci_bus_id,
+                    driver_code,
+                    stage,
+                    detail,
+                } => {
+                    slot.last_ipc_fault_pci = Some(pci_bus_id);
+                    snapshot.rcu(|cur| {
+                        let mut next = (**cur).clone();
+                        if let Some(g) = next.gpus.get_mut(slot_idx) {
+                            g.status = GpuLifecycleState::Faulted;
+                            g.hashrate = 0.0;
+                            g.error = Some(format!("{stage} (code {driver_code}): {detail}"));
+                        }
+                        next
+                    });
+                }
+
+                WorkerToSupervisor::FreezeReport {
+                    pci_bus_id,
+                    elapsed_secs,
+                } => {
+                    slot.last_ipc_freeze_pci = Some(pci_bus_id);
+                    snapshot.rcu(|cur| {
+                        let mut next = (**cur).clone();
+                        if let Some(g) = next.gpus.get_mut(slot_idx) {
+                            g.status = GpuLifecycleState::Faulted;
+                            g.hashrate = 0.0;
+                            g.error = Some(format!("freeze watchdog ({elapsed_secs}s)"));
+                        }
+                        next
+                    });
+                }
+
+                WorkerToSupervisor::DrainComplete {
+                    drained_shares,
+                    dropped_shares,
+                } => {
+                    debug!(
+                        pci = %slot.pci,
+                        drained_shares,
+                        dropped_shares,
+                        "isolated worker drain complete"
+                    );
+                }
+
+                WorkerToSupervisor::Pong { nonce } => {
+                    debug!(pci = %slot.pci, nonce, "worker pong");
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drain_slot_ipc_before_reap(
+    slot_idx: usize,
+    worker_gen: u64,
+    ipc_event_rx: &mut mpsc::UnboundedReceiver<BrokerIpcEvent>,
+    slots: &mut [ManagedSlot],
+    snapshot: &Arc<ArcSwap<RigRuntimeSnapshot>>,
+    pause_table: &Arc<RigPauseTable>,
+    pool_handle: &PoolManagerHandle,
+    active_job: Option<&ActiveJob>,
+    last_params: &PearlMiningParams,
+    session_salt: u8,
+    pending_challenges: &mut HashMap<u64, PendingChallenge>,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(25);
+    while slots
+        .get(slot_idx)
+        .is_some_and(|s| s.worker_gen == worker_gen && s.ipc_reader_open)
+    {
+        match tokio::time::timeout_at(deadline, ipc_event_rx.recv()).await {
+            Ok(Some(ev)) => handle_ipc_event(
+                ev,
+                slots,
+                snapshot,
+                pause_table,
+                pool_handle,
+                active_job,
+                last_params,
+                session_salt,
+                pending_challenges,
+            ),
+            _ => break,
+        }
+    }
+}
+
+fn dispatch_challenge(
+    task: ChallengeTask,
+    cancel: CancellationToken,
+    resp_tx: oneshot::Sender<ChallengeSolution>,
+    slots: &[ManagedSlot],
+    pause_table: &RigPauseTable,
+    pending_challenges: &mut HashMap<u64, PendingChallenge>,
+) {
+    if let Some(chosen_idx) = select_fastest_worker(slots, pause_table) {
+        let challenge_id = task.challenge_id;
+        send_to_slot(
+            &slots[chosen_idx],
+            SupervisorToWorker::ChallengeRequest {
+                challenge_id,
+                seed_hex: task.seed_hex.clone(),
+                difficulty: task.difficulty,
+            },
+        );
+        pending_challenges.insert(
+            challenge_id,
+            PendingChallenge {
+                slot_idx: chosen_idx,
+                task,
+                cancel,
+                resp_tx,
+            },
+        );
+    } else {
+        tokio::spawn(async move {
+            if let Some(sol) = CpuBlake3ChallengeSolver.solve(task, cancel).await {
+                let _ = resp_tx.send(sol);
+            }
+        });
+    }
+}
+
+fn select_fastest_worker(slots: &[ManagedSlot], pause_table: &RigPauseTable) -> Option<usize> {
+    slots
+        .iter()
+        .enumerate()
+        .filter(|(idx, s)| {
+            s.child.is_some()
+                && !s.retired
+                && s.ready
+                && !pause_table
+                    .get_by_index(*idx)
+                    .is_some_and(|m| m.is_paused())
+        })
+        .max_by(|(idx_a, a), (idx_b, b)| {
+            a.last_hashrate_hs
+                .total_cmp(&b.last_hashrate_hs)
+                .then_with(|| idx_b.cmp(idx_a))
+        })
+        .map(|(idx, _)| idx)
+}
+
+fn cancel_aborted_challenges(
+    slots: &[ManagedSlot],
+    pending_challenges: &mut HashMap<u64, PendingChallenge>,
+) {
+    let cancelled: Vec<(u64, usize)> = pending_challenges
+        .iter()
+        .filter(|(_, p)| p.cancel.is_cancelled())
+        .map(|(&id, p)| (id, p.slot_idx))
+        .collect();
+    for (challenge_id, slot_idx) in cancelled {
+        pending_challenges.remove(&challenge_id);
+        if let Some(slot) = slots.get(slot_idx) {
+            send_to_slot(slot, SupervisorToWorker::ChallengeCancel { challenge_id });
+        }
+    }
+}
+
+fn requeue_slot_challenges(
+    exited_slot_idx: usize,
+    slots: &[ManagedSlot],
+    pause_table: &RigPauseTable,
+    pending_challenges: &mut HashMap<u64, PendingChallenge>,
+) {
+    let orphaned_ids: Vec<u64> = pending_challenges
+        .iter()
+        .filter(|(_, p)| p.slot_idx == exited_slot_idx)
+        .map(|(&id, _)| id)
+        .collect();
+
+    for cid in orphaned_ids {
+        if let Some(pending) = pending_challenges.remove(&cid) {
+            if pending.cancel.is_cancelled() {
+                continue;
+            }
+            dispatch_challenge(
+                pending.task,
+                pending.cancel,
+                pending.resp_tx,
+                slots,
+                pause_table,
+                pending_challenges,
+            );
+        }
+    }
+}
+
+fn parse_challenge_solution_hex(s: &str) -> Option<(u64, String)> {
+    let trimmed = s.trim();
+    if trimmed.len() == 80 {
+        let nonce = u64::from_str_radix(&trimmed[..16], 16).ok()?;
+        let hash_hex = trimmed[16..].to_ascii_lowercase();
+        return Some((nonce, hash_hex));
+    }
+    None
+}
+
+fn sync_pause_masks(
+    slots: &mut [ManagedSlot],
+    pause_table: &RigPauseTable,
+    pool_handle: &PoolManagerHandle,
+) {
+    for (idx, slot) in slots.iter_mut().enumerate() {
+        let mask = pause_table.get_by_index(idx).map(|m| m.load()).unwrap_or(0);
+        if slot.child.is_some() && !slot.retired && mask != slot.last_sent_pause_mask {
+            slot.last_sent_pause_mask = mask;
+            send_to_slot(
+                slot,
+                SupervisorToWorker::SetPauseMask {
+                    pci_bus_id: slot.pci.clone(),
+                    mask,
+                },
+            );
+        }
+    }
+    pool_handle.set_all_gpus_paused(pause_table.all_paused());
+}
+
+fn sync_rig_pool_and_counters(
+    snapshot: &Arc<ArcSwap<RigRuntimeSnapshot>>,
+    pool_handle: &PoolManagerHandle,
+    started_at: Instant,
+) {
+    let pool_snap = pool_handle.runtime_snapshot().load();
+    let counters = pool_handle.share_counters();
+    let uptime = started_at.elapsed().as_secs();
+    let eff = counters.efficiency_pct();
+
+    let cur = snapshot.load();
+    let needs_update = cur.uptime != uptime
+        || cur.pool != **pool_snap
+        || cur.accepted_shares != counters.accepted
+        || cur.invalid_shares != counters.rejected
+        || cur.stale_shares != counters.stale_dropped_local
+        || cur.last_share_at != counters.last_share_at;
+
+    if !needs_update {
+        return;
+    }
+
+    snapshot.rcu(|c| {
+        let mut next = (**c).clone();
+        next.uptime = uptime;
+        next.pool = (**pool_snap).clone();
+        next.accepted_shares = counters.accepted;
+        next.invalid_shares = counters.rejected;
+        next.stale_shares = counters.stale_dropped_local;
+        next.efficiency_pct = eff;
+        next.last_share_at = counters.last_share_at;
+        next
+    });
+}
+
+fn send_to_slot(slot: &ManagedSlot, body: SupervisorToWorker) {
+    if let Some(ref tx) = slot.ipc_tx {
+        let _ = tx.send(body);
+    }
+}
+
+fn broadcast_to_active_slots(slots: &[ManagedSlot], body: SupervisorToWorker) {
+    for slot in slots {
+        if slot.child.is_some() && !slot.retired {
+            send_to_slot(slot, body.clone());
+        }
+    }
+}
+
+fn send_assign_job_to_slot(slot: &ManagedSlot, job: &ActiveJob, session_salt: u8) {
+    let mut part = NoncePartition::new(
+        (slot.slot_idx as u8) & 0x3F,
+        (slot.restart_epoch as u8) & 0x03,
+        session_salt,
+    );
+    let nonce_start = part.next_range(0);
+    send_to_slot(
+        slot,
+        SupervisorToWorker::AssignJob {
+            job_generation: job.job_generation,
+            job_id: job.job_id.clone(),
+            header_76b: job.header_76b,
+            target_be: job.target_be,
+            clean_jobs: job.clean_jobs,
+            nonce_start,
+            nonce_stride: 1,
+        },
+    );
+}
+
+fn update_gpu_in_snapshot<F>(
+    snapshot: &Arc<ArcSwap<RigRuntimeSnapshot>>,
+    slot_idx: usize,
+    mutate: F,
+) where
+    F: Fn(&mut GpuRuntimeSnapshot),
+{
+    snapshot.rcu(|cur| {
+        let mut next = (**cur).clone();
+        if let Some(g) = next.gpus.get_mut(slot_idx) {
+            mutate(g);
+        }
+        next
+    });
 }
 
 fn spawn_slot(
     slot: &mut ManagedSlot,
     cfg: &ResolvedConfig,
     spawn_seq: u32,
+    worker_gen: u64,
     reconfig_timestamps: &[Instant],
+    ipc_event_tx: &mpsc::UnboundedSender<BrokerIpcEvent>,
 ) -> io::Result<()> {
     let sup_pid = std::process::id();
     let safe_pci = slot.pci.replace([':', '.'], "_");
@@ -340,8 +1489,8 @@ fn spawn_slot(
     let spec = WorkerSpawnSpec {
         worker_id: spawn_seq,
         assigned_pci: Some(slot.pci.clone()),
-        fault_report_path,
-        freeze_report_path,
+        fault_report_path: fault_report_path.clone(),
+        freeze_report_path: freeze_report_path.clone(),
         device_faults,
         freeze_counts,
         prior_fault_count: slot.fault_count,
@@ -351,18 +1500,213 @@ fn spawn_slot(
         reconfig_last_ago_secs: reconfig_timestamps.last().map(|t| t.elapsed().as_secs()),
     };
 
-    let worker = spawn_worker_process(&spec)?;
-    slot.worker = Some(worker);
+    let spawned = spawn_worker_process(&spec)?;
+    slot.worker_gen = worker_gen;
+    slot.child = Some(spawned.child);
+    slot.fault_report_path = spawned.fault_report_path;
+    slot.freeze_report_path = spawned.freeze_report_path;
     slot.spawned_at = Instant::now();
+    slot.last_sent_pause_mask = 0;
+
+    #[cfg(unix)]
+    {
+        spawned.ipc.set_nonblocking(true)?;
+        let async_ipc = tokio::net::UnixStream::from_std(spawned.ipc)?;
+        let (mut read_half, mut write_half) = tokio::io::split(async_ipc);
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SupervisorToWorker>();
+
+        let slot_idx = slot.slot_idx;
+        let ev_tx = ipc_event_tx.clone();
+        let reader_task = tokio::spawn(async move {
+            loop {
+                match read_frame_async::<_, WorkerToSupervisor>(&mut read_half).await {
+                    Ok((_, env)) => {
+                        if ev_tx
+                            .send(BrokerIpcEvent::Message {
+                                slot_idx,
+                                worker_gen,
+                                body: env.body,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = ev_tx.send(BrokerIpcEvent::Eof {
+                            slot_idx,
+                            worker_gen,
+                        });
+                        break;
+                    }
+                }
+            }
+        });
+
+        let writer_task = tokio::spawn(async move {
+            while let Some(body) = cmd_rx.recv().await {
+                let flags = body.wire_flags();
+                let env = IpcEnvelope {
+                    seq: next_ipc_seq(),
+                    sent_at_ms: now_unix_ms(),
+                    body,
+                };
+                if write_frame_async(&mut write_half, &env, flags)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        slot.ipc_tx = Some(cmd_tx);
+        slot.ipc_reader_open = true;
+        slot.ipc_tasks.push(reader_task);
+        slot.ipc_tasks.push(writer_task);
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = ipc_event_tx;
+        slot.ipc_tx = None;
+        slot.ipc_reader_open = false;
+    }
+
+    info!(
+        slot = slot.slot_idx,
+        pci = %slot.pci,
+        epoch = slot.restart_epoch,
+        vram_quarantine = slot.vram_quarantine_required,
+        "spawned isolated GPU worker"
+    );
+
     Ok(())
 }
 
-fn terminate_all_slots(slots: &mut [ManagedSlot], reason: ShutdownReason) {
+async fn terminate_all_slots(slots: &mut [ManagedSlot], reason: ShutdownReason) {
     let grace = Duration::from_secs(SHUTDOWN_GRACE_SECS);
-    for slot in slots.iter_mut() {
-        if let Some(ref mut worker) = slot.worker {
-            worker.graceful_terminate(reason, grace);
+    let drain_secs = grace.as_secs().min(u16::MAX as u64) as u16;
+
+    for slot in slots.iter() {
+        if slot.child.is_some() {
+            send_to_slot(
+                slot,
+                SupervisorToWorker::RequestShutdown {
+                    reason,
+                    drain_timeout_secs: drain_secs,
+                },
+            );
         }
-        slot.worker = None;
     }
+
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        let mut any_alive = false;
+        for slot in slots.iter_mut() {
+            if let Some(ref mut child) = slot.child {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => {
+                        slot.child = None;
+                    }
+                    Ok(None) => {
+                        any_alive = true;
+                    }
+                }
+            }
+        }
+        if !any_alive {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    #[cfg(unix)]
+    {
+        let mut sent_term = false;
+        for slot in slots.iter() {
+            if let Some(ref child) = slot.child {
+                let pid = child.id() as libc::pid_t;
+                // SAFETY: `pid` belongs to our live unwaited child process.
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+                sent_term = true;
+            }
+        }
+        if sent_term {
+            let term_deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < term_deadline {
+                let mut any_alive = false;
+                for slot in slots.iter_mut() {
+                    if let Some(ref mut child) = slot.child {
+                        match child.try_wait() {
+                            Ok(Some(_)) | Err(_) => slot.child = None,
+                            Ok(None) => any_alive = true,
+                        }
+                    }
+                }
+                if !any_alive {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    for slot in slots.iter_mut() {
+        if let Some(mut child) = slot.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        slot.ipc_tx = None;
+        slot.ipc_reader_open = false;
+        for t in slot.ipc_tasks.drain(..) {
+            t.abort();
+        }
+    }
+}
+
+async fn shutdown_control_plane(
+    pool_handle: &PoolManagerHandle,
+    pool_task: JoinHandle<()>,
+    api_shutdown_tx: oneshot::Sender<()>,
+    api_task: Option<JoinHandle<()>>,
+    drain_timeout: Duration,
+) {
+    pool_handle.shutdown(drain_timeout);
+    let _ = api_shutdown_tx.send(());
+    let _ = tokio::time::timeout(drain_timeout + Duration::from_secs(1), pool_task).await;
+    if let Some(t) = api_task {
+        let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
+    }
+}
+
+async fn read_frame_async<R, T>(reader: &mut R) -> Result<(IpcFrameHeader, IpcEnvelope<T>), IpcError>
+where
+    R: AsyncRead + Unpin,
+    T: serde::de::DeserializeOwned,
+{
+    let mut header_buf = [0u8; IPC_HEADER_BYTES];
+    reader.read_exact(&mut header_buf).await?;
+    let header = decode_frame_header(&header_buf)?;
+    let mut payload = vec![0u8; header.payload_len as usize];
+    reader.read_exact(&mut payload).await?;
+    let envelope = decode_frame_payload(&payload)?;
+    Ok((header, envelope))
+}
+
+async fn write_frame_async<W, T>(
+    writer: &mut W,
+    envelope: &IpcEnvelope<T>,
+    flags: u16,
+) -> Result<(), IpcError>
+where
+    W: AsyncWrite + Unpin,
+    T: serde::Serialize,
+{
+    let frame = encode_frame(envelope, flags)?;
+    writer.write_all(&frame).await?;
+    writer.flush().await?;
+    Ok(())
 }
