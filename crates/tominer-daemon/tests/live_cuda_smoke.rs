@@ -320,7 +320,8 @@ fn run_live_cuda_smoke(mode_label: &str, isolate_gpus: bool) {
                     if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&sum) {
                         let pool_ok = parsed["pool"]["connected"].as_bool().unwrap_or(false);
                         let hs_ok = parsed["hashrate"].as_f64().unwrap_or(0.0) > 0.0;
-                        let shares_ok = parsed["accepted_shares"].as_u64().unwrap_or(0) >= 2;
+                        let shares_ok = parsed["accepted_shares"].as_u64().unwrap_or(0) >= 2
+                            && parsed["gpus"][0]["accepted_shares"].as_u64().unwrap_or(0) >= 2;
                         last_summary = sum;
                         last_summary_json = Some(parsed);
                         if pool_ok && hs_ok && shares_ok {
@@ -378,6 +379,16 @@ fn run_live_cuda_smoke(mode_label: &str, isolate_gpus: bool) {
             sum["gpus"][0]["accepted_shares"].as_u64().unwrap_or(0) >= 2,
             "{mode_label}: expected /summary gpus[0].accepted_shares >= 2, got {sum}"
         );
+        if sum["power_w"].as_f64().is_some_and(|w| w > 0.0) {
+            assert!(
+                sum["hashrate_per_watt"].as_f64().unwrap_or(0.0) > 0.0,
+                "{mode_label}: expected /summary hashrate_per_watt > 0.0 when power_w > 0, got {sum}"
+            );
+            assert!(
+                sum["gpus"][0]["hashrate_per_watt"].as_f64().unwrap_or(0.0) > 0.0,
+                "{mode_label}: expected /summary gpus[0].hashrate_per_watt > 0.0 when power_w > 0, got {sum}"
+            );
+        }
     });
 }
 

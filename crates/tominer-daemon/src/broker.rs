@@ -560,6 +560,9 @@ async fn run_isolated_broker_async(
             .map(|j| j.params)
             .unwrap_or_else(PearlMiningParams::default_arch);
         let mut pending_challenges: HashMap<u64, PendingChallenge> = HashMap::new();
+        let mut share_attribution = crate::worker::ShareAttributionState::new(Some(Arc::new(
+            std::sync::Mutex::new(std::collections::VecDeque::new()),
+        )));
         let mut tick = tokio::time::interval(Duration::from_millis(20));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut sensor_tick = tokio::time::interval(SAMPLER_POLL_INTERVAL);
@@ -585,6 +588,7 @@ async fn run_isolated_broker_async(
                         &last_params,
                         session_salt,
                         &mut pending_challenges,
+                        &share_attribution,
                     );
                 }
 
@@ -713,7 +717,12 @@ async fn run_isolated_broker_async(
                     sync_pause_masks(&mut slots, &pause_table, &pool_handle);
 
                     // Sync PoolManager runtime snapshot, share counters, and uptime into RigRuntimeSnapshot.
-                    sync_rig_pool_and_counters(&snapshot, &pool_handle, started_at);
+                    crate::worker::sync_rig_pool_and_counters(
+                        &snapshot,
+                        &pool_handle,
+                        started_at,
+                        &mut share_attribution,
+                    );
 
                     // Poll child exit statuses without blocking sibling GPUs.
                     let mut exited_indices = Vec::new();
@@ -743,6 +752,7 @@ async fn run_isolated_broker_async(
                             &last_params,
                             session_salt,
                             &mut pending_challenges,
+                            &share_attribution,
                         )
                         .await;
 
@@ -1047,6 +1057,7 @@ fn handle_ipc_event(
     last_params: &PearlMiningParams,
     session_salt: u8,
     pending_challenges: &mut HashMap<u64, PendingChallenge>,
+    share_attribution: &crate::worker::ShareAttributionState,
 ) {
     match ev {
         BrokerIpcEvent::Eof {
@@ -1170,6 +1181,11 @@ fn handle_ipc_event(
                             };
                             g.paused_by = paused_by.clone();
                             g.hashrate = hashrate_hs;
+                            g.hashrate_per_watt = g
+                                .sensors
+                                .power_w
+                                .filter(|&w| w.is_finite() && w > 0.0)
+                                .map(|w| g.hashrate / w);
                             g.compute_errors = pow_ref_rejected_hits;
                             g.quarantined_vram_mib = quarantined_vram_mib;
                             g.active_lane = if active_lane.is_empty() {
@@ -1189,6 +1205,10 @@ fn handle_ipc_event(
                         next.hashrate_15m = total_hs;
                         next.hashrate_1h = total_hs;
                         next.hashrate_6h = total_hs;
+                        next.hashrate_per_watt = next
+                            .power_w
+                            .filter(|&w| w.is_finite() && w > 0.0)
+                            .map(|w| next.hashrate / w);
                         if next.gpus.iter().any(|g| g.status.is_ready())
                             && matches!(
                                 next.stage,
@@ -1216,7 +1236,7 @@ fn handle_ipc_event(
                             let parsed_pci = PciBusId::parse(&pci_bus_id)
                                 .unwrap_or_else(|_| slot.pci_bus_id.clone());
                             let share = VerifiedShare {
-                                pci_bus_id: parsed_pci,
+                                pci_bus_id: parsed_pci.clone(),
                                 job_id,
                                 job_generation,
                                 plain_proof,
@@ -1228,6 +1248,8 @@ fn handle_ipc_event(
                                     error = %err,
                                     "failed to submit verified worker share to PoolManager"
                                 );
+                            } else {
+                                share_attribution.record_submitted(parsed_pci);
                             }
                         }
                         Err(err) => {
@@ -1275,6 +1297,7 @@ fn handle_ipc_event(
                                 GpuLifecycleState::Faulted | GpuLifecycleState::Retired
                             ) {
                                 g.hashrate = 0.0;
+                                g.hashrate_per_watt = None;
                             }
                         }
                         next
@@ -1348,6 +1371,7 @@ async fn drain_slot_ipc_before_reap(
     last_params: &PearlMiningParams,
     session_salt: u8,
     pending_challenges: &mut HashMap<u64, PendingChallenge>,
+    share_attribution: &crate::worker::ShareAttributionState,
 ) {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(25);
     while slots
@@ -1365,6 +1389,7 @@ async fn drain_slot_ipc_before_reap(
                 last_params,
                 session_salt,
                 pending_challenges,
+                share_attribution,
             ),
             _ => break,
         }
@@ -1502,41 +1527,6 @@ fn sync_pause_masks(
         }
     }
     pool_handle.set_all_gpus_paused(pause_table.all_paused());
-}
-
-fn sync_rig_pool_and_counters(
-    snapshot: &Arc<ArcSwap<RigRuntimeSnapshot>>,
-    pool_handle: &PoolManagerHandle,
-    started_at: Instant,
-) {
-    let pool_snap = pool_handle.runtime_snapshot().load();
-    let counters = pool_handle.share_counters();
-    let uptime = started_at.elapsed().as_secs();
-    let eff = counters.efficiency_pct();
-
-    let cur = snapshot.load();
-    let needs_update = cur.uptime != uptime
-        || cur.pool != **pool_snap
-        || cur.accepted_shares != counters.accepted
-        || cur.invalid_shares != counters.rejected
-        || cur.stale_shares != counters.stale_dropped_local
-        || cur.last_share_at != counters.last_share_at;
-
-    if !needs_update {
-        return;
-    }
-
-    snapshot.rcu(|c| {
-        let mut next = (**c).clone();
-        next.uptime = uptime;
-        next.pool = (**pool_snap).clone();
-        next.accepted_shares = counters.accepted;
-        next.invalid_shares = counters.rejected;
-        next.stale_shares = counters.stale_dropped_local;
-        next.efficiency_pct = eff;
-        next.last_share_at = counters.last_share_at;
-        next
-    });
 }
 
 fn send_to_slot(slot: &ManagedSlot, body: SupervisorToWorker) {

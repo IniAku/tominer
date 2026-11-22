@@ -1602,7 +1602,7 @@ async fn run_shared_worker_core(
 
 /// Tracks per-GPU share attribution from the `ProofWorker` submission FIFO against
 /// cumulative `PoolManager` `ShareCounters` deltas.
-struct ShareAttributionState {
+pub(crate) struct ShareAttributionState {
     submitted_queue: Option<Arc<Mutex<VecDeque<PciBusId>>>>,
     last_accepted: u64,
     last_rejected: u64,
@@ -1612,7 +1612,7 @@ struct ShareAttributionState {
 }
 
 impl ShareAttributionState {
-    fn new(submitted_queue: Option<Arc<Mutex<VecDeque<PciBusId>>>>) -> Self {
+    pub(crate) fn new(submitted_queue: Option<Arc<Mutex<VecDeque<PciBusId>>>>) -> Self {
         Self {
             submitted_queue,
             last_accepted: 0,
@@ -1620,6 +1620,17 @@ impl ShareAttributionState {
             last_stale: 0,
             per_gpu_accepted: HashMap::new(),
             per_gpu_rejected: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn record_submitted(&self, pci: PciBusId) {
+        if let Some(ref queue) = self.submitted_queue {
+            if let Ok(mut q) = queue.lock() {
+                if q.len() >= 2048 {
+                    q.pop_front();
+                }
+                q.push_back(pci);
+            }
         }
     }
 
@@ -1659,7 +1670,7 @@ impl ShareAttributionState {
 
 /// Syncs `PoolManager` runtime state, `ShareCounters`, uptime, and per-GPU share counts into
 /// the shared worker's `RigRuntimeSnapshot` (matching `broker.rs::sync_rig_pool_and_counters`).
-fn sync_rig_pool_and_counters(
+pub(crate) fn sync_rig_pool_and_counters(
     snapshot: &Arc<ArcSwap<RigRuntimeSnapshot>>,
     pool_handle: &PoolManagerHandle,
     started_at: Instant,
