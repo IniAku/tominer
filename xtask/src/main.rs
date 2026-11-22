@@ -123,6 +123,9 @@ enum Commands {
         /// Validate source files and print planned CUDA build matrix without invoking `nvcc`.
         #[arg(long)]
         dry_run: bool,
+        /// Compile NVIDIA PTX fallback entries via `clang++` NVPTX backend (no `nvcc` required).
+        #[arg(long)]
+        clang_ptx: bool,
         /// Emit machine-readable JSON summary to stdout.
         #[arg(long)]
         json: bool,
@@ -228,6 +231,7 @@ fn main() {
             output,
             keep_intermediates,
             dry_run,
+            clang_ptx,
             json,
         } => run_build_kernels(
             vendor,
@@ -236,6 +240,7 @@ fn main() {
             output,
             keep_intermediates,
             dry_run,
+            clang_ptx,
             json,
         ),
         Commands::Bundle {
@@ -249,7 +254,7 @@ fn main() {
             if let Some(path) = verify {
                 run_verify_bundle(&path, json)
             } else {
-                run_build_kernels(vendor, targets, all_amd, output, false, false, json)
+                run_build_kernels(vendor, targets, all_amd, output, false, false, false, json)
             }
         }
         Commands::VerifyRelease { bins, prlkbs, json } => find_workspace_root()
@@ -281,6 +286,7 @@ fn find_workspace_root() -> Result<PathBuf, XtaskError> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_build_kernels(
     vendor: KernelVendor,
     targets: Option<Vec<String>>,
@@ -288,6 +294,7 @@ fn run_build_kernels(
     output: Option<PathBuf>,
     keep_intermediates: bool,
     dry_run: bool,
+    clang_ptx: bool,
     json_output: bool,
 ) -> Result<(), XtaskError> {
     let root = find_workspace_root()?;
@@ -296,11 +303,11 @@ fn run_build_kernels(
             run_build_amd(&root, targets.as_deref(), all_amd, output, keep_intermediates, json_output)
         }
         KernelVendor::Cuda => {
-            run_build_cuda(&root, targets, output, keep_intermediates, dry_run, json_output)
+            run_build_cuda(&root, targets, output, keep_intermediates, dry_run, clang_ptx, json_output)
         }
         KernelVendor::All => {
             run_build_amd(&root, None, all_amd, None, keep_intermediates, json_output)?;
-            run_build_cuda(&root, None, None, keep_intermediates, dry_run, json_output)?;
+            run_build_cuda(&root, None, None, keep_intermediates, dry_run, clang_ptx, json_output)?;
             Ok(())
         }
     }
@@ -359,6 +366,7 @@ fn run_build_cuda(
     output: Option<PathBuf>,
     keep_intermediates: bool,
     dry_run: bool,
+    clang_ptx: bool,
     json_output: bool,
 ) -> Result<(), XtaskError> {
     let output_path = output.unwrap_or_else(|| root.join("target/prlkb/tominer-cuda.prlkb"));
@@ -367,6 +375,7 @@ fn run_build_cuda(
         output_path,
         keep_intermediates,
         dry_run,
+        clang_ptx,
     };
     let report = build_cuda_bundle(root, &opts)?;
     if json_output {

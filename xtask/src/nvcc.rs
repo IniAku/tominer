@@ -71,9 +71,12 @@ pub struct CudaArtifactSpec {
 #[derive(Debug, Error)]
 pub enum NvccBuildError {
     #[error(
-        "NVIDIA CUDA compiler (`nvcc`) not found (checked TOMINER_NVCC, /usr/local/cuda/bin/nvcc, /opt/cuda/bin/nvcc, PATH). Install CUDA Toolkit >= 12.4 or pass `--dry-run` to inspect the CUDA build matrix."
+        "NVIDIA CUDA compiler (`nvcc`) not found (checked TOMINER_NVCC, /usr/local/cuda/bin/nvcc, /opt/cuda/bin/nvcc, PATH). Install CUDA Toolkit >= 12.4, pass `--clang-ptx` to compile PTX with `clang++`, or pass `--dry-run` to inspect the CUDA build matrix."
     )]
     CompilerNotFound,
+
+    #[error("Clang NVPTX compiler (`clang++`) not found (checked TOMINER_CLANG, PATH).")]
+    ClangNotFound,
 
     #[error("I/O error at '{path}': {source}")]
     Io {
@@ -112,6 +115,7 @@ pub struct NvccBuildOptions {
     pub output_path: PathBuf,
     pub keep_intermediates: bool,
     pub dry_run: bool,
+    pub clang_ptx: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -527,7 +531,49 @@ pub fn extract_ptx_entry_symbols(ptx_text: &str) -> BTreeSet<String> {
     syms
 }
 
-/// Compiles the offline CUDA build matrix via `nvcc` and emits a verified `.prlkb` bundle.
+pub fn find_clang() -> Result<PathBuf, NvccBuildError> {
+    if let Ok(env_path) = std::env::var("TOMINER_CLANG") {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    if let Ok(output) = Command::new("clang++").arg("--version").output() {
+        if output.status.success() {
+            return Ok(PathBuf::from("clang++"));
+        }
+    }
+    Err(NvccBuildError::ClangNotFound)
+}
+
+fn query_clang_version(compiler: &Path) -> Result<String, NvccBuildError> {
+    let out = Command::new(compiler)
+        .arg("--version")
+        .output()
+        .map_err(|source| NvccBuildError::Io {
+            path: compiler.to_path_buf(),
+            source,
+        })?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout
+        .lines()
+        .next()
+        .unwrap_or("clang++")
+        .trim()
+        .to_string();
+    Ok(line)
+}
+
+fn clang_ptx_arch_flag(spec_arch: &str) -> String {
+    if let Some(num) = spec_arch.strip_prefix("compute_") {
+        format!("sm_{num}")
+    } else {
+        spec_arch.to_string()
+    }
+}
+
+/// Compiles the offline CUDA build matrix via `nvcc` (or PTX-only via `clang++` NVPTX when
+/// `opts.clang_ptx` is set) and emits a verified `.prlkb` bundle.
 /// When `opts.dry_run` is true, validates source presence and returns the planned matrix
 /// without requiring `nvcc` to be installed locally.
 pub fn build_cuda_bundle(
@@ -535,7 +581,10 @@ pub fn build_cuda_bundle(
     opts: &NvccBuildOptions,
 ) -> Result<NvccBuildReport, NvccBuildError> {
     let cuda_dir = workspace_root.join("kernels/cuda");
-    let matrix = build_cuda_matrix(opts.targets.as_deref());
+    let mut matrix = build_cuda_matrix(opts.targets.as_deref());
+    if opts.clang_ptx {
+        matrix.retain(|s| s.format == CudaOutputFormat::PtxText);
+    }
     if matrix.is_empty() {
         let requested = opts
             .targets
@@ -579,10 +628,19 @@ pub fn build_cuda_bundle(
         });
     }
 
-    let compiler = find_nvcc()?;
-    let compiler_version = query_nvcc_version(&compiler)?;
-    let ver_hash = hex::encode(Sha256::digest(compiler_version.as_bytes()));
-    let build_id = format!("cuda-{}-src-{}", &ver_hash[..8], &src_hash[..12]);
+    let (compiler, compiler_version, build_id) = if opts.clang_ptx {
+        let clang = find_clang()?;
+        let ver = query_clang_version(&clang)?;
+        let ver_hash = hex::encode(Sha256::digest(ver.as_bytes()));
+        let bid = format!("cuda-clang-ptx-{}-src-{}", &ver_hash[..8], &src_hash[..12]);
+        (clang, ver, bid)
+    } else {
+        let nvcc = find_nvcc()?;
+        let ver = query_nvcc_version(&nvcc)?;
+        let ver_hash = hex::encode(Sha256::digest(ver.as_bytes()));
+        let bid = format!("cuda-{}-src-{}", &ver_hash[..8], &src_hash[..12]);
+        (nvcc, ver, bid)
+    };
 
     let scratch_dir = workspace_root.join("target/prlkb/cuda-obj");
     fs::create_dir_all(&scratch_dir).map_err(|source| NvccBuildError::Io {
@@ -590,19 +648,51 @@ pub fn build_cuda_bundle(
         source,
     })?;
 
+    let shim_inc_dir = scratch_dir.join("clang-shim");
+    if opts.clang_ptx {
+        fs::create_dir_all(&shim_inc_dir).map_err(|source| NvccBuildError::Io {
+            path: shim_inc_dir.clone(),
+            source,
+        })?;
+        let shim_header = shim_inc_dir.join("cuda_runtime.h");
+        fs::write(&shim_header, "#include \"common/clang_nvptx_shim.cuh\"\n").map_err(|source| {
+            NvccBuildError::Io {
+                path: shim_header,
+                source,
+            }
+        })?;
+    }
+
     let mut inputs = Vec::with_capacity(matrix.len());
     for spec in &matrix {
         let src_path = cuda_dir.join(spec.source_file);
         let out_file = scratch_dir.join(format!("{}.{}", spec.artifact_id, spec.format.file_ext()));
 
         let mut cmd = Command::new(&compiler);
-        cmd.arg(spec.format.nvcc_flag())
-            .arg(format!("-arch={}", spec.arch))
-            .arg("-O3")
-            .arg("-lineinfo")
-            .arg("-std=c++17")
-            .arg("-I")
-            .arg(&cuda_dir);
+        if opts.clang_ptx {
+            let clang_arch = clang_ptx_arch_flag(spec.arch);
+            cmd.arg("-x")
+                .arg("cuda")
+                .arg("--cuda-device-only")
+                .arg(format!("--cuda-gpu-arch={clang_arch}"))
+                .arg("-S")
+                .arg("-O3")
+                .arg("-std=c++17")
+                .arg("-nocudalib")
+                .arg("-nocudainc")
+                .arg("-I")
+                .arg(&shim_inc_dir)
+                .arg("-I")
+                .arg(&cuda_dir);
+        } else {
+            cmd.arg(spec.format.nvcc_flag())
+                .arg(format!("-arch={}", spec.arch))
+                .arg("-O3")
+                .arg("-lineinfo")
+                .arg("-std=c++17")
+                .arg("-I")
+                .arg(&cuda_dir);
+        }
 
         for def in spec.extra_defines {
             cmd.arg(def);
@@ -781,6 +871,7 @@ mod tests {
                 output_path: root.join("target/prlkb/tominer-cuda.prlkb"),
                 keep_intermediates: false,
                 dry_run: true,
+                clang_ptx: false,
             },
         )
         .unwrap();
