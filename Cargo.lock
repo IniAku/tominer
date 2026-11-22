@@ -1593,6 +1593,7 @@ dependencies = [
  "arc-swap",
  "bincode",
  "clap",
+ "hex",
  "http",
  "http-body-util",
  "hyper",

@@ -32,7 +32,8 @@ pub fn discover_devices(disable_amd: bool, disable_nvidia: bool) -> Vec<DeviceDe
     if let Ok(inv) = tominer_hal::GpuInventory::discover(disable_nvidia, disable_amd) {
         if !inv.gpus.is_empty() {
             #[cfg(target_os = "windows")]
-            let nvml_available = !disable_nvidia && tominer_hwmon::NvmlBackend::try_open().is_some();
+            let nvml_available =
+                !disable_nvidia && tominer_hwmon::nvml::NvmlBackend::try_open().is_some();
 
             return inv
                 .gpus
