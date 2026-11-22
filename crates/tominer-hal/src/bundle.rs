@@ -77,6 +77,21 @@ pub struct BundleEntry {
     pub symbols: Vec<String>,
 }
 
+impl BundleEntry {
+    /// Selects the primary NoisyGEMM slice entry-point symbol advertised in this artifact.
+    ///
+    /// Skips graph conditional control helpers (`prl_gemm_cond_control`) and falls back to the
+    /// first listed symbol or caller-supplied default.
+    pub fn primary_gemm_symbol(&self, fallback: &str) -> String {
+        self.symbols
+            .iter()
+            .find(|s| s.starts_with("prl_gemm_") && s.as_str() != "prl_gemm_cond_control")
+            .or_else(|| self.symbols.first())
+            .cloned()
+            .unwrap_or_else(|| fallback.to_string())
+    }
+}
+
 /// Canonical JSON manifest stored between the payload region and the 48-byte footer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BundleManifest {

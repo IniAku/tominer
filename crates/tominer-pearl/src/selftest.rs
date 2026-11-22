@@ -511,7 +511,7 @@ fn craft_dual_hit_target(
     }
 }
 
-/// Launches `prl_gemm_rdna2_dot4_slice` on `active_stream` and reads back all recorded `HitRecord`s.
+/// Launches the loaded lane's NoisyGEMM slice kernel on `active_stream` and reads back all recorded `HitRecord`s.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_gemm_slice_and_collect_hits(
     dev: &dyn GpuDevice,
@@ -527,7 +527,7 @@ pub fn launch_gemm_slice_and_collect_hits(
     cancel_epoch_device_ptr: u64,
     expected_epoch: u32,
 ) -> Result<Vec<HitRecord>, HalError> {
-    let func = dev.get_function(lane.gemm_module(), "prl_gemm_rdna2_dot4_slice")?;
+    let func = dev.get_function(lane.gemm_module(), lane.gemm_symbol())?;
 
     let target_buf = dev.alloc_device(32, 64)?;
     let hit_ring_bytes = (SELFTEST_HIT_RING_CAP as usize) * std::mem::size_of::<HitRecord>();
@@ -594,7 +594,7 @@ pub fn launch_gemm_slice_and_collect_hits(
             block: [256, 1, 1],
         };
 
-        // SAFETY: `args` matches the exact 22-parameter ABI signature of `prl_gemm_rdna2_dot4_slice`.
+        // SAFETY: `args` matches the lane GEMM slice kernel exact 22-parameter ABI signature.
         unsafe {
             dev.launch_kernel(func, dims, 0, active_stream, &mut args)?;
         }
@@ -657,7 +657,7 @@ fn run_cancel_epoch_probe(
     let hit_count_buf = dev.alloc_device(4, 64)?;
 
     let res = (|| -> Result<u64, SelfTestError> {
-        let func = dev.get_function(lane.gemm_module(), "prl_gemm_rdna2_dot4_slice")?;
+        let func = dev.get_function(lane.gemm_module(), lane.gemm_symbol())?;
         dev.memcpy_htod_async(target_buf, &[0u8; 32], active_stream)?;
         dev.memcpy_htod_async(hit_count_buf, &0u32.to_le_bytes(), active_stream)?;
 
@@ -719,7 +719,7 @@ fn run_cancel_epoch_probe(
         };
 
         let start = Instant::now();
-        // SAFETY: `args` matches `prl_gemm_rdna2_dot4_slice` exact ABI signature.
+        // SAFETY: `args` matches the lane GEMM slice kernel exact ABI signature.
         unsafe {
             dev.launch_kernel(func, dims, 0, active_stream, &mut args)?;
         }

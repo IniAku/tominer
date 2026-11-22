@@ -634,6 +634,7 @@ impl GpuDevice for MockDevice {
 
         Ok(Box::new(MockLane {
             artifact_id: gemm_entry.artifact_id.clone(),
+            gemm_symbol: gemm_entry.primary_gemm_symbol("prl_gemm_rdna2_dot4_slice"),
             profile: if used_fallback && self.identity.vendor == Vendor::Amd {
                 LaneProfile::GenericIsaFallback
             } else {
@@ -654,6 +655,7 @@ impl GpuDevice for MockDevice {
 /// Mock `CompiledLane` returned by `MockDevice::load_lane`.
 pub struct MockLane {
     artifact_id: String,
+    gemm_symbol: String,
     profile: LaneProfile,
     requires_extended_selftest: bool,
     jobprep_mod: ModuleHandle,
@@ -664,6 +666,10 @@ pub struct MockLane {
 impl CompiledLane for MockLane {
     fn artifact_id(&self) -> &str {
         &self.artifact_id
+    }
+
+    fn gemm_symbol(&self) -> &str {
+        &self.gemm_symbol
     }
 
     fn profile(&self) -> LaneProfile {

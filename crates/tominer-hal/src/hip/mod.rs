@@ -1066,13 +1066,14 @@ impl GpuDevice for HipDevice {
         // Step 1: Try exact-SKU HSACO via `hipModuleLoadData`.
         // Step 2: If exact-SKU is missing or `hipModuleLoadData` rejects it, fall back cleanly
         //         to `amd-gfx10-3-generic-gemm-dot4-v1` (zero `HSA_OVERRIDE_GFX_VERSION` needed).
-        let (artifact_id, gemm_mod, profile, extended_selftest) =
+        let (artifact_id, gemm_symbol, gemm_mod, profile, extended_selftest) =
             if let Some((entry, bytes)) = bundle.find_by_id(&route.artifact_id) {
                 let verified = bundle.payload_for(entry)?;
                 debug_assert_eq!(verified.len(), bytes.len());
                 match self.load_module_tracked(verified) {
                     Ok(m) => (
                         entry.artifact_id.clone(),
+                        entry.primary_gemm_symbol("prl_gemm_rdna2_dot4_slice"),
                         m,
                         route.profile,
                         route.requires_extended_selftest,
@@ -1104,6 +1105,7 @@ impl GpuDevice for HipDevice {
                             );
                             (
                                 fb_entry.artifact_id.clone(),
+                                fb_entry.primary_gemm_symbol("prl_gemm_rdna2_dot4_slice"),
                                 m,
                                 LaneProfile::GenericIsaFallback,
                                 true,
@@ -1131,6 +1133,7 @@ impl GpuDevice for HipDevice {
                 );
                 (
                     fb_entry.artifact_id.clone(),
+                    fb_entry.primary_gemm_symbol("prl_gemm_rdna2_dot4_slice"),
                     m,
                     LaneProfile::GenericIsaFallback,
                     true,
@@ -1164,6 +1167,7 @@ impl GpuDevice for HipDevice {
             api: Arc::clone(&self.api),
             ordinal: self.ordinal,
             artifact_id,
+            gemm_symbol,
             profile,
             requires_extended_selftest: extended_selftest,
             jobprep_mod,
@@ -1182,6 +1186,7 @@ pub struct HipLane {
     api: Arc<HipApi>,
     ordinal: c_int,
     artifact_id: String,
+    gemm_symbol: String,
     profile: LaneProfile,
     requires_extended_selftest: bool,
     jobprep_mod: ModuleHandle,
@@ -1192,6 +1197,10 @@ pub struct HipLane {
 impl CompiledLane for HipLane {
     fn artifact_id(&self) -> &str {
         &self.artifact_id
+    }
+
+    fn gemm_symbol(&self) -> &str {
+        &self.gemm_symbol
     }
 
     fn profile(&self) -> LaneProfile {

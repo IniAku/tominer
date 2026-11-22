@@ -1291,10 +1291,11 @@ impl GpuDevice for CudaDevice {
         let resolved = resolve_cuda_lane(&self.identity, bundle, clock, override_profile)?;
         let is_ptx = resolved.entry.format == BundleFormat::PtxText;
 
-        let (artifact_id, gemm_mod, profile, requires_extended_selftest) =
+        let (artifact_id, gemm_symbol, gemm_mod, profile, requires_extended_selftest) =
             match self.load_module_with_format(resolved.payload, is_ptx) {
                 Ok(m) => (
                     resolved.entry.artifact_id.clone(),
+                    resolved.entry.primary_gemm_symbol("prl_gemm_ptx_tile"),
                     m,
                     resolved.profile,
                     resolved.requires_extended_selftest,
@@ -1317,6 +1318,7 @@ impl GpuDevice for CudaDevice {
                     let m = self.load_module_with_format(ptx_resolved.payload, true)?;
                     (
                         ptx_resolved.entry.artifact_id.clone(),
+                        ptx_resolved.entry.primary_gemm_symbol("prl_gemm_ptx_tile"),
                         m,
                         LaneProfile::VerifiedPtxFallback,
                         true,
@@ -1380,6 +1382,7 @@ impl GpuDevice for CudaDevice {
             l2_cache_bytes: self.identity.l2_cache_bytes as usize,
             max_l2_persist_bytes: self.identity.max_l2_persist_bytes as usize,
             artifact_id,
+            gemm_symbol,
             profile,
             requires_extended_selftest,
             jobprep_mod,
@@ -1400,6 +1403,7 @@ pub struct CudaLane {
     l2_cache_bytes: usize,
     max_l2_persist_bytes: usize,
     artifact_id: String,
+    gemm_symbol: String,
     profile: LaneProfile,
     requires_extended_selftest: bool,
     jobprep_mod: ModuleHandle,
@@ -1414,6 +1418,10 @@ unsafe impl Send for CudaLane {}
 impl CompiledLane for CudaLane {
     fn artifact_id(&self) -> &str {
         &self.artifact_id
+    }
+
+    fn gemm_symbol(&self) -> &str {
+        &self.gemm_symbol
     }
 
     fn profile(&self) -> LaneProfile {

@@ -115,6 +115,7 @@ pub trait GpuDevice: Send {
 /// 3. Authenticated, architecture-routed GPU kernel bundle loaded into a GPU context.
 pub trait CompiledLane: Send {
     fn artifact_id(&self) -> &str;
+    fn gemm_symbol(&self) -> &str;
     fn profile(&self) -> LaneProfile;
     fn requires_extended_selftest(&self) -> bool;
     fn jobprep_module(&self) -> ModuleHandle;
