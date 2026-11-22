@@ -565,4 +565,64 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, BundleError::InvalidCodeObject { .. }));
     }
+
+    #[test]
+    fn round_trip_cubin_and_ptx_bundle_sets_has_ptx_flag() {
+        let mut cubin = vec![0u8; 80];
+        cubin[0..4].copy_from_slice(b"\x7fELF");
+        cubin[4] = 2; // ELFCLASS64
+        cubin[5] = 1; // ELFDATA2LSB
+        cubin[18..20].copy_from_slice(&ELF_MACHINE_CUDA.to_le_bytes());
+
+        let ptx = b".version 8.4\n.target sm_89\n.visible .entry prl_gemm_ptx_tile() { ret; }\n\0"
+            .to_vec();
+
+        let inputs = vec![
+            BundleInput {
+                artifact_id: "nvidia-sm89-gemm-mem405-v1".to_string(),
+                vendor: "nvidia".to_string(),
+                arch: "sm_89".to_string(),
+                role: "noisygemm".to_string(),
+                profile: "mem405".to_string(),
+                format: "cubin_elf".to_string(),
+                elf_machine: Some(ELF_MACHINE_CUDA),
+                min_driver: "550.54".to_string(),
+                symbols: vec![
+                    "prl_gemm_sm89_tile".to_string(),
+                    "prl_gemm_cond_control".to_string(),
+                ],
+                payload: cubin,
+            },
+            BundleInput {
+                artifact_id: "nvidia-compute_89-gemm-ptx-v1".to_string(),
+                vendor: "nvidia".to_string(),
+                arch: "compute_89".to_string(),
+                role: "noisygemm".to_string(),
+                profile: "verified_ptx".to_string(),
+                format: "ptx_text".to_string(),
+                elf_machine: None,
+                min_driver: "550.54".to_string(),
+                symbols: vec!["prl_gemm_ptx_tile".to_string()],
+                payload: ptx,
+            },
+        ];
+
+        let bundle = build_prlkb("cuda-test-1", inputs, true).unwrap();
+        let verified = verify_prlkb(&bundle).unwrap();
+        assert_eq!(verified.manifest.entries.len(), 2);
+        assert_eq!(verified.flags, FLAG_REPRODUCIBLE_BUILD | FLAG_HAS_PTX);
+        assert_eq!(
+            verified.manifest.entries[0].artifact_id,
+            "nvidia-compute_89-gemm-ptx-v1"
+        );
+        assert_eq!(verified.manifest.entries[0].elf_machine, None);
+        assert_eq!(
+            verified.manifest.entries[1].artifact_id,
+            "nvidia-sm89-gemm-mem405-v1"
+        );
+        assert_eq!(
+            verified.manifest.entries[1].elf_machine,
+            Some(ELF_MACHINE_CUDA)
+        );
+    }
 }

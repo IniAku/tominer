@@ -32,42 +32,42 @@ pub const ALL_AMD_EXTRA_TARGETS: &[&str] = &[
     "gfx1201",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GemmFlavor {
+    None,
+    Rdna2Dot4,
+    Rdna34Wmma,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct KernelSpec {
     source_file: &'static str,
     id_suffix: &'static str,
     role: &'static str,
-    wave32_dot4: bool,
+    gemm_flavor: GemmFlavor,
     symbols: &'static [&'static str],
 }
 
-const HIP_KERNELS: &[KernelSpec] = &[
+const COMMON_HIP_KERNELS: &[KernelSpec] = &[
     KernelSpec {
         source_file: "challenge_blake3.hip",
         id_suffix: "challenge-v1",
         role: "challenge",
-        wave32_dot4: false,
+        gemm_flavor: GemmFlavor::None,
         symbols: &["prl_challenge_blake3_search"],
     },
     KernelSpec {
         source_file: "clock_probe.hip",
         id_suffix: "clockprobe-v1",
         role: "clock_probe",
-        wave32_dot4: false,
+        gemm_flavor: GemmFlavor::None,
         symbols: &["prl_clock_probe"],
-    },
-    KernelSpec {
-        source_file: "gemm_rdna2_dot4.hip",
-        id_suffix: "gemm-dot4-v1",
-        role: "noisygemm",
-        wave32_dot4: true,
-        symbols: &["prl_gemm_rdna2_dot4_slice"],
     },
     KernelSpec {
         source_file: "jobprep.hip",
         id_suffix: "jobprep-v1",
         role: "jobprep",
-        wave32_dot4: false,
+        gemm_flavor: GemmFlavor::None,
         symbols: &[
             "prl_jobprep_expand_b_and_leaves",
             "prl_jobprep_gen_a_leaves",
@@ -80,10 +80,45 @@ const HIP_KERNELS: &[KernelSpec] = &[
         source_file: "vram_check.hip",
         id_suffix: "vramcheck-v1",
         role: "vram_check",
-        wave32_dot4: false,
+        gemm_flavor: GemmFlavor::None,
         symbols: &["prl_vram_check_verify", "prl_vram_check_write"],
     },
 ];
+
+const RDNA2_GEMM_KERNEL: KernelSpec = KernelSpec {
+    source_file: "gemm_rdna2_dot4.hip",
+    id_suffix: "gemm-dot4-v1",
+    role: "noisygemm",
+    gemm_flavor: GemmFlavor::Rdna2Dot4,
+    symbols: &["prl_gemm_rdna2_dot4_slice"],
+};
+
+const RDNA34_GEMM_KERNEL: KernelSpec = KernelSpec {
+    source_file: "gemm_rdna34_wmma.hip",
+    id_suffix: "gemm-wmma-v1",
+    role: "noisygemm",
+    gemm_flavor: GemmFlavor::Rdna34Wmma,
+    symbols: &["prl_gemm_rdna34_wmma_slice"],
+};
+
+pub fn is_rdna34_target(arch: &str) -> bool {
+    arch.starts_with("gfx11") || arch.starts_with("gfx12")
+}
+
+fn kernels_for_arch(arch: &str) -> [KernelSpec; 5] {
+    let gemm = if is_rdna34_target(arch) {
+        RDNA34_GEMM_KERNEL
+    } else {
+        RDNA2_GEMM_KERNEL
+    };
+    [
+        COMMON_HIP_KERNELS[0],
+        COMMON_HIP_KERNELS[1],
+        gemm,
+        COMMON_HIP_KERNELS[2],
+        COMMON_HIP_KERNELS[3],
+    ]
+}
 
 #[derive(Debug, Error)]
 pub enum HipBuildError {
@@ -297,7 +332,7 @@ pub fn build_hip_bundle(
     })?;
 
     let prefix_map = format!("-fdebug-prefix-map={}=.", workspace_root.display());
-    let mut inputs = Vec::with_capacity(opts.targets.len() * HIP_KERNELS.len());
+    let mut inputs = Vec::with_capacity(opts.targets.len() * 5);
 
     for arch in &opts.targets {
         let profile = if arch == "gfx10-3-generic" {
@@ -306,7 +341,7 @@ pub fn build_hip_bundle(
             "standard"
         };
 
-        for spec in HIP_KERNELS {
+        for spec in kernels_for_arch(arch) {
             let artifact_id = format!("amd-{arch}-{}", spec.id_suffix);
             let src_path = hip_dir.join(spec.source_file);
             let out_hsaco = scratch_dir.join(format!("{artifact_id}.hsaco"));
@@ -323,8 +358,14 @@ pub fn build_hip_bundle(
                 .arg("-I")
                 .arg(&hip_dir);
 
-            if spec.wave32_dot4 {
-                cmd.arg("-mno-wavefrontsize64").arg("-DPRL_RDNA2_DOT4=1");
+            match spec.gemm_flavor {
+                GemmFlavor::Rdna2Dot4 => {
+                    cmd.arg("-mno-wavefrontsize64").arg("-DPRL_RDNA2_DOT4=1");
+                }
+                GemmFlavor::Rdna34Wmma => {
+                    cmd.arg("-mno-wavefrontsize64").arg("-DPRL_RDNA_WMMA=1");
+                }
+                GemmFlavor::None => {}
             }
 
             cmd.arg("-o").arg(&out_hsaco).arg(&src_path);
@@ -427,5 +468,25 @@ mod tests {
         assert_eq!(all.len(), 10);
         assert!(all.contains(&"gfx1100".to_string()));
         assert!(all.contains(&"gfx1201".to_string()));
+    }
+
+    #[test]
+    fn rdna2_uses_dot4_and_rdna34_uses_wmma() {
+        for arch in DEFAULT_RDNA2_TARGETS {
+            assert!(!is_rdna34_target(arch));
+            let specs = kernels_for_arch(arch);
+            let gemm = specs.iter().find(|s| s.role == "noisygemm").unwrap();
+            assert_eq!(gemm.id_suffix, "gemm-dot4-v1");
+            assert_eq!(gemm.source_file, "gemm_rdna2_dot4.hip");
+            assert_eq!(gemm.symbols, &["prl_gemm_rdna2_dot4_slice"]);
+        }
+        for arch in ALL_AMD_EXTRA_TARGETS {
+            assert!(is_rdna34_target(arch));
+            let specs = kernels_for_arch(arch);
+            let gemm = specs.iter().find(|s| s.role == "noisygemm").unwrap();
+            assert_eq!(gemm.id_suffix, "gemm-wmma-v1");
+            assert_eq!(gemm.source_file, "gemm_rdna34_wmma.hip");
+            assert_eq!(gemm.symbols, &["prl_gemm_rdna34_wmma_slice"]);
+        }
     }
 }

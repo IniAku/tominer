@@ -2,6 +2,7 @@
 
 mod bundle_prlkb;
 mod hipcc;
+mod nvcc;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use thiserror::Error;
 
 use crate::bundle_prlkb::{verify_prlkb, BundleError};
 use crate::hipcc::{build_hip_bundle, resolve_targets, HipBuildError, HipBuildOptions};
+use crate::nvcc::{build_cuda_bundle, NvccBuildError, NvccBuildOptions};
 
 const FORBIDDEN_CORE_DEPS: &[&str] = &[
     "tokio",
@@ -61,17 +63,18 @@ enum XtaskError {
     #[error("HIP kernel build failed: {0}")]
     HipBuild(#[from] HipBuildError),
 
+    #[error("CUDA kernel build failed: {0}")]
+    NvccBuild(#[from] NvccBuildError),
+
     #[error("bundle verification failed: {0}")]
     Bundle(#[from] BundleError),
-
-    #[error("unsupported vendor request: {0}")]
-    UnsupportedVendor(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum KernelVendor {
     Amd,
-    Nvidia,
+    #[value(alias = "nvidia")]
+    Cuda,
     All,
 }
 
@@ -94,23 +97,26 @@ enum Commands {
         json: bool,
     },
 
-    /// Offline CUDA (`nvcc`) and HIP (`amdclang++`) kernel compilation matrix (Milestone M1).
+    /// Offline CUDA (`nvcc`) and HIP (`amdclang++`) kernel compilation matrix (Milestone M1/M2).
     BuildKernels {
-        /// GPU vendor kernel suite to compile (`amd`, `nvidia`, or `all`).
+        /// GPU vendor kernel suite to compile (`cuda`, `amd`, or `all`; `nvidia` accepted as alias for `cuda`).
         #[arg(long, value_enum, default_value_t = KernelVendor::Amd)]
         vendor: KernelVendor,
-        /// Comma-separated target list (e.g. `gfx1030,gfx1031,gfx1032,gfx10-3-generic`).
+        /// Comma-separated target list (e.g. `gfx1030,gfx1031` or `sm_89,compute_89`).
         #[arg(long, value_delimiter = ',')]
         targets: Option<Vec<String>>,
         /// Include RDNA3 (`gfx1100..1103`) and RDNA4 (`gfx1200..1201`) in addition to RDNA2.
         #[arg(long)]
         all_amd: bool,
-        /// Output `.prlkb` bundle path (defaults to `target/prlkb/tominer-hip.prlkb`).
+        /// Output `.prlkb` bundle path (defaults to `target/prlkb/tominer-{hip,cuda}.prlkb`).
         #[arg(long)]
         output: Option<PathBuf>,
-        /// Keep intermediate `.hsaco` object files under `target/prlkb/hsaco-obj/`.
+        /// Keep intermediate `.hsaco`/`.cubin`/`.ptx` object files under `target/prlkb/`.
         #[arg(long)]
         keep_intermediates: bool,
+        /// Validate source files and print planned CUDA build matrix without invoking `nvcc`.
+        #[arg(long)]
+        dry_run: bool,
         /// Emit machine-readable JSON summary to stdout.
         #[arg(long)]
         json: bool,
@@ -185,8 +191,17 @@ fn main() {
             all_amd,
             output,
             keep_intermediates,
+            dry_run,
             json,
-        } => run_build_kernels(vendor, targets, all_amd, output, keep_intermediates, json),
+        } => run_build_kernels(
+            vendor,
+            targets,
+            all_amd,
+            output,
+            keep_intermediates,
+            dry_run,
+            json,
+        ),
         Commands::Bundle {
             verify,
             vendor,
@@ -198,7 +213,7 @@ fn main() {
             if let Some(path) = verify {
                 run_verify_bundle(&path, json)
             } else {
-                run_build_kernels(vendor, targets, all_amd, output, false, json)
+                run_build_kernels(vendor, targets, all_amd, output, false, false, json)
             }
         }
         Commands::VerifyRelease => {
@@ -232,57 +247,135 @@ fn run_build_kernels(
     all_amd: bool,
     output: Option<PathBuf>,
     keep_intermediates: bool,
+    dry_run: bool,
     json_output: bool,
 ) -> Result<(), XtaskError> {
     let root = find_workspace_root()?;
     match vendor {
         KernelVendor::Amd => {
-            let resolved_targets = resolve_targets(targets.as_deref(), all_amd);
-            let output_path =
-                output.unwrap_or_else(|| root.join("target/prlkb/tominer-hip.prlkb"));
-            let opts = HipBuildOptions {
-                targets: resolved_targets,
-                output_path,
-                keep_intermediates,
-            };
-            let report = build_hip_bundle(&root, &opts)?;
-            if json_output {
-                let payload = BuildKernelsJsonReport {
-                    status: "ok",
-                    vendor: "amd",
-                    output_path: report.output_path.display().to_string(),
-                    build_id: report.build_id,
-                    compiler_version: report.compiler_version,
-                    targets: report.targets,
-                    entry_count: report.entry_count,
-                    total_bytes: report.total_bytes,
-                    bundle_sha256: report.bundle_sha256,
-                };
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&payload).unwrap_or_default()
-                );
-            } else {
-                println!(
-                    "built AMD HIP bundle '{}' ({} entries, {} bytes, sha256={})",
-                    report.output_path.display(),
-                    report.entry_count,
-                    report.total_bytes,
-                    report.bundle_sha256
-                );
-                println!("  build_id: {}", report.build_id);
-                println!("  compiler: {}", report.compiler_version);
-                println!("  targets:  {}", report.targets.join(", "));
-            }
+            run_build_amd(&root, targets.as_deref(), all_amd, output, keep_intermediates, json_output)
+        }
+        KernelVendor::Cuda => {
+            run_build_cuda(&root, targets, output, keep_intermediates, dry_run, json_output)
+        }
+        KernelVendor::All => {
+            run_build_amd(&root, None, all_amd, None, keep_intermediates, json_output)?;
+            run_build_cuda(&root, None, None, keep_intermediates, dry_run, json_output)?;
             Ok(())
         }
-        KernelVendor::Nvidia => Err(XtaskError::UnsupportedVendor(
-            "NVIDIA offline CUDA/PTX kernel matrix is scheduled for Milestone M2 (use `--vendor amd` for M1)".to_string(),
-        )),
-        KernelVendor::All => Err(XtaskError::UnsupportedVendor(
-            "`--vendor all` requires NVIDIA CUDA kernels (scheduled for Milestone M2); use `--vendor amd` for M1".to_string(),
-        )),
     }
+}
+
+fn run_build_amd(
+    root: &Path,
+    targets: Option<&[String]>,
+    all_amd: bool,
+    output: Option<PathBuf>,
+    keep_intermediates: bool,
+    json_output: bool,
+) -> Result<(), XtaskError> {
+    let resolved_targets = resolve_targets(targets, all_amd);
+    let output_path = output.unwrap_or_else(|| root.join("target/prlkb/tominer-hip.prlkb"));
+    let opts = HipBuildOptions {
+        targets: resolved_targets,
+        output_path,
+        keep_intermediates,
+    };
+    let report = build_hip_bundle(root, &opts)?;
+    if json_output {
+        let payload = BuildKernelsJsonReport {
+            status: "ok",
+            vendor: "amd",
+            output_path: report.output_path.display().to_string(),
+            build_id: report.build_id,
+            compiler_version: report.compiler_version,
+            targets: report.targets,
+            entry_count: report.entry_count,
+            total_bytes: report.total_bytes,
+            bundle_sha256: report.bundle_sha256,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+    } else {
+        println!(
+            "built AMD HIP bundle '{}' ({} entries, {} bytes, sha256={})",
+            report.output_path.display(),
+            report.entry_count,
+            report.total_bytes,
+            report.bundle_sha256
+        );
+        println!("  build_id: {}", report.build_id);
+        println!("  compiler: {}", report.compiler_version);
+        println!("  targets:  {}", report.targets.join(", "));
+    }
+    Ok(())
+}
+
+fn run_build_cuda(
+    root: &Path,
+    targets: Option<Vec<String>>,
+    output: Option<PathBuf>,
+    keep_intermediates: bool,
+    dry_run: bool,
+    json_output: bool,
+) -> Result<(), XtaskError> {
+    let output_path = output.unwrap_or_else(|| root.join("target/prlkb/tominer-cuda.prlkb"));
+    let opts = NvccBuildOptions {
+        targets,
+        output_path,
+        keep_intermediates,
+        dry_run,
+    };
+    let report = build_cuda_bundle(root, &opts)?;
+    if json_output {
+        let payload = BuildKernelsJsonReport {
+            status: if report.dry_run { "dry_run" } else { "ok" },
+            vendor: "cuda",
+            output_path: report.output_path.display().to_string(),
+            build_id: report.build_id,
+            compiler_version: report.compiler_version,
+            targets: report.targets,
+            entry_count: report.entry_count,
+            total_bytes: report.total_bytes,
+            bundle_sha256: report.bundle_sha256,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+    } else if report.dry_run {
+        println!(
+            "CUDA dry-run matrix validated: {} planned entries -> '{}'",
+            report.entry_count,
+            report.output_path.display()
+        );
+        println!("  build_id: {}", report.build_id);
+        println!("  targets:  {}", report.targets.join(", "));
+        for spec in &report.planned_artifacts {
+            println!(
+                "  - {:34} ({:10} {:9} {:12}) <- {}",
+                spec.artifact_id,
+                spec.arch,
+                spec.format.as_manifest_str(),
+                spec.profile,
+                spec.source_file
+            );
+        }
+    } else {
+        println!(
+            "built NVIDIA CUDA bundle '{}' ({} entries, {} bytes, sha256={})",
+            report.output_path.display(),
+            report.entry_count,
+            report.total_bytes,
+            report.bundle_sha256
+        );
+        println!("  build_id: {}", report.build_id);
+        println!("  compiler: {}", report.compiler_version);
+        println!("  targets:  {}", report.targets.join(", "));
+    }
+    Ok(())
 }
 
 fn run_verify_bundle(path: &Path, json_output: bool) -> Result<(), XtaskError> {
