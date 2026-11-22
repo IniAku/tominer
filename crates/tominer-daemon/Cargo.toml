@@ -1,0 +1,40 @@
+[package]
+name = "tominer-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tominer"
+path = "src/main.rs"
+
+[features]
+default = []
+test-harness = ["tominer-stratum/test-harness"]
+
+[dependencies]
+tominer-api.workspace = true
+tominer-core.workspace = true
+tominer-stratum.workspace = true
+
+arc-swap.workspace = true
+bincode.workspace = true
+clap.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rcgen.workspace = true
+tempfile.workspace = true
