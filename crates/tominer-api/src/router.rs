@@ -22,7 +22,7 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
     let protected_routes = Router::new()
         .route("/summary", get(routes::summary::summary))
         .route("/metrics", get(routes::metrics::metrics))
-        .route("/stats", get(routes::summary::stats_html))
+        .route("/stats", get(routes::stats::stats_html))
         .route(
             "/config",
             get(routes::config::get_config).put(routes::config::put_config),
@@ -35,6 +35,20 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
         .route("/control/pause", post(routes::control::pause_gpus))
         .route("/control/resume", post(routes::control::resume_gpus))
         .route("/control/pool", post(routes::control::switch_pool))
+        .route(
+            "/control/oc",
+            get(routes::oc::get_all_oc)
+                .put(routes::oc::put_all_oc)
+                .patch(routes::oc::patch_all_oc)
+                .delete(routes::oc::delete_all_oc),
+        )
+        .route(
+            "/control/oc/{gpu}",
+            get(routes::oc::get_gpu_oc)
+                .put(routes::oc::put_gpu_oc)
+                .patch(routes::oc::patch_gpu_oc)
+                .delete(routes::oc::delete_gpu_oc),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_api_key,

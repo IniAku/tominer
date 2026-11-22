@@ -16,7 +16,8 @@ use tokio::net::TcpListener;
 pub use router::build_router;
 pub use state::{
     ApiState, ControlBridge, ControlError, ControlStateResponse, DefaultControlBridge,
-    GpuPauseStatus, PoolSwitchAction, PoolSwitchRequest, PoolSwitchResponse, PAUSE_COOLDOWN_SECS,
+    GpuOcStatus, GpuPauseStatus, OcApplyResponse, OcFanSetting, OcMutationPayload, OcStateResponse,
+    PoolSwitchAction, PoolSwitchRequest, PoolSwitchResponse, PAUSE_COOLDOWN_SECS,
     POOL_SWITCH_COOLDOWN_SECS,
 };
 

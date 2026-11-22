@@ -4,6 +4,8 @@ pub mod config;
 pub mod control;
 pub mod health;
 pub mod metrics;
+pub mod oc;
+pub mod stats;
 pub mod summary;
 
 use std::convert::Infallible;

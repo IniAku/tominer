@@ -1,7 +1,8 @@
 //! Shared API state, control-plane bridge trait, and request/response DTOs.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -9,9 +10,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-use tominer_core::config::{ApiControlFlags, ResolvedConfig};
+use tominer_core::config::{ApiControlFlags, OverlayFanSetting, OverlayGpuOc, ResolvedConfig};
 use tominer_core::pause_mask::{bit_for_reason, reasons_from_bits, RigPauseTable, BIT_API};
-use tominer_core::types::{GpuLifecycleState, PauseReason, PciBusId, RigRuntimeSnapshot};
+use tominer_core::types::{
+    DeviceVendor, GpuLifecycleState, PauseReason, PciBusId, RigRuntimeSnapshot,
+};
 
 use crate::ratelimit::{CooldownLimiter, ReconfigLimiter};
 
@@ -62,6 +65,106 @@ pub struct ControlStateResponse {
     pub pool_count: usize,
 }
 
+/// Fan control setting accepted by `PUT`/`PATCH /control/oc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum OcFanSetting {
+    Fixed(u8),
+    Auto {
+        target_c: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_pct: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_pct: Option<u8>,
+    },
+}
+
+impl From<OcFanSetting> for OverlayFanSetting {
+    fn from(value: OcFanSetting) -> Self {
+        match value {
+            OcFanSetting::Fixed(pct) => Self::Fixed(pct),
+            OcFanSetting::Auto {
+                target_c,
+                min_pct,
+                max_pct,
+            } => Self::Auto {
+                target_c: Some(target_c),
+                min_pct,
+                max_pct,
+            },
+        }
+    }
+}
+
+/// Validated OC mutation payload accepted by `PUT`/`PATCH /control/oc` and `/control/oc/{gpu}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OcMutationPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lcore: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lmem: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vddc_offset: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fan: Option<OcFanSetting>,
+}
+
+impl OcMutationPayload {
+    /// Returns `true` when all optional fields are `None`.
+    pub fn is_empty(&self) -> bool {
+        self.core.is_none()
+            && self.lcore.is_none()
+            && self.mem.is_none()
+            && self.lmem.is_none()
+            && self.vddc_offset.is_none()
+            && self.power.is_none()
+            && self.fan.is_none()
+    }
+
+    /// Converts this payload into an [`OverlayGpuOc`] entry.
+    pub fn into_overlay(self) -> OverlayGpuOc {
+        OverlayGpuOc {
+            core: self.core,
+            lcore: self.lcore,
+            mem: self.mem,
+            lmem: self.lmem,
+            vddc_offset: self.vddc_offset,
+            power: self.power,
+            fan: self.fan.map(Into::into),
+        }
+    }
+}
+
+/// Per-GPU OC state returned by `GET /control/oc` and `GET /control/oc/{gpu}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuOcStatus {
+    pub id: u32,
+    pub pci_bus_id: PciBusId,
+    pub name: String,
+    pub vendor: DeviceVendor,
+    pub oc: OverlayGpuOc,
+}
+
+/// Response returned by `GET /control/oc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OcStateResponse {
+    pub gpus: Vec<GpuOcStatus>,
+}
+
+/// Response returned by `PUT`/`PATCH`/`DELETE /control/oc` and `/control/oc/{gpu}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OcApplyResponse {
+    pub applied: Vec<u32>,
+    pub skipped: Vec<u32>,
+}
+
 /// Errors returned by [`ControlBridge`] operations.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ControlError {
@@ -93,6 +196,33 @@ pub trait ControlBridge: Send + Sync {
 
     /// Signals the supervisor/worker runtime to drain and exit with code `73` (`EXIT_CONFIG_RELOAD`).
     fn trigger_config_reload_exit_73(&self);
+
+    /// Returns per-GPU live OC overrides (`None` targets all GPUs).
+    fn get_oc(&self, _gpu: Option<u32>) -> Result<Vec<GpuOcStatus>, ControlError> {
+        Err(ControlError::Internal(
+            "OC control is not supported by this bridge".to_string(),
+        ))
+    }
+
+    /// Applies (`merge = false` for `PUT`, `merge = true` for `PATCH`) live OC settings
+    /// to all GPUs (`None`) or a specific GPU ID (`Some`).
+    fn apply_oc(
+        &self,
+        _gpu: Option<u32>,
+        _payload: OcMutationPayload,
+        _merge: bool,
+    ) -> Result<OcApplyResponse, ControlError> {
+        Err(ControlError::Internal(
+            "OC control is not supported by this bridge".to_string(),
+        ))
+    }
+
+    /// Resets live OC settings for all GPUs (`None`) or a specific GPU ID (`Some`).
+    fn reset_oc(&self, _gpu: Option<u32>) -> Result<OcApplyResponse, ControlError> {
+        Err(ControlError::Internal(
+            "OC control is not supported by this bridge".to_string(),
+        ))
+    }
 }
 
 type PoolSwitchCallback = Arc<dyn Fn(PoolSwitchResponse) + Send + Sync>;
@@ -105,6 +235,7 @@ pub struct DefaultControlBridge {
     pause_table: Option<Arc<RigPauseTable>>,
     on_pool_switch: Option<PoolSwitchCallback>,
     on_reload_exit_73: Option<ReloadCallback>,
+    oc_overrides: StdMutex<BTreeMap<u32, OverlayGpuOc>>,
 }
 
 impl DefaultControlBridge {
@@ -115,6 +246,7 @@ impl DefaultControlBridge {
             pause_table: None,
             on_pool_switch: None,
             on_reload_exit_73: None,
+            oc_overrides: StdMutex::new(BTreeMap::new()),
         }
     }
 
@@ -320,6 +452,124 @@ impl ControlBridge for DefaultControlBridge {
         if let Some(ref cb) = self.on_reload_exit_73 {
             cb();
         }
+    }
+
+    fn get_oc(&self, gpu: Option<u32>) -> Result<Vec<GpuOcStatus>, ControlError> {
+        let snap = self.snapshot.load();
+        if let Some(id) = gpu {
+            if !snap.gpus.iter().any(|g| g.id == id) {
+                return Err(ControlError::UnknownGpu { id });
+            }
+        }
+        let guard = self
+            .oc_overrides
+            .lock()
+            .map_err(|_| ControlError::Internal("OC state lock poisoned".to_string()))?;
+
+        let statuses = snap
+            .gpus
+            .iter()
+            .filter(|g| gpu.is_none_or(|id| g.id == id))
+            .map(|g| GpuOcStatus {
+                id: g.id,
+                pci_bus_id: g.pci_bus_id.clone(),
+                name: g.name.clone(),
+                vendor: g.vendor,
+                oc: guard.get(&g.id).cloned().unwrap_or_default(),
+            })
+            .collect();
+        Ok(statuses)
+    }
+
+    fn apply_oc(
+        &self,
+        gpu: Option<u32>,
+        payload: OcMutationPayload,
+        merge: bool,
+    ) -> Result<OcApplyResponse, ControlError> {
+        let snap = self.snapshot.load();
+        if let Some(id) = gpu {
+            if !snap.gpus.iter().any(|g| g.id == id) {
+                return Err(ControlError::UnknownGpu { id });
+            }
+        }
+
+        let mut guard = self
+            .oc_overrides
+            .lock()
+            .map_err(|_| ControlError::Internal("OC state lock poisoned".to_string()))?;
+
+        let mut applied = Vec::new();
+        let incoming = payload.into_overlay();
+        for g in &snap.gpus {
+            if gpu.is_some_and(|id| g.id != id) {
+                continue;
+            }
+            if merge {
+                let entry = guard.entry(g.id).or_default();
+                merge_overlay_oc(entry, &incoming);
+            } else {
+                guard.insert(g.id, incoming.clone());
+            }
+            applied.push(g.id);
+        }
+
+        Ok(OcApplyResponse {
+            applied,
+            skipped: Vec::new(),
+        })
+    }
+
+    fn reset_oc(&self, gpu: Option<u32>) -> Result<OcApplyResponse, ControlError> {
+        let snap = self.snapshot.load();
+        if let Some(id) = gpu {
+            if !snap.gpus.iter().any(|g| g.id == id) {
+                return Err(ControlError::UnknownGpu { id });
+            }
+        }
+
+        let mut guard = self
+            .oc_overrides
+            .lock()
+            .map_err(|_| ControlError::Internal("OC state lock poisoned".to_string()))?;
+
+        let mut applied = Vec::new();
+        for g in &snap.gpus {
+            if gpu.is_some_and(|id| g.id != id) {
+                continue;
+            }
+            guard.remove(&g.id);
+            applied.push(g.id);
+        }
+
+        Ok(OcApplyResponse {
+            applied,
+            skipped: Vec::new(),
+        })
+    }
+}
+
+fn merge_overlay_oc(dst: &mut OverlayGpuOc, src: &OverlayGpuOc) {
+    if src.core.is_some() {
+        dst.core = src.core;
+    }
+    if src.lcore.is_some() {
+        dst.lcore = src.lcore;
+    }
+    if src.mem.is_some() {
+        dst.mem = src.mem;
+    }
+    if src.lmem.is_some() {
+        dst.lmem = src.lmem;
+    }
+    if src.vddc_offset.is_some() {
+        dst.vddc_offset = src.vddc_offset;
+    }
+    if src.power.is_some() {
+        dst.power = src.power.clone();
+    }
+    if src.fan.is_some() {
+        dst.fan = src.fan.clone();
     }
 }
 
