@@ -75,8 +75,8 @@ pub fn run_self_test(args: &SelfTestArgs) -> i32 {
         None,
     ) {
         Ok(t) => t,
-        Err(code) => {
-            eprintln!("error: kernel bundle verification failed (exit {code})");
+        Err((code, detail)) => {
+            eprintln!("error: kernel bundle verification failed (exit {code}): {detail}");
             return EXIT_ERROR;
         }
     };

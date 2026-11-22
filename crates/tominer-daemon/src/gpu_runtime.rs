@@ -117,7 +117,7 @@ pub fn discover_compute_targets(
     disable_nvidia: bool,
     cli_bundle: Option<&Path>,
     assigned_pci: Option<&str>,
-) -> Result<Vec<GpuComputeTarget>, i32> {
+) -> Result<Vec<GpuComputeTarget>, (i32, String)> {
     let explicit_override = cli_bundle.map(Path::to_path_buf).or_else(|| {
         std::env::var(ENV_KERNEL_BUNDLE)
             .ok()
@@ -131,7 +131,7 @@ pub fn discover_compute_targets(
             Ok(b) => Some(Arc::new(b)),
             Err(err) => {
                 error!(path = %path.display(), error = %err, "failed to verify .prlkb kernel bundle");
-                return Err(EXIT_ALL_GPUS_RETIRED);
+                return Err((EXIT_ALL_GPUS_RETIRED, format!("{}: {err}", path.display())));
             }
         }
     } else {
@@ -170,7 +170,7 @@ fn collect_vendor_targets<F>(
     explicit_bundle: Option<&Arc<VerifiedBundle>>,
     assigned_pci: Option<&str>,
     out: &mut Vec<GpuComputeTarget>,
-) -> Result<(), i32>
+) -> Result<(), (i32, String)>
 where
     F: FnOnce() -> Result<Arc<dyn ComputeBackend>, tominer_hal::HalError>,
 {
@@ -227,12 +227,12 @@ where
     Ok(())
 }
 
-fn load_verified_bundle(path: &Path) -> Result<Arc<VerifiedBundle>, i32> {
+fn load_verified_bundle(path: &Path) -> Result<Arc<VerifiedBundle>, (i32, String)> {
     match VerifiedBundle::from_file(path) {
         Ok(b) => Ok(Arc::new(b)),
         Err(err) => {
             error!(path = %path.display(), error = %err, "failed to verify .prlkb kernel bundle");
-            Err(EXIT_ALL_GPUS_RETIRED)
+            Err((EXIT_ALL_GPUS_RETIRED, format!("{}: {err}", path.display())))
         }
     }
 }
@@ -261,7 +261,7 @@ where
         assigned_pci,
     ) {
         Ok(t) => t,
-        Err(exit_code) => {
+        Err((exit_code, _detail)) => {
             trigger_exit(exit_code);
             return None;
         }

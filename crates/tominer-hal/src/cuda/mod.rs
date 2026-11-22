@@ -29,8 +29,8 @@ use crate::cuda::sys::{
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE,
     CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE, CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE,
     CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, CU_EVENT_BLOCKING_SYNC, CU_EVENT_DISABLE_TIMING,
-    CU_JIT_OPTIMIZATION_LEVEL, CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE,
-    CU_STREAM_NON_BLOCKING,
+    CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES, CU_JIT_OPTIMIZATION_LEVEL,
+    CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE, CU_STREAM_NON_BLOCKING,
 };
 use crate::device::{
     DeviceBuf, EventHandle, FunctionHandle, GpuArch, GpuIdentity, GraphBuildSpec, LaneProfile,
@@ -674,11 +674,21 @@ impl CudaDevice {
 
         let mut module: CUmodule = ptr::null_mut();
         if is_ptx {
-            let mut options = [CU_JIT_OPTIMIZATION_LEVEL];
-            let mut opt_values = [4usize as *mut c_void];
-            // SAFETY: `image_ptr` is NUL-terminated PTX text; `options` / `opt_values` set
-            // `CU_JIT_OPTIMIZATION_LEVEL = 4` per Doc 03 §4.5.
-            cu_check(
+            let mut error_log = vec![0u8; 4096];
+            let mut options = [
+                CU_JIT_OPTIMIZATION_LEVEL,
+                CU_JIT_ERROR_LOG_BUFFER,
+                CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
+            ];
+            let mut opt_values = [
+                4usize as *mut c_void,
+                error_log.as_mut_ptr().cast::<c_void>(),
+                error_log.len() as *mut c_void,
+            ];
+            // SAFETY: `image_ptr` is NUL-terminated PTX text; `options` and `opt_values` have
+            // identical length 3, setting `CU_JIT_OPTIMIZATION_LEVEL = 4` (per Doc 03 §4.5) and
+            // providing a mutable 4096-byte `error_log` buffer valid for the duration of this call.
+            let res = cu_check(
                 unsafe {
                     (self.api.cu_module_load_data_ex)(
                         &mut module,
@@ -689,7 +699,30 @@ impl CudaDevice {
                     )
                 },
                 "cuModuleLoadDataEx(PTX O4)",
-            )?;
+            );
+            if let Err(err) = res {
+                let end = error_log
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(error_log.len());
+                let log_str = String::from_utf8_lossy(&error_log[..end]);
+                let log_trimmed = log_str.trim();
+                if log_trimmed.is_empty() {
+                    return Err(err);
+                }
+                return Err(match err {
+                    HalError::UnsupportedArch(m) => {
+                        HalError::UnsupportedArch(format!("{m}; jit_log: {log_trimmed}"))
+                    }
+                    HalError::KernelLaunchFailed(m) => {
+                        HalError::KernelLaunchFailed(format!("{m}; jit_log: {log_trimmed}"))
+                    }
+                    HalError::DeviceLost(m) => {
+                        HalError::DeviceLost(format!("{m}; jit_log: {log_trimmed}"))
+                    }
+                    other => HalError::Internal(format!("{other}; jit_log: {log_trimmed}")),
+                });
+            }
         } else {
             // SAFETY: `image_ptr` is a verified CUBIN ELF64 code object; 0 JIT options needed.
             cu_check(
@@ -1466,7 +1499,8 @@ impl CompiledLane for CudaLane {
             slice_rows,
             batch_slices: 4,
             block_threads: 256,
-            shared_mem_bytes: 49_152,
+            // All CUDA NoisyGEMM kernels declare static `__shared__` memory only (0 B dynamic).
+            shared_mem_bytes: 0,
             a_band_bytes: plan.a_band_persist_bytes,
         }
     }

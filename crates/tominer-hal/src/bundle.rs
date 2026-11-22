@@ -69,6 +69,7 @@ pub struct BundleEntry {
     pub role: BundleRole,
     pub profile: String,
     pub format: BundleFormat,
+    #[serde(default)]
     pub elf_machine: u16,
     pub min_driver: String,
     pub offset: u64,
@@ -785,5 +786,71 @@ mod tests {
             VerifiedBundle::from_bytes(&bytes),
             Err(HalError::BundleTampered(_))
         ));
+    }
+
+    #[test]
+    fn accepts_ptx_manifest_entry_omitting_elf_machine() {
+        let ptx_payload = b".version 7.8\n.target sm_89\n.address_size 64\n\0";
+        let payload_sha = hex::encode(Sha256::digest(ptx_payload));
+        let manifest_json = serde_json::json!({
+            "schema_version": PRLKB_FORMAT_VERSION,
+            "build_id": "xtask-ptx-test",
+            "kernel_abi": PRLKB_KERNEL_ABI_V1,
+            "entries": [{
+                "artifact_id": "nvidia-compute_89-gemm-ptx-v1",
+                "vendor": "nvidia",
+                "arch": "compute_89",
+                "role": "noisygemm",
+                "profile": "verified_ptx",
+                "format": "ptx_text",
+                "min_driver": "550.54",
+                "offset": PRLKB_HEADER_SIZE as u64,
+                "length": ptx_payload.len() as u64,
+                "sha256": payload_sha,
+                "symbols": ["prl_gemm_ptx_tile"],
+            }]
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest_json).expect("serialize manifest");
+
+        let padded_payload_len = align_up_u64(ptx_payload.len() as u64, PRLKB_PAYLOAD_ALIGN as u64)
+            .expect("align payload") as usize;
+        let manifest_offset = (PRLKB_HEADER_SIZE + padded_payload_len) as u64;
+
+        let mut container = Vec::with_capacity(
+            PRLKB_HEADER_SIZE + padded_payload_len + manifest_bytes.len() + PRLKB_FOOTER_SIZE,
+        );
+        container.extend_from_slice(PRLKB_HEADER_MAGIC);
+        container.extend_from_slice(&PRLKB_FORMAT_VERSION.to_le_bytes());
+        container.extend_from_slice(&PRLKB_KERNEL_ABI_V1.to_le_bytes());
+        container.extend_from_slice(&HOST_OS_ABI_PORTABLE.to_le_bytes());
+        container.extend_from_slice(&1u32.to_le_bytes());
+        container.extend_from_slice(&(padded_payload_len as u64).to_le_bytes());
+        container.extend_from_slice(&manifest_offset.to_le_bytes());
+        container.extend_from_slice(&(manifest_bytes.len() as u32).to_le_bytes());
+        container.extend_from_slice(&0x1u32.to_le_bytes());
+        container.extend_from_slice(&0u64.to_le_bytes());
+
+        container.extend_from_slice(ptx_payload);
+        container.resize(PRLKB_HEADER_SIZE + padded_payload_len, 0u8);
+        container.extend_from_slice(&manifest_bytes);
+
+        let manifest_sha = Sha256::digest(&manifest_bytes);
+        container.extend_from_slice(&manifest_sha);
+        container.extend_from_slice(&manifest_offset.to_le_bytes());
+        container.extend_from_slice(PRLKB_FOOTER_MAGIC);
+
+        let verified = VerifiedBundle::from_bytes(&container).expect("ptx without elf_machine");
+        assert_eq!(verified.entries().len(), 1);
+        assert_eq!(verified.entries()[0].elf_machine, 0);
+        assert_eq!(verified.entries()[0].format, BundleFormat::PtxText);
+
+        let repo_cuda_bundle = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/prlkb/tominer-cuda.prlkb");
+        if repo_cuda_bundle.is_file() {
+            let repo_verified =
+                VerifiedBundle::from_file(&repo_cuda_bundle).expect("verify target tominer-cuda.prlkb");
+            assert!(!repo_verified.entries().is_empty());
+        }
     }
 }
