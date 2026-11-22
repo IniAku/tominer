@@ -536,7 +536,7 @@ pub fn launch_gemm_slice_and_collect_hits(
 
     let res = (|| -> Result<Vec<HitRecord>, HalError> {
         dev.memcpy_htod_async(target_buf, target_be, active_stream)?;
-        dev.memset_d32_async(hit_count_buf, 0, 1, active_stream)?;
+        dev.memcpy_htod_async(hit_count_buf, &0u32.to_le_bytes(), active_stream)?;
 
         let p = gpu_job.params;
         let mut p_a = gpu_job.a_buf.ptr;
@@ -659,7 +659,7 @@ fn run_cancel_epoch_probe(
     let res = (|| -> Result<u64, SelfTestError> {
         let func = dev.get_function(lane.gemm_module(), "prl_gemm_rdna2_dot4_slice")?;
         dev.memcpy_htod_async(target_buf, &[0u8; 32], active_stream)?;
-        dev.memset_d32_async(hit_count_buf, 0, 1, active_stream)?;
+        dev.memcpy_htod_async(hit_count_buf, &0u32.to_le_bytes(), active_stream)?;
 
         // SAFETY: `cancel_pinned.host_ptr` is a valid 64-byte coherent mapped buffer.
         let cancel_atomic = unsafe { &*(cancel_pinned.host_ptr as *const AtomicU32) };

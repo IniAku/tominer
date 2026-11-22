@@ -232,7 +232,7 @@ impl GpuChallengeRunner {
 
         let run_res = (|| -> Result<Option<ChallengeSolution>, ChallengeError> {
             dev.memcpy_htod_async(seed_buf, &task.seed_bytes, stream)?;
-            dev.memset_d32_async(found_buf, 0, 1, stream)?;
+            dev.memcpy_htod_async(found_buf, &0u32.to_le_bytes(), stream)?;
 
             // SAFETY: `cancel_pinned.host_ptr` is a valid 64-byte aligned host-pinned buffer.
             let cancel_atomic = unsafe { &*(cancel_pinned.host_ptr as *const AtomicU32) };
