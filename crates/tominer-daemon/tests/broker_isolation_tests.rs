@@ -537,8 +537,8 @@ async fn broker_isolate_gpus_single_stratum_disjoint_nonces_api_pause_and_fault_
 
     #[cfg(target_os = "linux")]
     {
-        assert!(wait_until_pid_dead(gpu1_pid, Duration::from_secs(2)));
-        assert!(wait_until_pid_dead(gpu0_new_pid, Duration::from_secs(2)));
+        assert!(wait_until_pid_dead(_gpu1_pid, Duration::from_secs(2)));
+        assert!(wait_until_pid_dead(_gpu0_new_pid, Duration::from_secs(2)));
     }
 
     server_task.abort();

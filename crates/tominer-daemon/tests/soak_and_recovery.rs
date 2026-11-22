@@ -425,8 +425,8 @@ async fn daemon_failover_notify_churn_api_control_and_clean_sigterm_zero_orphans
             );
         }
         assert!(
-            find_child_pids(sup_pid).is_empty(),
-            "orphaned children remained under supervisor {sup_pid}"
+            find_child_pids(_sup_pid).is_empty(),
+            "orphaned children remained under supervisor {_sup_pid}"
         );
     }
 
