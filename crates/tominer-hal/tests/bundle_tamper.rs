@@ -7,6 +7,8 @@ use tominer_hal::bundle::{
     build_bundle, BundleBuildInput, BundleFormat, BundleRole, VerifiedBundle, ELF_MACHINE_AMDGPU,
     ELF_MACHINE_CUDA, HOST_OS_ABI_PORTABLE, PRLKB_HEADER_SIZE, PRLKB_MAX_MANIFEST_LEN,
 };
+#[cfg(target_os = "linux")]
+use tominer_hal::bundle::HOST_OS_ABI_PE32PLUS;
 use tominer_hal::{HalError, Vendor};
 
 fn make_elf(e_machine: u16, extra: usize) -> Vec<u8> {
