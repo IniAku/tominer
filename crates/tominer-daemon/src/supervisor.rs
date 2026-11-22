@@ -606,6 +606,9 @@ mod windows_job {
 }
 
 #[cfg(windows)]
+pub(crate) use windows_job::JobObjectGuard;
+
+#[cfg(windows)]
 pub fn spawn_worker_process(spec: &WorkerSpawnSpec) -> io::Result<SpawnedWorker> {
     use std::process::Command;
 

@@ -71,6 +71,8 @@ struct ManagedSlot {
     pci_bus_id: PciBusId,
     worker_gen: u64,
     child: Option<Child>,
+    #[cfg(windows)]
+    _job: Option<crate::supervisor::JobObjectGuard>,
     ipc_tx: Option<mpsc::UnboundedSender<SupervisorToWorker>>,
     ipc_reader_open: bool,
     ipc_tasks: Vec<JoinHandle<()>>,
@@ -276,6 +278,8 @@ async fn run_isolated_broker_async(
                 pci_bus_id,
                 worker_gen: 0,
                 child: None,
+                #[cfg(windows)]
+                _job: None,
                 ipc_tx: None,
                 ipc_reader_open: false,
                 ipc_tasks: Vec::new(),
@@ -745,6 +749,10 @@ async fn run_isolated_broker_async(
                         {
                             let slot = &mut slots[idx];
                             slot.child = None;
+                            #[cfg(windows)]
+                            {
+                                slot._job = None;
+                            }
                             slot.ipc_tx = None;
                             for t in slot.ipc_tasks.drain(..) {
                                 t.abort();
@@ -1644,6 +1652,10 @@ fn spawn_slot(
     let spawned = spawn_res?;
     slot.worker_gen = worker_gen;
     slot.child = Some(spawned.child);
+    #[cfg(windows)]
+    {
+        slot._job = Some(spawned._job);
+    }
     slot.fault_report_path = spawned.fault_report_path;
     slot.freeze_report_path = spawned.freeze_report_path;
     slot.spawned_at = Instant::now();
@@ -1868,6 +1880,10 @@ async fn terminate_all_slots(slots: &mut [ManagedSlot], reason: ShutdownReason) 
         if let Some(mut child) = slot.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        #[cfg(windows)]
+        {
+            slot._job = None;
         }
         slot.ipc_tx = None;
         slot.ipc_reader_open = false;
