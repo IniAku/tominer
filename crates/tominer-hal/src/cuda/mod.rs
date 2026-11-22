@@ -1492,11 +1492,7 @@ impl CompiledLane for CudaLane {
             params.k as usize,
             None,
         );
-        let slice_rows = if plan.enabled {
-            plan.a_band_rows.min(params.m).max(128)
-        } else {
-            1024.min(params.m)
-        };
+        let slice_rows = 4096u32.min(params.m).max(128);
         TileDispatchConfig {
             slice_rows,
             batch_slices: 4,
@@ -1515,7 +1511,7 @@ impl CompiledLane for CudaLane {
             ) {
                 (64, 64)
             } else {
-                (64, 128)
+                (128, 128)
             }
         } else {
             (tile_h, tile_w)

@@ -3,10 +3,10 @@
 // for bit-exact parity with CPU `pow_ref.rs`.
 //
 // Fast path (`tile_h == 16 && tile_w == 16`):
-//   64x128 macro-tile (4x8 = 32 Pearl 16x16 tiles per CTA), 2-stage double-buffered `cp.async`,
-//   XOR-swizzled SMEM staging (`24 KiB` SMEM -> 4 CTAs/SM on Ada/Blackwell), 8 warps each owning
-//   a 32x32 sub-block (4 Pearl 16x16 tiles via 2x4 `m16n8k32` MMA), and zero-SMEM register
-//   warp-butterfly XOR-fold every `rank` slice.
+//   128x128 macro-tile (8x8 = 64 Pearl 16x16 tiles per CTA), 3-stage `cp.async.cg`,
+//   `ldmatrix.sync.aligned.m8n8.x4.shared.b16`, bank-conflict-free XOR-swizzled SMEM
+//   (`48.0 KiB` static SMEM), 8 warps each owning a 64x32 sub-block (8 Pearl tiles via
+//   4x4 `m16n8k32` MMA), GROUP_N=4 M-major CTA swizzling, and warp-butterfly XOR-fold.
 // Fallback path (`tile_h != 16 || tile_w != 16`):
 //   Generic `dp4a_s32` single-tile (`tile_h * tile_w <= 256`) path covering all extended self-test shapes.
 #ifndef TOMINER_CUDA_MMA_HELPERS_CUH
@@ -120,6 +120,47 @@ __device__ __forceinline__ void cp_async_wait_group() {
 #endif
 }
 
+// Warp-synchronous 4x (8x8 b16) shared-memory matrix load (`sm_75+`).
+__device__ __forceinline__ void ldmatrix_x4(
+    uint32_t& r0,
+    uint32_t& r1,
+    uint32_t& r2,
+    uint32_t& r3,
+    const void* smem_ptr
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"(smem_addr)
+    );
+#else
+    (void)smem_ptr;
+    r0 = 0u; r1 = 0u; r2 = 0u; r3 = 0u;
+#endif
+}
+
+// Block-wide predicate OR reduction barrier (zero shared memory).
+__device__ __forceinline__ uint32_t syncthreads_or_u32(uint32_t pred) {
+#if defined(__CUDA_ARCH__)
+    uint32_t out;
+    asm volatile(
+        "{\n\t"
+        ".reg .pred %%p_in, %%p_out;\n\t"
+        "setp.ne.u32 %%p_in, %1, 0;\n\t"
+        "bar.red.or.pred %%p_out, 0, %%p_in;\n\t"
+        "selp.u32 %0, 1, 0, %%p_out;\n\t"
+        "}\n"
+        : "=r"(out)
+        : "r"(pred)
+    );
+    return out;
+#else
+    return pred;
+#endif
+}
+
 template <bool UseCpAsync, bool LowMemClockHint>
 __device__ __forceinline__ void gemm_m16n8k32_slice_impl(
     const int8_t*   __restrict__ noise_a,
@@ -151,30 +192,27 @@ __device__ __forceinline__ void gemm_m16n8k32_slice_impl(
         return;
     }
 
-    // 24.0 KiB unified static SMEM (`<= 48 KiB` default static limit, fits up to 4-5 CTAs/SM on Ada/Blackwell).
+    // Exact 49,152 B (48.0 KiB) unified static SMEM union (within default 48 KiB limit).
     __shared__ __align__(16) union {
         struct {
-            int32_t a[2][64][MACRO_K_WORDS];
-            int32_t b[2][128][MACRO_K_WORDS];
+            int32_t a[3][128][MACRO_K_WORDS];
+            int32_t b[3][128][MACRO_K_WORDS];
         } macro;
-        int32_t  gen_ab[MAX_AB_ROWS][GEN_PAD_WORDS];
-        uint32_t jp[32][16];
+        struct {
+            uint32_t jp[64][16];
+            uint32_t seed_a[8];
+            uint32_t bound_le[8];
+        } epilogue;
+        struct {
+            int32_t  ab[MAX_AB_ROWS][GEN_PAD_WORDS];
+            int32_t  c_tile[256];
+            uint32_t jp[16];
+            uint32_t seed_a[8];
+            uint32_t bound_le[8];
+        } gen;
     } s_mem;
 
-    __shared__ uint32_t s_seed_a[8];
-    __shared__ uint32_t s_bound_le[8];
-    __shared__ uint32_t s_cancelled;
-
     uint32_t tid = threadIdx.x;
-    if (tid < 8u) {
-        s_seed_a[tid] = a_noise_seed_words[tid];
-        s_bound_le[tid] = bound_le_words[tid];
-    }
-    if (tid == 0u) {
-        s_cancelled = 0u;
-    }
-    __syncthreads();
-
     uint32_t valid_rows_end = row_start + row_count;
     if (search_m < valid_rows_end) {
         valid_rows_end = search_m;
@@ -192,7 +230,7 @@ __device__ __forceinline__ void gemm_m16n8k32_slice_impl(
         uint32_t in_group = cta_linear - group_id_n * group_size;
         uint32_t tile_m = in_group / width_n;
         uint32_t tile_n = group_n_start + (in_group - tile_m * width_n);
-        uint32_t macro_row_base = row_start + tile_m * 64u;
+        uint32_t macro_row_base = row_start + tile_m * 128u;
         uint32_t macro_col_base = tile_n * 128u;
         if (macro_row_base >= valid_rows_end || macro_col_base >= n) {
             return;
@@ -201,17 +239,17 @@ __device__ __forceinline__ void gemm_m16n8k32_slice_impl(
         uint32_t warp_id  = tid >> 5;   // 0..7
         uint32_t lane     = tid & 31u;  // 0..31
         uint32_t lane16   = lane & 15u; // 0..15
-        uint32_t group_id = lane >> 2;  // 0..7
-        uint32_t tid_in_g = lane & 3u;  // 0..3
 
-        uint32_t warp_m = warp_id >> 2; // 0..1 (32 rows each)
-        uint32_t warp_n = warp_id & 3u; // 0..3 (32 cols each = 2 Pearl 16x16 tiles)
-        uint32_t w_r_base = warp_m << 5;
+        // Each warp owns a 64x32 sub-block = 4x2 = 8 Pearl 16x16 tiles (`hm=0..3, hn=0..1`),
+        // computed via 4x4 `m16n8k32` MMAs (`wm=0..3, wn=0..3`).
+        uint32_t warp_m   = warp_id >> 2; // 0..1 (64 rows each)
+        uint32_t warp_n   = warp_id & 3u; // 0..3 (32 cols each)
+        uint32_t w_r_base = warp_m << 6;
         uint32_t w_c_base = warp_n << 5;
 
-        int32_t acc[2][4][4];
+        int32_t acc[4][4][4];
         #pragma unroll
-        for (uint32_t wm = 0u; wm < 2u; ++wm) {
+        for (uint32_t wm = 0u; wm < 4u; ++wm) {
             #pragma unroll
             for (uint32_t wn = 0u; wn < 4u; ++wn) {
                 #pragma unroll
@@ -220,53 +258,48 @@ __device__ __forceinline__ void gemm_m16n8k32_slice_impl(
                 }
             }
         }
-        uint32_t my_jp_ht[2][2] = {{0u, 0u}, {0u, 0u}};
+        uint32_t my_jp_ht[4][2] = {
+            {0u, 0u}, {0u, 0u}, {0u, 0u}, {0u, 0u}
+        };
         uint32_t slice_idx_mod16 = 0u;
 
-        // 768 total 16 B chunks per 64 B K-stage:
-        //   0..255   -> 64 rows of A x 4 chunks
-        //   256..767 -> 128 cols of B_T x 4 chunks
+        // Stages 128 rows of A (512 16B chunks = 2x256) and 128 cols of B_T (512 16B chunks = 2x256)
+        // using bank-conflict-free XOR swizzle `v ^ ((idx_row >> 1) & 3u)`.
         auto stage_ab = [&](uint32_t stage, uint32_t k_off) {
             #pragma unroll
-            for (uint32_t step = 0u; step < 3u; ++step) {
+            for (uint32_t step = 0u; step < 2u; ++step) {
                 uint32_t idx = tid + step * 256u;
-                if (idx < 256u) {
-                    uint32_t r = idx >> 2;
-                    uint32_t v = idx & 3u;
-                    uint32_t v_swiz = v ^ (r & 3u);
-                    int32_t* dst = &s_mem.macro.a[stage][r][v_swiz << 2];
-                    uint32_t g_r = macro_row_base + r;
-                    if (g_r < valid_rows_end) {
-                        const int8_t* src = noise_a
-                            + static_cast<uint64_t>(g_r) * static_cast<uint64_t>(k)
-                            + k_off + (v << 4);
-                        if constexpr (UseCpAsync) {
-                            cp_async_cg_16b(dst, src);
-                        } else {
-                            *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
-                        }
+                uint32_t r = idx >> 2;
+                uint32_t v = idx & 3u;
+                uint32_t v_swiz = v ^ ((r >> 1) & 3u);
+                int32_t* dst_a = &s_mem.macro.a[stage][r][v_swiz << 2];
+                uint32_t g_r = macro_row_base + r;
+                if (g_r < valid_rows_end) {
+                    const int8_t* src_a = noise_a
+                        + static_cast<uint64_t>(g_r) * static_cast<uint64_t>(k)
+                        + k_off + (v << 4);
+                    if constexpr (UseCpAsync) {
+                        cp_async_cg_16b(dst_a, src_a);
                     } else {
-                        *reinterpret_cast<uint4*>(dst) = uint4{0u, 0u, 0u, 0u};
+                        *reinterpret_cast<uint4*>(dst_a) = *reinterpret_cast<const uint4*>(src_a);
                     }
                 } else {
-                    uint32_t b_idx = idx - 256u;
-                    uint32_t c = b_idx >> 2;
-                    uint32_t v = b_idx & 3u;
-                    uint32_t v_swiz = v ^ (c & 3u);
-                    int32_t* dst = &s_mem.macro.b[stage][c][v_swiz << 2];
-                    uint32_t g_c = macro_col_base + c;
-                    if (g_c < n) {
-                        const int8_t* src = noise_b_t
-                            + static_cast<uint64_t>(g_c) * static_cast<uint64_t>(k)
-                            + k_off + (v << 4);
-                        if constexpr (UseCpAsync) {
-                            cp_async_cg_16b(dst, src);
-                        } else {
-                            *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
-                        }
+                    *reinterpret_cast<uint4*>(dst_a) = uint4{0u, 0u, 0u, 0u};
+                }
+
+                int32_t* dst_b = &s_mem.macro.b[stage][r][v_swiz << 2];
+                uint32_t g_c = macro_col_base + r;
+                if (g_c < n) {
+                    const int8_t* src_b = noise_b_t
+                        + static_cast<uint64_t>(g_c) * static_cast<uint64_t>(k)
+                        + k_off + (v << 4);
+                    if constexpr (UseCpAsync) {
+                        cp_async_cg_16b(dst_b, src_b);
                     } else {
-                        *reinterpret_cast<uint4*>(dst) = uint4{0u, 0u, 0u, 0u};
+                        *reinterpret_cast<uint4*>(dst_b) = *reinterpret_cast<const uint4*>(src_b);
                     }
+                } else {
+                    *reinterpret_cast<uint4*>(dst_b) = uint4{0u, 0u, 0u, 0u};
                 }
             }
             if constexpr (UseCpAsync) {
@@ -274,35 +307,39 @@ __device__ __forceinline__ void gemm_m16n8k32_slice_impl(
             }
         };
 
+        (void)LowMemClockHint;
         constexpr uint32_t CANCEL_CHUNK_MASK = 31u; // check cancel_epoch at chunk 0 and every 2048 K-bytes
         uint32_t num_chunks = k >> 6; // k / 64
 
         if (num_chunks > 0u) {
             stage_ab(0u, 0u);
+            if (num_chunks > 1u) {
+                stage_ab(1u, 64u);
+            }
             uint32_t cur_stage = 0u;
 
             for (uint32_t chunk = 0u; chunk < num_chunks; ++chunk) {
-                uint32_t next_chunk = chunk + 1u;
-                uint32_t next_stage = cur_stage ^ 1u;
-                if (next_chunk < num_chunks) {
-                    stage_ab(next_stage, next_chunk << 6);
-                    if constexpr (UseCpAsync) {
+                if constexpr (UseCpAsync) {
+                    if (chunk + 1u < num_chunks) {
                         cp_async_wait_group<1>();
-                    }
-                } else {
-                    if constexpr (UseCpAsync) {
+                    } else {
                         cp_async_wait_group<0>();
                     }
                 }
                 __syncthreads();
 
+                if (chunk + 2u < num_chunks) {
+                    uint32_t prefetch_stage = (cur_stage == 0u) ? 2u : (cur_stage - 1u);
+                    stage_ab(prefetch_stage, (chunk + 2u) << 6);
+                }
+
                 if ((chunk & CANCEL_CHUNK_MASK) == 0u && cancel_epoch_ptr != nullptr) {
+                    uint32_t cancel_local = 0u;
                     if (tid == 0u) {
                         uint32_t cur_epoch = pearl::ld_global_cv_u32(cancel_epoch_ptr);
-                        s_cancelled = (cur_epoch != expected_epoch) ? 1u : 0u;
+                        cancel_local = (cur_epoch != expected_epoch) ? 1u : 0u;
                     }
-                    __syncthreads();
-                    if (s_cancelled != 0u) {
+                    if (syncthreads_or_u32(cancel_local) != 0u) {
                         if constexpr (UseCpAsync) {
                             cp_async_wait_group<0>();
                             __syncthreads();
@@ -313,47 +350,59 @@ __device__ __forceinline__ void gemm_m16n8k32_slice_impl(
 
                 #pragma unroll
                 for (uint32_t ks = 0u; ks < 2u; ++ks) {
-                    uint32_t v_even = ks << 1;
-                    uint32_t v_odd  = v_even | 1u;
-                    uint32_t swiz_e = (v_even ^ (group_id & 3u)) << 2;
-                    uint32_t swiz_o = (v_odd  ^ (group_id & 3u)) << 2;
-
-                    uint32_t a0[2], a1[2], a2[2], a3[2];
+                    uint32_t b_r0[2], b_r1[2], b_r2[2], b_r3[2];
                     #pragma unroll
-                    for (uint32_t wm = 0u; wm < 2u; ++wm) {
-                        uint32_t r0 = w_r_base + (wm << 4) + group_id;
-                        uint32_t r1 = r0 + 8u;
-                        a0[wm] = static_cast<uint32_t>(s_mem.macro.a[cur_stage][r0][swiz_e + tid_in_g]);
-                        a1[wm] = static_cast<uint32_t>(s_mem.macro.a[cur_stage][r1][swiz_e + tid_in_g]);
-                        a2[wm] = static_cast<uint32_t>(s_mem.macro.a[cur_stage][r0][swiz_o + tid_in_g]);
-                        a3[wm] = static_cast<uint32_t>(s_mem.macro.a[cur_stage][r1][swiz_o + tid_in_g]);
-                    }
-
-                    uint32_t b0[4], b1[4];
-                    #pragma unroll
-                    for (uint32_t wn = 0u; wn < 4u; ++wn) {
-                        uint32_t bc = w_c_base + (wn << 3) + group_id;
-                        b0[wn] = static_cast<uint32_t>(s_mem.macro.b[cur_stage][bc][swiz_e + tid_in_g]);
-                        b1[wn] = static_cast<uint32_t>(s_mem.macro.b[cur_stage][bc][swiz_o + tid_in_g]);
+                    for (uint32_t hn = 0u; hn < 2u; ++hn) {
+                        uint32_t b_col = w_c_base + (hn << 4) + ((lane >> 4) << 3) + (lane & 7u);
+                        uint32_t b_vec = (ks << 1) | ((lane >> 3) & 1u);
+                        uint32_t b_v_swiz = b_vec ^ ((b_col >> 1) & 3u);
+                        ldmatrix_x4(
+                            b_r0[hn], b_r1[hn], b_r2[hn], b_r3[hn],
+                            &s_mem.macro.b[cur_stage][b_col][b_v_swiz << 2]
+                        );
                     }
 
                     #pragma unroll
-                    for (uint32_t wm = 0u; wm < 2u; ++wm) {
-                        #pragma unroll
-                        for (uint32_t wn = 0u; wn < 4u; ++wn) {
-                            mma_m16n8k32_s8(
-                                acc[wm][wn][0], acc[wm][wn][1], acc[wm][wn][2], acc[wm][wn][3],
-                                a0[wm], a1[wm], a2[wm], a3[wm],
-                                b0[wn], b1[wn],
-                                acc[wm][wn][0], acc[wm][wn][1], acc[wm][wn][2], acc[wm][wn][3]
-                            );
-                        }
+                    for (uint32_t wm = 0u; wm < 4u; ++wm) {
+                        uint32_t a0, a1, a2, a3;
+                        uint32_t a_row = w_r_base + (wm << 4) + (lane & 15u);
+                        uint32_t a_vec = (ks << 1) | (lane >> 4);
+                        uint32_t a_v_swiz = a_vec ^ ((a_row >> 1) & 3u);
+                        ldmatrix_x4(
+                            a0, a1, a2, a3,
+                            &s_mem.macro.a[cur_stage][a_row][a_v_swiz << 2]
+                        );
+
+                        mma_m16n8k32_s8(
+                            acc[wm][0][0], acc[wm][0][1], acc[wm][0][2], acc[wm][0][3],
+                            a0, a1, a2, a3,
+                            b_r0[0], b_r1[0],
+                            acc[wm][0][0], acc[wm][0][1], acc[wm][0][2], acc[wm][0][3]
+                        );
+                        mma_m16n8k32_s8(
+                            acc[wm][1][0], acc[wm][1][1], acc[wm][1][2], acc[wm][1][3],
+                            a0, a1, a2, a3,
+                            b_r2[0], b_r3[0],
+                            acc[wm][1][0], acc[wm][1][1], acc[wm][1][2], acc[wm][1][3]
+                        );
+                        mma_m16n8k32_s8(
+                            acc[wm][2][0], acc[wm][2][1], acc[wm][2][2], acc[wm][2][3],
+                            a0, a1, a2, a3,
+                            b_r0[1], b_r1[1],
+                            acc[wm][2][0], acc[wm][2][1], acc[wm][2][2], acc[wm][2][3]
+                        );
+                        mma_m16n8k32_s8(
+                            acc[wm][3][0], acc[wm][3][1], acc[wm][3][2], acc[wm][3][3],
+                            a0, a1, a2, a3,
+                            b_r2[1], b_r3[1],
+                            acc[wm][3][0], acc[wm][3][1], acc[wm][3][2], acc[wm][3][3]
+                        );
                     }
 
                     uint32_t k_done = (chunk << 6) + ((ks + 1u) << 5);
                     if ((k_done & rank_mask) == 0u) {
                         #pragma unroll
-                        for (uint32_t hm = 0u; hm < 2u; ++hm) {
+                        for (uint32_t hm = 0u; hm < 4u; ++hm) {
                             #pragma unroll
                             for (uint32_t hn = 0u; hn < 2u; ++hn) {
                                 uint32_t wn0 = hn << 1;
@@ -380,35 +429,44 @@ __device__ __forceinline__ void gemm_m16n8k32_slice_impl(
                     }
                 }
 
-                __syncthreads();
-                cur_stage = next_stage;
+                cur_stage = (cur_stage == 2u) ? 0u : (cur_stage + 1u);
             }
+            if constexpr (UseCpAsync) {
+                cp_async_wait_group<0>();
+            }
+            __syncthreads();
         }
 
+        if (tid < 8u) {
+            s_mem.epilogue.seed_a[tid] = a_noise_seed_words[tid];
+            s_mem.epilogue.bound_le[tid] = bound_le_words[tid];
+        }
         if (lane < 16u) {
-            uint32_t w_base = warp_id << 2;
-            s_mem.jp[w_base + 0u][lane] = my_jp_ht[0][0];
-            s_mem.jp[w_base + 1u][lane] = my_jp_ht[0][1];
-            s_mem.jp[w_base + 2u][lane] = my_jp_ht[1][0];
-            s_mem.jp[w_base + 3u][lane] = my_jp_ht[1][1];
+            uint32_t w_base = warp_id << 3;
+            #pragma unroll
+            for (uint32_t hm = 0u; hm < 4u; ++hm) {
+                s_mem.epilogue.jp[w_base + (hm << 1) + 0u][lane] = my_jp_ht[hm][0];
+                s_mem.epilogue.jp[w_base + (hm << 1) + 1u][lane] = my_jp_ht[hm][1];
+            }
         }
         __syncthreads();
 
-        if (tid < 32u) {
-            uint32_t tw   = tid >> 2;
-            uint32_t tl   = tid & 3u;
-            uint32_t tw_m = tw >> 2;
-            uint32_t tw_n = tw & 3u;
-            uint32_t ht_row_base = macro_row_base + (tw_m << 5) + ((tl >> 1) << 4);
-            uint32_t ht_col_base = macro_col_base + (tw_n << 5) + ((tl & 1u) << 4);
+        if (tid < 64u) {
+            uint32_t tw_m = tid >> 5;
+            uint32_t tw_n = (tid >> 3) & 3u;
+            uint32_t hm   = (tid & 7u) >> 1;
+            uint32_t hn   = tid & 1u;
+            uint32_t ht_row_base = macro_row_base + (tw_m << 6) + (hm << 4);
+            uint32_t ht_col_base = macro_col_base + (tw_n << 5) + (hn << 4);
             if (ht_row_base + 16u <= valid_rows_end && ht_col_base + 16u <= n) {
                 uint32_t jp_msg[16];
                 #pragma unroll
                 for (uint32_t i = 0u; i < 16u; ++i) {
-                    jp_msg[i] = s_mem.jp[tid][i];
+                    jp_msg[i] = s_mem.epilogue.jp[tid][i];
                 }
                 pearl::jackpot_hash_check_and_emit(
-                    s_seed_a, s_bound_le, jp_msg, nonce, ht_row_base, ht_col_base, job_gen,
+                    s_mem.epilogue.seed_a, s_mem.epilogue.bound_le, jp_msg, nonce,
+                    ht_row_base, ht_col_base, job_gen,
                     hit_ring, hit_count_ptr, hit_ring_cap
                 );
             }
@@ -423,10 +481,12 @@ __device__ __forceinline__ void gemm_m16n8k32_slice_impl(
         return;
     }
 
-    __shared__ int32_t  s_gen_c_tile[256];
-    __shared__ uint32_t s_gen_jp[16];
+    if (tid < 8u) {
+        s_mem.gen.seed_a[tid] = a_noise_seed_words[tid];
+        s_mem.gen.bound_le[tid] = bound_le_words[tid];
+    }
     if (tid < 16u) {
-        s_gen_jp[tid] = 0u;
+        s_mem.gen.jp[tid] = 0u;
     }
     __syncthreads();
 
@@ -440,12 +500,12 @@ __device__ __forceinline__ void gemm_m16n8k32_slice_impl(
 
     for (uint32_t k_base = 0u; k_base < k; k_base += 32u) {
         if ((k_base & 255u) == 0u && cancel_epoch_ptr != nullptr) {
+            uint32_t cancel_local = 0u;
             if (tid == 0u) {
                 uint32_t cur_epoch = pearl::ld_global_cv_u32(cancel_epoch_ptr);
-                s_cancelled = (cur_epoch != expected_epoch) ? 1u : 0u;
+                cancel_local = (cur_epoch != expected_epoch) ? 1u : 0u;
             }
-            __syncthreads();
-            if (s_cancelled != 0u) {
+            if (syncthreads_or_u32(cancel_local) != 0u) {
                 return;
             }
         }
@@ -457,7 +517,7 @@ __device__ __forceinline__ void gemm_m16n8k32_slice_impl(
                 const uint4* src = reinterpret_cast<const uint4*>(
                     noise_a + static_cast<uint64_t>(row_base + r) * static_cast<uint64_t>(k) + k_base
                 );
-                *reinterpret_cast<uint4*>(&s_mem.gen_ab[r][v << 2]) = src[v];
+                *reinterpret_cast<uint4*>(&s_mem.gen.ab[r][v << 2]) = src[v];
             } else {
                 uint32_t b_idx = idx - a_vecs_total;
                 uint32_t c = b_idx >> 1;
@@ -465,16 +525,16 @@ __device__ __forceinline__ void gemm_m16n8k32_slice_impl(
                 const uint4* src = reinterpret_cast<const uint4*>(
                     noise_b_t + static_cast<uint64_t>(col_base + c) * static_cast<uint64_t>(k) + k_base
                 );
-                *reinterpret_cast<uint4*>(&s_mem.gen_ab[tile_h + c][v << 2]) = src[v];
+                *reinterpret_cast<uint4*>(&s_mem.gen.ab[tile_h + c][v << 2]) = src[v];
             }
         }
         __syncthreads();
 
         if (tid < tile_cells) {
-            uint4 a0 = *reinterpret_cast<const uint4*>(&s_mem.gen_ab[tr][0]);
-            uint4 a1 = *reinterpret_cast<const uint4*>(&s_mem.gen_ab[tr][4]);
-            uint4 b0 = *reinterpret_cast<const uint4*>(&s_mem.gen_ab[tile_h + tc][0]);
-            uint4 b1 = *reinterpret_cast<const uint4*>(&s_mem.gen_ab[tile_h + tc][4]);
+            uint4 a0 = *reinterpret_cast<const uint4*>(&s_mem.gen.ab[tr][0]);
+            uint4 a1 = *reinterpret_cast<const uint4*>(&s_mem.gen.ab[tr][4]);
+            uint4 b0 = *reinterpret_cast<const uint4*>(&s_mem.gen.ab[tile_h + tc][0]);
+            uint4 b1 = *reinterpret_cast<const uint4*>(&s_mem.gen.ab[tile_h + tc][4]);
             acc = dp4a_s32(static_cast<int32_t>(a0.x), static_cast<int32_t>(b0.x), acc);
             acc = dp4a_s32(static_cast<int32_t>(a0.y), static_cast<int32_t>(b0.y), acc);
             acc = dp4a_s32(static_cast<int32_t>(a0.z), static_cast<int32_t>(b0.z), acc);
@@ -489,15 +549,15 @@ __device__ __forceinline__ void gemm_m16n8k32_slice_impl(
         uint32_t k_done = k_base + 32u;
         if ((k_done & rank_mask) == 0u) {
             if (tid < tile_cells) {
-                s_gen_c_tile[tid] = acc;
+                s_mem.gen.c_tile[tid] = acc;
             }
             __syncthreads();
             if (tid == 0u) {
                 uint32_t xored = 0u;
                 for (uint32_t i = 0u; i < tile_cells; ++i) {
-                    xored ^= static_cast<uint32_t>(s_gen_c_tile[i]);
+                    xored ^= static_cast<uint32_t>(s_mem.gen.c_tile[i]);
                 }
-                s_gen_jp[slice_idx_mod16] = pearl::rotl32(s_gen_jp[slice_idx_mod16], 13u) ^ xored;
+                s_mem.gen.jp[slice_idx_mod16] = pearl::rotl32(s_mem.gen.jp[slice_idx_mod16], 13u) ^ xored;
             }
             slice_idx_mod16 = (slice_idx_mod16 + 1u) & 15u;
             __syncthreads();
@@ -506,7 +566,7 @@ __device__ __forceinline__ void gemm_m16n8k32_slice_impl(
 
     if (tid == 0u) {
         pearl::jackpot_hash_check_and_emit(
-            s_seed_a, s_bound_le, s_gen_jp, nonce, row_base, col_base, job_gen,
+            s_mem.gen.seed_a, s_mem.gen.bound_le, s_mem.gen.jp, nonce, row_base, col_base, job_gen,
             hit_ring, hit_count_ptr, hit_ring_cap
         );
     }
