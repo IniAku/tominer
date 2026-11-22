@@ -1,0 +1,381 @@
+//! Shared API state, control-plane bridge trait, and request/response DTOs.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use arc_swap::ArcSwap;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::Mutex;
+
+use tominer_core::config::{ApiControlFlags, ResolvedConfig};
+use tominer_core::pause_mask::{bit_for_reason, reasons_from_bits, RigPauseTable, BIT_API};
+use tominer_core::types::{GpuLifecycleState, PauseReason, PciBusId, RigRuntimeSnapshot};
+
+use crate::ratelimit::{CooldownLimiter, ReconfigLimiter};
+
+/// Default shared cooldown between `POST /control/pause` and `POST /control/resume`.
+pub const PAUSE_COOLDOWN_SECS: u64 = 10;
+
+/// Default cooldown between `POST /control/pool` switches.
+pub const POOL_SWITCH_COOLDOWN_SECS: u64 = 5;
+
+/// Relative pool switch direction for `POST /control/pool`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolSwitchAction {
+    Next,
+    Prev,
+}
+
+/// Validated pool switch instruction sent to [`ControlBridge::switch_pool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PoolSwitchRequest {
+    Index(usize),
+    Action(PoolSwitchAction),
+}
+
+/// Response returned by `POST /control/pool`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolSwitchResponse {
+    pub index: usize,
+    pub url: String,
+    pub changed: bool,
+}
+
+/// Per-GPU pause status returned by `GET /control/state`, `POST /control/pause`,
+/// and `POST /control/resume`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuPauseStatus {
+    pub id: u32,
+    pub pci_bus_id: PciBusId,
+    pub paused: bool,
+    pub paused_by: Vec<PauseReason>,
+}
+
+/// Response returned by `GET /control/state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlStateResponse {
+    pub gpus: Vec<GpuPauseStatus>,
+    pub pool_index: usize,
+    pub pool_count: usize,
+}
+
+/// Errors returned by [`ControlBridge`] operations.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ControlError {
+    #[error("unknown GPU id {id}")]
+    UnknownGpu { id: u32 },
+    #[error("pool index {index} out of range (0..{count})")]
+    PoolIndexOutOfRange { index: usize, count: usize },
+    #[error("no pools configured")]
+    NoPoolsConfigured,
+    #[error("control operation failed: {0}")]
+    Internal(String),
+}
+
+/// Synchronous bridge between the HTTP API handlers and the miner supervisor/worker runtime.
+pub trait ControlBridge: Send + Sync {
+    /// Returns the current per-GPU pause status and active pool indices.
+    fn control_state(&self) -> ControlStateResponse;
+
+    /// Sets [`PauseReason::Api`] on all GPUs (`None`) or the specified GPU IDs (`Some`).
+    fn pause_gpus(&self, gpus: Option<Vec<u32>>) -> Result<Vec<GpuPauseStatus>, ControlError>;
+
+    /// Clears [`PauseReason::Api`] on all GPUs (`None`) or the specified GPU IDs (`Some`),
+    /// never clearing [`PauseReason::Thermal`] or [`PauseReason::Schedule`].
+    fn resume_gpus(&self, gpus: Option<Vec<u32>>) -> Result<Vec<GpuPauseStatus>, ControlError>;
+
+    /// Switches the active pool and updates the shared `ArcSwap<RigRuntimeSnapshot>`
+    /// synchronously BEFORE returning `Ok`.
+    fn switch_pool(&self, req: PoolSwitchRequest) -> Result<PoolSwitchResponse, ControlError>;
+
+    /// Signals the supervisor/worker runtime to drain and exit with code `73` (`EXIT_CONFIG_RELOAD`).
+    fn trigger_config_reload_exit_73(&self);
+}
+
+type PoolSwitchCallback = Arc<dyn Fn(PoolSwitchResponse) + Send + Sync>;
+type ReloadCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// In-memory [`ControlBridge`] implementation backed by `Arc<ArcSwap<RigRuntimeSnapshot>>`
+/// and optional [`RigPauseTable`] + supervisor hooks.
+pub struct DefaultControlBridge {
+    snapshot: Arc<ArcSwap<RigRuntimeSnapshot>>,
+    pause_table: Option<Arc<RigPauseTable>>,
+    on_pool_switch: Option<PoolSwitchCallback>,
+    on_reload_exit_73: Option<ReloadCallback>,
+}
+
+impl DefaultControlBridge {
+    /// Creates a bridge operating directly on `snapshot`.
+    pub fn new(snapshot: Arc<ArcSwap<RigRuntimeSnapshot>>) -> Self {
+        Self {
+            snapshot,
+            pause_table: None,
+            on_pool_switch: None,
+            on_reload_exit_73: None,
+        }
+    }
+
+    /// Attaches a shared [`RigPauseTable`] as the authoritative pause bitmask store.
+    pub fn with_pause_table(mut self, pause_table: Arc<RigPauseTable>) -> Self {
+        self.pause_table = Some(pause_table);
+        self
+    }
+
+    /// Attaches a callback invoked after [`Self::switch_pool`] updates `snapshot`.
+    pub fn with_on_pool_switch<F>(mut self, cb: F) -> Self
+    where
+        F: Fn(PoolSwitchResponse) + Send + Sync + 'static,
+    {
+        self.on_pool_switch = Some(Arc::new(cb));
+        self
+    }
+
+    /// Attaches a callback invoked by [`Self::trigger_config_reload_exit_73`].
+    pub fn with_on_reload_exit_73<F>(mut self, cb: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.on_reload_exit_73 = Some(Arc::new(cb));
+        self
+    }
+
+    fn update_api_pause(
+        &self,
+        gpus: Option<Vec<u32>>,
+        pause: bool,
+    ) -> Result<Vec<GpuPauseStatus>, ControlError> {
+        let cur = self.snapshot.load();
+        if let Some(ref ids) = gpus {
+            for &id in ids {
+                if !cur.gpus.iter().any(|g| g.id == id) {
+                    return Err(ControlError::UnknownGpu { id });
+                }
+            }
+        }
+
+        let target_ids = gpus.as_deref();
+
+        // Update authoritative pause table once outside rcu retry loop when attached.
+        if let Some(ref table) = self.pause_table {
+            for (idx, gpu) in cur.gpus.iter().enumerate() {
+                if is_targeted(gpu.id, target_ids) {
+                    if let Some(mask) = table
+                        .get_by_pci(&gpu.pci_bus_id)
+                        .or_else(|| table.get_by_index(idx))
+                    {
+                        if pause {
+                            mask.set(PauseReason::Api);
+                        } else {
+                            mask.clear(PauseReason::Api);
+                        }
+                    }
+                }
+            }
+        }
+
+        let updated = self.snapshot.rcu(|snap| {
+            let mut next = (**snap).clone();
+            for (idx, gpu) in next.gpus.iter_mut().enumerate() {
+                if !is_targeted(gpu.id, target_ids) {
+                    continue;
+                }
+
+                let reasons = if let Some(ref table) = self.pause_table {
+                    table
+                        .get_by_pci(&gpu.pci_bus_id)
+                        .or_else(|| table.get_by_index(idx))
+                        .map(|m| m.active_reasons())
+                        .unwrap_or_else(|| gpu.paused_by.clone())
+                } else {
+                    let mut bits: u8 = gpu
+                        .paused_by
+                        .iter()
+                        .fold(0u8, |acc, &r| acc | bit_for_reason(r));
+                    if pause {
+                        bits |= BIT_API;
+                    } else {
+                        bits &= !BIT_API;
+                    }
+                    reasons_from_bits(bits)
+                };
+
+                gpu.paused_by = reasons;
+                if gpu.paused_by.is_empty() {
+                    if gpu.status == GpuLifecycleState::Paused {
+                        gpu.status = GpuLifecycleState::Mining;
+                    }
+                } else if gpu.status == GpuLifecycleState::Mining {
+                    gpu.status = GpuLifecycleState::Paused;
+                }
+            }
+            next
+        });
+
+        let _ = updated;
+        let latest = self.snapshot.load();
+        let statuses = latest
+            .gpus
+            .iter()
+            .filter(|g| is_targeted(g.id, target_ids))
+            .map(|g| GpuPauseStatus {
+                id: g.id,
+                pci_bus_id: g.pci_bus_id.clone(),
+                paused: !g.paused_by.is_empty(),
+                paused_by: g.paused_by.clone(),
+            })
+            .collect();
+        Ok(statuses)
+    }
+}
+
+impl ControlBridge for DefaultControlBridge {
+    fn control_state(&self) -> ControlStateResponse {
+        let snap = self.snapshot.load();
+        let gpus = snap
+            .gpus
+            .iter()
+            .enumerate()
+            .map(|(idx, g)| {
+                let paused_by = if let Some(ref table) = self.pause_table {
+                    table
+                        .get_by_pci(&g.pci_bus_id)
+                        .or_else(|| table.get_by_index(idx))
+                        .map(|m| m.active_reasons())
+                        .unwrap_or_else(|| g.paused_by.clone())
+                } else {
+                    g.paused_by.clone()
+                };
+                GpuPauseStatus {
+                    id: g.id,
+                    pci_bus_id: g.pci_bus_id.clone(),
+                    paused: !paused_by.is_empty(),
+                    paused_by,
+                }
+            })
+            .collect();
+
+        ControlStateResponse {
+            gpus,
+            pool_index: snap.pool.index,
+            pool_count: snap.pool.pools.len(),
+        }
+    }
+
+    fn pause_gpus(&self, gpus: Option<Vec<u32>>) -> Result<Vec<GpuPauseStatus>, ControlError> {
+        self.update_api_pause(gpus, true)
+    }
+
+    fn resume_gpus(&self, gpus: Option<Vec<u32>>) -> Result<Vec<GpuPauseStatus>, ControlError> {
+        self.update_api_pause(gpus, false)
+    }
+
+    fn switch_pool(&self, req: PoolSwitchRequest) -> Result<PoolSwitchResponse, ControlError> {
+        let cur = self.snapshot.load();
+        let count = cur.pool.pools.len();
+        if count == 0 {
+            return Err(ControlError::NoPoolsConfigured);
+        }
+        if let PoolSwitchRequest::Index(idx) = req {
+            if idx >= count {
+                return Err(ControlError::PoolIndexOutOfRange { index: idx, count });
+            }
+        }
+
+        let mut prev_index = cur.pool.index;
+        let new_snap = self.snapshot.rcu(|snap| {
+            let mut next = (**snap).clone();
+            let len = next.pool.pools.len();
+            if len == 0 {
+                return next;
+            }
+            prev_index = next.pool.index;
+            let target = match req {
+                PoolSwitchRequest::Index(i) => i.min(len - 1),
+                PoolSwitchRequest::Action(PoolSwitchAction::Next) => (prev_index + 1) % len,
+                PoolSwitchRequest::Action(PoolSwitchAction::Prev) => (prev_index + len - 1) % len,
+            };
+            next.pool.index = target;
+            next.pool.url = next.pool.pools[target].clone();
+            next
+        });
+
+        let _ = new_snap;
+        let latest = self.snapshot.load();
+        let resp = PoolSwitchResponse {
+            index: latest.pool.index,
+            url: latest.pool.url.clone(),
+            changed: latest.pool.index != prev_index,
+        };
+
+        if let Some(ref cb) = self.on_pool_switch {
+            cb(resp.clone());
+        }
+        Ok(resp)
+    }
+
+    fn trigger_config_reload_exit_73(&self) {
+        if let Some(ref cb) = self.on_reload_exit_73 {
+            cb();
+        }
+    }
+}
+
+fn is_targeted(gpu_id: u32, target_ids: Option<&[u32]>) -> bool {
+    match target_ids {
+        None => true,
+        Some(ids) => ids.contains(&gpu_id),
+    }
+}
+
+/// Shared state injected into every Axum route and middleware layer.
+pub struct ApiState {
+    pub snapshot: Arc<ArcSwap<RigRuntimeSnapshot>>,
+    pub config: Arc<ResolvedConfig>,
+    pub api_key: Option<String>,
+    pub api_control: ApiControlFlags,
+    pub state_dir: PathBuf,
+    pub control: Arc<dyn ControlBridge>,
+    pub pause_limiter: Arc<CooldownLimiter>,
+    pub pool_limiter: Arc<CooldownLimiter>,
+    pub reconfig_tracker: Arc<Mutex<ReconfigLimiter>>,
+    pub version: String,
+}
+
+impl ApiState {
+    /// Builds [`ApiState`] from a [`ResolvedConfig`] and runtime dependencies.
+    pub fn new(
+        snapshot: Arc<ArcSwap<RigRuntimeSnapshot>>,
+        config: Arc<ResolvedConfig>,
+        control: Arc<dyn ControlBridge>,
+        version: impl Into<String>,
+        reconfig_count: u32,
+        reconfig_last_ago_secs: Option<u64>,
+    ) -> Self {
+        let api_key = config.api_key.clone().filter(|k| !k.is_empty());
+        let api_control = config.api_control;
+        let state_dir = config.state_dir.clone();
+
+        Self {
+            snapshot,
+            config,
+            api_key,
+            api_control,
+            state_dir,
+            control,
+            pause_limiter: Arc::new(CooldownLimiter::new(Duration::from_secs(
+                PAUSE_COOLDOWN_SECS,
+            ))),
+            pool_limiter: Arc::new(CooldownLimiter::new(Duration::from_secs(
+                POOL_SWITCH_COOLDOWN_SECS,
+            ))),
+            reconfig_tracker: Arc::new(Mutex::new(ReconfigLimiter::from_supervisor(
+                reconfig_count,
+                reconfig_last_ago_secs,
+            ))),
+            version: version.into(),
+        }
+    }
+}
