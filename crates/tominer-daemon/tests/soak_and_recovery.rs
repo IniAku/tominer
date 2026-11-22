@@ -39,7 +39,7 @@ use tominer_core::types::{
     RigRuntimeSnapshot,
 };
 use tominer_hwmon::{GpuSafetyPolicy, RigSensorSnapshot, SafetyLoop};
-use tominer_pearl::{compute_header_hash, AbortFanout};
+use tominer_pearl::AbortFanout;
 use tominer_stratum::{
     ChallengeSolver, PoolManager, PoolManagerConfig, PoolSwitchCommand,
 };
@@ -177,28 +177,34 @@ fn wait_until_pid_dead(pid: u32, timeout: Duration) -> bool {
     !is_pid_alive(pid)
 }
 
-fn dummy_verified_share(job_id: &str, job_generation: u64, header: &[u8; 76], nonce: u64) -> VerifiedShare {
+fn dummy_verified_share(job_id: &str, job_generation: u64, _header: &[u8; 76], nonce: u64) -> VerifiedShare {
+    let mut chunk = [0xAA; 1024];
+    chunk[..8].copy_from_slice(&nonce.to_le_bytes());
     let mp = MerkleProof {
-        leaf_index: 0,
-        leaf_data: vec![0xAA; 64],
-        sibling_hashes: vec![[0x11; 32]],
-        tree_depth: 1,
-        root_hash: [0x22; 32],
+        leaf_data: vec![chunk],
+        leaf_indices: vec![0],
+        total_leaves: 4,
+        root: [0x22; 32],
+        siblings: vec![[0x11; 32]],
     };
     VerifiedShare {
         pci_bus_id: PciBusId::parse("0000:09:00.0").unwrap(),
         job_id: job_id.to_string(),
         job_generation,
         plain_proof: PlainProof {
-            header_hash: compute_header_hash(header),
-            nonce,
-            matrix_proof: MatrixMerkleProof {
-                a_proof: mp.clone(),
-                b_proof: mp,
+            m: 4097,
+            n: 32768,
+            k: 4096,
+            noise_rank: 128,
+            a: MatrixMerkleProof {
+                proof: mp.clone(),
+                row_indices: vec![0],
             },
-            checker_coords: vec![(0, 0)],
-            raw_tail: Vec::new(),
-            ticket_digest: [0x33; 32],
+            bt: MatrixMerkleProof {
+                proof: mp,
+                row_indices: vec![0],
+            },
+            moe: None,
         },
         reported_hs: 1_000_000.0,
     }

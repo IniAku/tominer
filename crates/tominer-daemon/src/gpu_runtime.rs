@@ -17,19 +17,19 @@ use tokio::sync::{mpsc, watch};
 use tominer_core::config::ResolvedConfig;
 use tominer_core::exit_codes::{EXIT_ALL_GPUS_RETIRED, EXIT_GPU_FAULT};
 use tominer_core::pause_mask::RigPauseTable;
-use tominer_core::protocol::{ActiveJob, MatrixMerkleProof, PearlMiningParams};
+use tominer_core::protocol::{ActiveJob, PearlMiningParams};
 use tominer_core::types::{GpuLifecycleState, PciBusId, RigRuntimeSnapshot, RuntimeStage};
 use tominer_hal::cuda::CudaBackend;
 use tominer_hal::hip::HipBackend;
 use tominer_hal::{
-    ComputeBackend, ExecutionGraph, GpuDevice, GpuIdentity, GraphBuildSpec, JobDeviceBindings,
-    PearlGeometry, SliceLaunchArgs, StreamPriority, TileDispatchConfig, Vendor, VerifiedBundle,
+    ComputeBackend, GpuDevice, GpuIdentity, PearlGeometry, StreamPriority, TileDispatchConfig,
+    Vendor, VerifiedBundle,
 };
 use tominer_pearl::{
-    compute_header_hash, prepare_gpu_job, ramp_up_delay_for_gpu, run_startup_selftest, AbortFanout,
-    CandidateHit, CandidateSender, FleetHealthTracker, FrozenNonceFrame, GpuChallengeRunner,
-    GpuHashrateMeter, NoncePartition, ProofWorker, ProofWorkerConfig, ProofWorkerEvent,
-    SelfTestFaultInjection, SliceExecutor, MERKLE_CHUNK_BYTES,
+    compute_header_hash, prepare_gpu_job_with_version, ramp_up_delay_for_gpu, run_startup_selftest,
+    AbortFanout, CandidateHit, FrozenNonceFrame, GpuChallengeRunner, GpuHashrateMeter,
+    NoncePartition, ProofWorker, ProofWorkerConfig, ProofWorkerEvent, SelfTestFaultInjection,
+    SliceExecutor, StalePolicy,
 };
 use tominer_stratum::{ChallengeDispatchMsg, PoolManagerHandle};
 use tracing::{debug, error, info, warn};
@@ -52,7 +52,7 @@ pub(crate) fn compute_slice_dispatch(
     tile_cfg: &TileDispatchConfig,
     next_row_start: u32,
 ) -> (u32, u32) {
-    let remaining = params.m.saturating_sub(next_row_start);
+    let remaining = params.search_m().saturating_sub(next_row_start);
     let h = params.rows_pattern.max(1);
     let w = params.cols_pattern.max(1);
 
@@ -85,7 +85,7 @@ pub struct GpuComputeRuntime {
     shutdown: Arc<AtomicBool>,
     abort_fanout: Arc<AbortFanout>,
     threads: Vec<JoinHandle<()>>,
-    proof_worker: Option<ProofWorker>,
+    proof_worker: Arc<std::sync::RwLock<Option<ProofWorker>>>,
     submitted_shares: Arc<Mutex<VecDeque<PciBusId>>>,
 }
 
@@ -103,8 +103,37 @@ impl GpuComputeRuntime {
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
-        if let Some(pw) = self.proof_worker.take() {
+        if let Some(pw) = self.proof_worker.write().ok().and_then(|mut g| g.take()) {
             pw.shutdown();
+        }
+    }
+}
+
+struct FleetHealthTracker {
+    retired: Vec<bool>,
+}
+
+impl FleetHealthTracker {
+    fn new(pcis: Vec<String>) -> Self {
+        Self {
+            retired: vec![false; pcis.len()],
+        }
+    }
+
+    fn mark_active(&mut self, gpu_idx: usize) {
+        if let Some(slot) = self.retired.get_mut(gpu_idx) {
+            *slot = false;
+        }
+    }
+
+    fn retire_gpu(&mut self, gpu_idx: usize, _reason: &str) -> Option<i32> {
+        if let Some(slot) = self.retired.get_mut(gpu_idx) {
+            *slot = true;
+        }
+        if self.retired.iter().all(|&r| r) {
+            Some(EXIT_ALL_GPUS_RETIRED)
+        } else {
+            None
         }
     }
 }
@@ -325,17 +354,23 @@ where
     let submitted_for_proof = Arc::clone(&submitted_shares);
     let snap_for_proof = Arc::clone(&snapshot);
     let trigger_for_proof = trigger_exit.clone();
+    let mut consecutive_pow_ref_errors = vec![0u32; targets.len()];
 
     let proof_worker = match ProofWorker::spawn(
         ProofWorkerConfig {
-            gpu_count: targets.len(),
-            send_stales: cfg.send_stales,
+            stale_policy: StalePolicy {
+                send_stales: cfg.send_stales,
+                ..StalePolicy::default()
+            },
             ..ProofWorkerConfig::default()
         },
         Arc::clone(&current_job_gen),
         move |ev| match ev {
             ProofWorkerEvent::Verified(share) => {
                 let pci = share.pci_bus_id.clone();
+                for c in &mut consecutive_pow_ref_errors {
+                    *c = 0;
+                }
                 if let Err(err) = pool_for_proof.submit_share(*share) {
                     warn!(error = %err, "failed to enqueue verified share to PoolManager");
                 } else if let Ok(mut q) = submitted_for_proof.lock() {
@@ -346,7 +381,7 @@ where
                 }
             }
             ProofWorkerEvent::StaleDropped { .. } => {}
-            ProofWorkerEvent::ComputeError {
+            ProofWorkerEvent::PowRefMismatch {
                 gpu_index,
                 pci_bus_id,
                 ..
@@ -363,10 +398,13 @@ where
                     }
                     next
                 });
-            }
-            ProofWorkerEvent::FaultEscalation { gpu_index, .. } => {
-                error!(gpu = gpu_index, "consecutive CPU pow_ref errors exceeded threshold; exiting 72");
-                trigger_for_proof(EXIT_GPU_FAULT);
+                if let Some(cnt) = consecutive_pow_ref_errors.get_mut(gpu_index as usize) {
+                    *cnt = cnt.saturating_add(1);
+                    if *cnt >= 8 {
+                        error!(gpu = gpu_index, "consecutive CPU pow_ref errors exceeded threshold; exiting 72");
+                        trigger_for_proof(EXIT_GPU_FAULT);
+                    }
+                }
             }
         },
     ) {
@@ -378,7 +416,7 @@ where
         }
     };
 
-    let proof_tx = proof_worker.sender().expect("fresh ProofWorker sender");
+    let proof_worker_shared = Arc::new(std::sync::RwLock::new(Some(proof_worker)));
     let abort_fanout = Arc::new(AbortFanout::new());
     let shutdown = Arc::new(AtomicBool::new(false));
     let session_salt = NoncePartition::resolve_session_salt();
@@ -398,7 +436,7 @@ where
         let abort_fanout = Arc::clone(&abort_fanout);
         let shutdown = Arc::clone(&shutdown);
         let fleet = Arc::clone(&fleet);
-        let proof_tx = proof_tx.clone();
+        let proof_worker_ref = Arc::clone(&proof_worker_shared);
         let job_rx = pool_handle.job_receiver();
         let current_job_gen = Arc::clone(&current_job_gen);
         let challenge_rx = Arc::clone(&shared_challenge_rx);
@@ -426,7 +464,7 @@ where
                     abort_fanout,
                     shutdown,
                     fleet,
-                    proof_tx,
+                    proof_worker_ref,
                     job_rx,
                     current_job_gen,
                     challenge_rx,
@@ -444,7 +482,7 @@ where
         shutdown,
         abort_fanout,
         threads,
-        proof_worker: Some(proof_worker),
+        proof_worker: proof_worker_shared,
         submitted_shares,
     })
 }
@@ -461,7 +499,7 @@ fn run_single_gpu_loop<F>(
     abort_fanout: Arc<AbortFanout>,
     shutdown: Arc<AtomicBool>,
     fleet: Arc<Mutex<FleetHealthTracker>>,
-    proof_tx: CandidateSender,
+    proof_worker: Arc<std::sync::RwLock<Option<ProofWorker>>>,
     mut job_rx: watch::Receiver<Option<ActiveJob>>,
     current_job_gen: Arc<AtomicU64>,
     challenge_rx: Arc<Mutex<mpsc::Receiver<ChallengeDispatchMsg>>>,
@@ -598,10 +636,8 @@ fn run_single_gpu_loop<F>(
     let mut active_job: Option<Arc<ActiveJob>> = None;
     let mut active_gpu_job: Option<tominer_pearl::PreparedGpuJob> = None;
     let mut active_frame: Option<Arc<FrozenNonceFrame>> = None;
-    let mut active_zero_cache: Option<Arc<tominer_pearl::ZeroCvCache>> = None;
     let mut active_tile_cfg: Option<TileDispatchConfig> = None;
-    let mut active_graph: Option<Box<dyn ExecutionGraph>> = None;
-    let mut graph_launch_enabled = false;
+    let mut current_nonce: u64 = 0;
     let mut next_row_start: u32 = 0;
 
     while !shutdown.load(Ordering::Acquire) {
@@ -646,24 +682,25 @@ fn run_single_gpu_loop<F>(
                 Some(job) => {
                     let is_new = active_job
                         .as_ref()
-                        .map(|j| j.job_generation != job.job_generation)
+                        .map(|j| {
+                            j.job_generation != job.job_generation
+                                || j.params != job.params
+                                || j.cert_version != job.cert_version
+                        })
                         .unwrap_or(true);
                     if is_new {
                         let _ = dev.reset_l2_persistence(active_stream);
-                        if let Some(old_graph) = active_graph.take() {
-                            let _ = old_graph.teardown();
-                        }
-                        graph_launch_enabled = false;
                         if let Some(old) = active_gpu_job.take() {
                             old.free_all(dev.as_ref());
                         }
                         current_job_gen.store(job.job_generation, Ordering::Release);
-                        match prepare_gpu_job(
+                        match prepare_gpu_job_with_version(
                             dev.as_ref(),
                             lane.jobprep_module(),
                             shadow_stream,
                             &job.header_76b,
                             job.params,
+                            job.cert_version,
                         ) {
                             Ok(prep) => {
                                 let geom = PearlGeometry {
@@ -675,56 +712,14 @@ fn run_single_gpu_loop<F>(
                                     tile_w: job.params.cols_pattern,
                                 };
                                 let tile_cfg = lane.default_tile_config(&geom);
-                                let persist_bytes = tile_cfg.a_band_bytes.min(prep.a_buf.bytes);
+                                let persist_bytes = tile_cfg.a_band_bytes.min(prep.noise_a_buf.bytes);
                                 if persist_bytes > 0 {
                                     let _ = dev.configure_l2_persistence(
                                         active_stream,
-                                        prep.a_buf.ptr,
+                                        prep.noise_a_buf.ptr,
                                         persist_bytes,
                                         0.75,
                                     );
-                                }
-
-                                // Attempt pre-instantiated micro-batch / conditional execution graph;
-                                // cleanly falls back to zero-alloc `SliceExecutor` when unsupported.
-                                let graph_spec = GraphBuildSpec {
-                                    geometry: geom,
-                                    tile_config: tile_cfg,
-                                    enable_conditional_cancel: identity.vendor == Vendor::Nvidia,
-                                    enable_shadow_stream: true,
-                                };
-                                match lane.build_execution_graph(&graph_spec) {
-                                    Ok(mut graph) => {
-                                        let bindings = JobDeviceBindings {
-                                            job_generation: job.job_generation,
-                                            a_buf: prep.a_buf,
-                                            b_t_buf: prep.b_t_buf,
-                                            header_buf: prep.k_job_buf,
-                                            target_buf: slice_exec.target_buf(),
-                                            hit_ring_buf: slice_exec.hit_ring_buf(),
-                                            hit_count_buf: slice_exec.hit_count_buf(),
-                                            hit_ring_capacity: slice_exec.hit_ring_cap(),
-                                        };
-                                        if let Err(err) = graph.update_job_bindings(&bindings) {
-                                            debug!(
-                                                gpu = gpu_idx,
-                                                error = %err,
-                                                "execution graph job binding failed; using SliceExecutor"
-                                            );
-                                            let _ = graph.teardown();
-                                        } else {
-                                            graph_launch_enabled =
-                                                graph.supports_device_conditional();
-                                            active_graph = Some(graph);
-                                        }
-                                    }
-                                    Err(err) => {
-                                        debug!(
-                                            gpu = gpu_idx,
-                                            error = %err,
-                                            "execution graph unavailable; using SliceExecutor"
-                                        );
-                                    }
                                 }
 
                                 let frame = Arc::new(FrozenNonceFrame {
@@ -735,8 +730,6 @@ fn run_single_gpu_loop<F>(
                                     root_a: prep.root_a,
                                     root_b: prep.root_b,
                                 });
-                                slice_exec.reset_sync_warmup();
-                                active_zero_cache = Some(Arc::new(prep.zero_cv_cache.clone()));
                                 active_frame = Some(frame);
                                 active_gpu_job = Some(prep);
                                 active_tile_cfg = Some(tile_cfg);
@@ -753,14 +746,13 @@ fn run_single_gpu_loop<F>(
                                 break;
                             }
                         }
+                    } else {
+                        // Same geometry & cert_version (e.g. difficulty/target update): refresh ActiveJob.
+                        active_job = Some(Arc::new(job));
                     }
                 }
                 None => {
                     let _ = dev.reset_l2_persistence(active_stream);
-                    if let Some(old_graph) = active_graph.take() {
-                        let _ = old_graph.teardown();
-                    }
-                    graph_launch_enabled = false;
                     if let Some(old) = active_gpu_job.take() {
                         old.free_all(dev.as_ref());
                     }
@@ -772,11 +764,10 @@ fn run_single_gpu_loop<F>(
             }
         }
 
-        let (Some(job), Some(gpu_job), Some(frame), Some(zero_cache), Some(tile_cfg)) = (
+        let (Some(job), Some(gpu_job), Some(frame), Some(tile_cfg)) = (
             active_job.as_ref(),
             active_gpu_job.as_ref(),
             active_frame.as_ref(),
-            active_zero_cache.as_ref(),
             active_tile_cfg,
         ) else {
             thread::sleep(Duration::from_millis(25));
@@ -785,74 +776,48 @@ fn run_single_gpu_loop<F>(
 
         // 4. Launch a dynamically sized micro-slice on `active_stream` with zero hot-loop allocs.
         let p = job.params;
-        let (slice_rows, nonce_count) = compute_slice_dispatch(&p, &tile_cfg, next_row_start);
-        let nonce_base = nonce_part.next_range(nonce_count as u64);
+        let search_m = p.search_m();
+        let (slice_rows, _) = compute_slice_dispatch(&p, &tile_cfg, next_row_start);
+        if next_row_start == 0 {
+            current_nonce = nonce_part.next_range(1);
+        }
         let expected_epoch = cancel_atomic.load(Ordering::Acquire);
 
         let slice_start = Instant::now();
-        let mut launched_via_graph = false;
-        if graph_launch_enabled {
-            if let Some(ref mut graph) = active_graph {
-                let launch_args = SliceLaunchArgs {
-                    job_generation: job.job_generation,
-                    nonce_start: nonce_base,
-                    row_start: next_row_start,
-                    row_count: slice_rows,
-                    expected_cancel_epoch: expected_epoch,
-                };
-                match slice_exec
-                    .prepare_buffers_for_launch(dev.as_ref(), active_stream, &job.target_be)
-                    .and_then(|()| graph.launch_slice(active_stream, &launch_args))
-                {
-                    Ok(()) => {
-                        launched_via_graph = true;
-                    }
-                    Err(err) => {
-                        debug!(
-                            gpu = gpu_idx,
-                            error = %err,
-                            "execution graph launch unavailable; falling back to SliceExecutor"
-                        );
-                        graph_launch_enabled = false;
-                    }
-                }
-            } else {
-                graph_launch_enabled = false;
-            }
-        }
-
-        let slice_res = if launched_via_graph {
-            slice_exec
-                .sync_stream(
+        let slice_res = (|| -> Result<Vec<tominer_hal::HitRecord>, tominer_pearl::SelfTestError> {
+            if next_row_start == 0 {
+                gpu_job.prepare_nonce_on_stream(
                     dev.as_ref(),
+                    lane.jobprep_module(),
                     active_stream,
-                    Some(cancel_atomic),
-                    expected_epoch,
-                )
-                .and_then(|()| slice_exec.collect_hits(dev.as_ref()))
-        } else {
-            slice_exec.execute_slice(
+                    current_nonce,
+                    job.cert_version,
+                )?;
+            }
+            slice_exec.launch_slice_async(
                 dev.as_ref(),
                 active_stream,
                 gpu_job,
                 &job.target_be,
                 next_row_start,
                 slice_rows,
-                nonce_base,
-                nonce_count,
+                current_nonce,
                 job.job_generation,
                 cancel_pinned.device_ptr,
-                Some(cancel_atomic),
                 expected_epoch,
-            )
-        };
+            )?;
+            dev.stream_synchronize(active_stream)?;
+            slice_exec.collect_hits_after_sync(dev.as_ref())
+        })();
 
         match slice_res {
             Ok(hits) => {
                 let elapsed = slice_start.elapsed();
                 let slice_tiles = ((slice_rows / p.rows_pattern) as u64)
                     * ((p.n / p.cols_pattern) as u64);
-                let _ = meter.record_slice(slice_tiles, nonce_count as u64, elapsed);
+                let macs_per_tile =
+                    (p.rows_pattern as u64) * (p.cols_pattern as u64) * (p.k as u64);
+                let _ = meter.record_slice(slice_tiles, macs_per_tile, elapsed);
                 let snap = meter.snapshot();
                 let hs = snap.hashrate_1m_hs.max(snap.hashrate_instant_hs);
                 update_gpu_snapshot(&snapshot, Some(&pci_bus_id), gpu_idx, |g| {
@@ -861,32 +826,29 @@ fn run_single_gpu_loop<F>(
                     g.hashrate = hs;
                 });
 
-                for &rec in hits {
-                    let a_leaf =
-                        ((rec.tile_row as u64) * (p.k as u64)) / (MERKLE_CHUNK_BYTES as u64);
-                    let b_leaf =
-                        ((rec.tile_col as u64) * (p.k as u64)) / (MERKLE_CHUNK_BYTES as u64);
-                    if let (Ok(a_proof), Ok(b_proof)) = (
-                        gpu_job.open_a_merkle_proof(dev.as_ref(), a_leaf),
-                        gpu_job.open_b_merkle_proof(dev.as_ref(), b_leaf),
-                    ) {
+                for &rec in &hits {
+                    if let Ok(plain_proof) =
+                        gpu_job.open_plain_proof(rec.nonce, rec.tile_row, rec.tile_col)
+                    {
                         let cand = CandidateHit {
                             gpu_index: gpu_idx,
                             pci_bus_id: pci_bus_id.clone(),
                             job: Arc::clone(job),
                             frame: Arc::clone(frame),
-                            zero_cv_cache: Arc::clone(zero_cache),
                             hit_record: rec,
-                            matrix_proof: MatrixMerkleProof { a_proof, b_proof },
-                            raw_tail: Vec::new(),
+                            plain_proof,
                             reported_hs: hs,
                         };
-                        let _ = proof_tx.try_send(cand);
+                        if let Ok(pw_guard) = proof_worker.read() {
+                            if let Some(ref pw) = *pw_guard {
+                                let _ = pw.try_submit_candidate(cand);
+                            }
+                        }
                     }
                 }
 
                 next_row_start += slice_rows;
-                if next_row_start >= p.m {
+                if next_row_start >= search_m {
                     next_row_start = 0;
                 }
             }
@@ -900,9 +862,6 @@ fn run_single_gpu_loop<F>(
 
     abort_fanout.unregister_gpu(gpu_idx);
     let _ = dev.reset_l2_persistence(active_stream);
-    if let Some(old_graph) = active_graph.take() {
-        let _ = old_graph.teardown();
-    }
     slice_exec.free_all(dev.as_ref());
     if let Some(old) = active_gpu_job.take() {
         old.free_all(dev.as_ref());
@@ -982,11 +941,11 @@ mod tests {
 
     #[test]
     fn compute_slice_dispatch_aligns_rows_and_scales_nonces_across_geometries() {
-        // Small smoke geometry: 256x512x256 (8x16)
+        // Small smoke geometry: 257x512x2048 (search_m = 256, 8x16)
         let smoke = PearlMiningParams {
-            m: 256,
+            m: 257,
             n: 512,
-            k: 256,
+            k: 2048,
             rank: 128,
             rows_pattern: 8,
             cols_pattern: 16,
@@ -1003,7 +962,7 @@ mod tests {
         assert_eq!(rows % smoke.rows_pattern, 0);
         assert_eq!(nonces, MAX_NONCES_PER_SLICE);
 
-        // Full default geometry: 16384x65536x8192 (8x16) with 1024-row band
+        // Full default geometry: 4097x32768x4096 (search_m = 4096, 16x16) with 1024-row band
         let full = PearlMiningParams::default_arch();
         let full_cfg = TileDispatchConfig {
             slice_rows: 1024,
@@ -1015,7 +974,7 @@ mod tests {
         let (rows_full, nonces_full) = compute_slice_dispatch(&full, &full_cfg, 0);
         assert_eq!(rows_full, 1024);
         assert_eq!(rows_full % full.rows_pattern, 0);
-        assert_eq!(nonces_full, 2);
+        assert_eq!(nonces_full, 8);
 
         // Non-aligned slice_rows & tail remainder cap
         let unaligned_cfg = TileDispatchConfig {
@@ -1027,9 +986,10 @@ mod tests {
         };
         let (rows_aligned, _) = compute_slice_dispatch(&full, &unaligned_cfg, 0);
         assert_eq!(rows_aligned, 1024);
-        let (rows_tail, nonces_tail) = compute_slice_dispatch(&full, &unaligned_cfg, 16384 - 512);
+        let tail_start = full.search_m().saturating_sub(512);
+        let (rows_tail, nonces_tail) = compute_slice_dispatch(&full, &unaligned_cfg, tail_start);
         assert_eq!(rows_tail, 512);
-        assert_eq!(nonces_tail, 4);
+        assert_eq!(nonces_tail, 16);
 
         // slice_rows smaller than rows_pattern clamps up to rows_pattern
         let tiny_cfg = TileDispatchConfig {

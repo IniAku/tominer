@@ -16,6 +16,11 @@
 #define __align__(n) __attribute__((aligned(n)))
 #define __launch_bounds__(...) __attribute__((launch_bounds(__VA_ARGS__)))
 
+struct __attribute__((aligned(8))) uint2 {
+    unsigned int x;
+    unsigned int y;
+};
+
 struct __attribute__((aligned(16))) uint4 {
     unsigned int x;
     unsigned int y;

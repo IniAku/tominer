@@ -1,5 +1,6 @@
-// Clean-room PearlHash / NoisyGEMM mathematical constants, noise mixer,
-// target comparison, PTX cache-bypass helpers, and host/device HitRecord ABI.
+// Clean-room PearlHash / NoisyGEMM mathematical constants, low-rank noise primitives,
+// jackpot transcript hashing, little-endian U256 bound comparison, PTX cache-bypass helpers,
+// and host/device HitRecord ABI.
 // Exact bit-for-bit mirror of `kernels/hip/common/pearl_math.h` and `pow_ref.rs`.
 #ifndef TOMINER_CUDA_PEARL_MATH_CUH
 #define TOMINER_CUDA_PEARL_MATH_CUH
@@ -10,28 +11,24 @@
 namespace tominer {
 namespace pearl {
 
-// "TOMINER-PEARL-JOB-DOMAIN-V1\0\0\0\0\0" as 8 little-endian u32 words.
-static constexpr uint32_t KEY_PEARL_JOB_DOMAIN_WORDS[8] = {
-    0x494D4F54u, 0x2D52454Eu, 0x52414550u, 0x4F4A2D4Cu,
-    0x4F442D42u, 0x4E49414Du, 0x0031562Du, 0x00000000u
+// Padded 32-byte seed labels ("A_tensor\0..." and "B_tensor\0...") as 8 little-endian u32 words.
+static constexpr uint32_t SEED_LABEL_A_WORDS[8] = {
+    0x65745F41u, 0x726F736Eu, 0u, 0u, 0u, 0u, 0u, 0u
 };
-
-// "TOMINER-PEARL-TICKET-DIGEST-V1\0\0" as 8 little-endian u32 words.
-static constexpr uint32_t KEY_PEARL_TICKET_DOMAIN_WORDS[8] = {
-    0x494D4F54u, 0x2D52454Eu, 0x52414550u, 0x49542D4Cu,
-    0x54454B43u, 0x4749442Du, 0x2D545345u, 0x00003156u
+static constexpr uint32_t SEED_LABEL_B_WORDS[8] = {
+    0x65745F42u, 0x726F736Eu, 0u, 0u, 0u, 0u, 0u, 0u
 };
-
-// Quantize raw byte to signed int7 in [-64, 63].
-__device__ __forceinline__ int8_t quantize_int7(uint8_t b) {
-    return static_cast<int8_t>(static_cast<int32_t>(b & 0x7Fu) - 64);
-}
 
 __device__ __forceinline__ uint32_t rotl32(uint32_t v, uint32_t s) {
     s &= 31u;
     return s ? ((v << s) | (v >> (32u - s))) : v;
 }
 
+__device__ __forceinline__ uint32_t mul_hi_u32(uint32_t a, uint32_t b) {
+    return static_cast<uint32_t>((static_cast<uint64_t>(a) * static_cast<uint64_t>(b)) >> 32);
+}
+
+// Kept for `vram_check.cu` non-temporal DRAM pattern stress testing.
 __device__ __forceinline__ uint32_t mix32(uint32_t x) {
     x ^= x >> 16;
     x *= 0x85EBCA6Bu;
@@ -41,54 +38,64 @@ __device__ __forceinline__ uint32_t mix32(uint32_t x) {
     return x;
 }
 
-__device__ __forceinline__ int32_t pearl_noise32(
-    const uint32_t s[8],
-    uint32_t row,
-    uint32_t col
-) {
-    uint32_t x = s[0]
-               ^ (row * 0x9E3779B1u)
-               ^ (col * 0x85EBCA77u)
-               ^ rotl32(s[1], row)
-               ^ rotl32(s[2], col);
-    return static_cast<int32_t>(mix32(x));
+__device__ __forceinline__ uint32_t shfl_xor_u32(uint32_t mask, uint32_t val, int lane_mask) {
+#if defined(__CUDA_ARCH__)
+    uint32_t ret;
+    asm volatile(
+        "shfl.sync.bfly.b32 %0, %1, %2, 31, %3;"
+        : "=r"(ret)
+        : "r"(val), "r"(lane_mask), "r"(mask)
+    );
+    return ret;
+#else
+    (void)mask;
+    (void)lane_mask;
+    return val;
+#endif
 }
 
-// Compute per-nonce seed S_nu (8 LE u32 words) from K_job, nonce, and geometry.
-__device__ __forceinline__ void compute_nonce_seed(
-    const uint32_t k_job_words[8],
-    uint64_t nonce,
-    uint32_t m,
-    uint32_t n,
-    uint32_t k,
-    uint32_t rank,
-    uint32_t out_s_nu[8]
-) {
-    uint8_t msg[24];
-    blake3::store_le64(msg + 0,  nonce);
-    blake3::store_le32(msg + 8,  m);
-    blake3::store_le32(msg + 12, n);
-    blake3::store_le32(msg + 16, k);
-    blake3::store_le32(msg + 20, rank);
+__device__ __forceinline__ void sync_warp(uint32_t mask = 0xFFFFFFFFu) {
+#if defined(__CUDA_ARCH__)
+    asm volatile("bar.warp.sync %0;" :: "r"(mask) : "memory");
+#else
+    (void)mask;
+#endif
+}
 
-    uint8_t digest[32];
-    blake3::blake3_keyed_hash_short(k_job_words, msg, 24u, digest);
+// Keyed BLAKE3 block generator matching `pow_ref::get_random_hash`.
+__device__ __forceinline__ void get_random_hash_words(
+    uint32_t       index,
+    uint32_t       is_b,
+    const uint32_t key_words[8],
+    uint32_t       prepend_index,
+    uint32_t       out_words[8]
+) {
+    uint32_t msg_words[16];
     #pragma unroll
-    for (uint32_t i = 0; i < 8u; ++i) {
-        out_s_nu[i] = blake3::load_le32(digest + (i << 2));
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        msg_words[i] = 0u;
     }
+    msg_words[prepend_index] = 1u + index;
+    msg_words[8] = is_b ? SEED_LABEL_B_WORDS[0] : SEED_LABEL_A_WORDS[0];
+    msg_words[9] = SEED_LABEL_A_WORDS[1];
+    #pragma unroll
+    for (uint32_t i = 10u; i < 16u; ++i) {
+        msg_words[i] = 0u;
+    }
+    blake3::blake3_keyed_64b(key_words, msg_words, out_words);
 }
 
-// Big-endian lexicographic comparison: returns true iff digest <= target_be.
-__device__ __forceinline__ bool meets_target_be(
-    const uint8_t digest[32],
-    const uint8_t target_be[32]
+// Little-endian U256 comparison: returns true iff U256(hash_words) <= U256(bound_le_words).
+__device__ __forceinline__ bool meets_bound_le(
+    const uint32_t hash_words[8],
+    const uint32_t bound_le_words[8]
 ) {
-    for (uint32_t i = 0; i < 32u; ++i) {
-        if (digest[i] < target_be[i]) {
+    #pragma unroll
+    for (int i = 7; i >= 0; --i) {
+        if (hash_words[i] < bound_le_words[i]) {
             return true;
         }
-        if (digest[i] > target_be[i]) {
+        if (hash_words[i] > bound_le_words[i]) {
             return false;
         }
     }
@@ -116,6 +123,7 @@ __device__ __forceinline__ void st_global_wt_u32(uint32_t* ptr, uint32_t val) {
 }
 
 // Host/device shared hit record appended atomically to the pinned hit ring.
+// `ticket_digest` holds the 32-byte `hash_jackpot`; `sample_words` holds `jackpot_msg[0..8]`.
 struct alignas(8) HitRecord {
     uint64_t nonce;
     uint32_t tile_row;
@@ -129,111 +137,38 @@ struct alignas(8) HitRecord {
 static_assert(sizeof(HitRecord) == 96, "HitRecord must be exactly 96 bytes");
 static_assert(alignof(HitRecord) == 8, "HitRecord must be 8-byte aligned");
 
-// Shared epilogue: evaluates `nonce_count` nonces over the already-computed `cell_acc`
-// (for `tid < tile_cells`), computes C_tile + D_ticket, and appends hits to `hit_ring`.
-__device__ __forceinline__ void evaluate_nonces_and_emit_hits(
-    uint32_t                     tid,
-    uint32_t                     tile_cells,
-    uint32_t                     row_base,
-    uint32_t                     col_base,
-    uint32_t                     tr,
-    uint32_t                     tc,
-    int32_t                      cell_acc,
-    const uint32_t               s_k_job[8],
-    const uint8_t                s_root_a[32],
-    const uint8_t                s_root_b[32],
-    const uint8_t                s_target_be[32],
-    uint32_t                     m,
-    uint32_t                     n,
-    uint32_t                     k,
-    uint32_t                     rank,
-    uint64_t                     blk_nonce_base,
-    uint32_t                     nonce_count,
+// Hashes a tile's 16-word `jackpot_msg` under `a_noise_seed_words`, tests `bound_le_words`,
+// and atomically appends a `HitRecord` if the bound is satisfied.
+__device__ __forceinline__ void jackpot_hash_check_and_emit(
+    const uint32_t               a_noise_seed_words[8],
+    const uint32_t               bound_le_words[8],
+    const uint32_t               jackpot_msg[16],
+    uint64_t                     nonce,
+    uint32_t                     tile_row,
+    uint32_t                     tile_col,
     uint64_t                     job_gen,
-    const uint32_t* __restrict__ cancel_epoch_ptr,
-    uint32_t                     expected_epoch,
     HitRecord*      __restrict__ hit_ring,
     uint32_t*       __restrict__ hit_count_ptr,
-    uint32_t                     hit_ring_cap,
-    uint32_t                     s_nu[8],
-    int32_t                      s_c_tile[256],
-    uint32_t&                    s_cancelled
+    uint32_t                     hit_ring_cap
 ) {
-    for (uint32_t ni = 0u; ni < nonce_count; ++ni) {
-        if ((ni & 15u) == 0u && cancel_epoch_ptr != nullptr) {
-            if (tid == 0u) {
-                uint32_t cur_epoch = ld_global_cv_u32(cancel_epoch_ptr);
-                s_cancelled = (cur_epoch != expected_epoch) ? 1u : 0u;
-            }
-            __syncthreads();
-            if (s_cancelled != 0u) {
-                return;
-            }
-        }
+    uint32_t hash_words[8];
+    blake3::blake3_keyed_64b(a_noise_seed_words, jackpot_msg, hash_words);
 
-        uint64_t nonce = blk_nonce_base + static_cast<uint64_t>(ni);
-        if (tid == 0u) {
-            compute_nonce_seed(s_k_job, nonce, m, n, k, rank, s_nu);
-        }
-        __syncthreads();
-
-        if (tid < tile_cells) {
-            int32_t noise = pearl_noise32(s_nu, row_base + tr, col_base + tc);
-            s_c_tile[tid] = static_cast<int32_t>(
-                static_cast<uint32_t>(cell_acc) + static_cast<uint32_t>(noise)
-            );
-        }
-        __syncthreads();
-
-        if (tid == 0u) {
-            uint8_t c_tile_hash[32];
-            blake3::blake3_keyed_hash_multi(
-                s_k_job,
-                reinterpret_cast<const uint8_t*>(s_c_tile),
-                tile_cells * 4u,
-                c_tile_hash
-            );
-
-            uint8_t ticket_msg[112];
+    if (meets_bound_le(hash_words, bound_le_words)) {
+        uint32_t slot = atomicAdd(hit_count_ptr, 1u);
+        if (slot < hit_ring_cap) {
+            HitRecord& rec = hit_ring[slot];
+            rec.nonce = nonce;
+            rec.tile_row = tile_row;
+            rec.tile_col = tile_col;
             #pragma unroll
-            for (uint32_t i = 0u; i < 32u; ++i) {
-                ticket_msg[i] = s_root_a[i];
-                ticket_msg[32u + i] = s_root_b[i];
-                ticket_msg[80u + i] = c_tile_hash[i];
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                blake3::store_le32(rec.ticket_digest + (i << 2), hash_words[i]);
+                rec.sample_words[i] = static_cast<int32_t>(jackpot_msg[i]);
             }
-            blake3::store_le64(ticket_msg + 64u, nonce);
-            blake3::store_le32(ticket_msg + 72u, row_base);
-            blake3::store_le32(ticket_msg + 76u, col_base);
-
-            uint8_t ticket_digest[32];
-            blake3::blake3_keyed_hash_multi(
-                KEY_PEARL_TICKET_DOMAIN_WORDS,
-                ticket_msg,
-                112u,
-                ticket_digest
-            );
-
-            if (meets_target_be(ticket_digest, s_target_be)) {
-                uint32_t slot = atomicAdd(hit_count_ptr, 1u);
-                if (slot < hit_ring_cap) {
-                    HitRecord& rec = hit_ring[slot];
-                    rec.nonce = nonce;
-                    rec.tile_row = row_base;
-                    rec.tile_col = col_base;
-                    #pragma unroll
-                    for (uint32_t i = 0u; i < 32u; ++i) {
-                        rec.ticket_digest[i] = ticket_digest[i];
-                    }
-                    #pragma unroll
-                    for (uint32_t i = 0u; i < 8u; ++i) {
-                        rec.sample_words[i] = (i < tile_cells) ? s_c_tile[i] : 0;
-                    }
-                    rec.job_gen = job_gen;
-                    rec._pad = 0ull;
-                }
-            }
+            rec.job_gen = job_gen;
+            rec._pad = 0ull;
         }
-        __syncthreads();
     }
 }
 

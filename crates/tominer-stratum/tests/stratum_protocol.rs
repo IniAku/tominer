@@ -19,24 +19,31 @@ use tominer_stratum::{
     DEFAULT_AGENT,
 };
 
-fn sample_proof(tail_len: usize, nonce: u64) -> PlainProof {
+fn sample_proof(variant: usize, nonce: u64) -> PlainProof {
+    let mut chunk = [0xAB; 1024];
+    chunk[..8].copy_from_slice(&nonce.to_le_bytes());
+    chunk[8] = (variant & 0xff) as u8;
     let mp = MerkleProof {
-        leaf_index: 7,
-        leaf_data: vec![0xCD; 32],
-        sibling_hashes: vec![[0x12; 32]],
-        tree_depth: 1,
-        root_hash: [0x34; 32],
+        leaf_data: vec![chunk],
+        leaf_indices: vec![0],
+        total_leaves: 4,
+        root: [0x34; 32],
+        siblings: vec![[0x12; 32], [0x23; 32]],
     };
     PlainProof {
-        header_hash: [0x56; 32],
-        nonce,
-        matrix_proof: MatrixMerkleProof {
-            a_proof: mp.clone(),
-            b_proof: mp,
+        m: 4097,
+        n: 32768,
+        k: 4096,
+        noise_rank: 128,
+        a: MatrixMerkleProof {
+            proof: mp.clone(),
+            row_indices: vec![0],
         },
-        checker_coords: vec![(1, 2), (3, 4)],
-        raw_tail: vec![0x99; tail_len],
-        ticket_digest: [0x78; 32],
+        bt: MatrixMerkleProof {
+            proof: mp,
+            row_indices: vec![0],
+        },
+        moe: None,
     }
 }
 
@@ -65,7 +72,7 @@ async fn write_json_line(writer: &mut tokio::net::tcp::WriteHalf<'_>, val: &Valu
     let _ = writer.flush().await;
 }
 
-/// STR-01: V2 named-object `mining.authorize` (no `subscribe`), gzip negotiation & default zstd.
+/// STR-01: V2 named-object `mining.authorize` (no `subscribe`), gzip/zstd negotiation & default raw.
 #[tokio::test]
 async fn str_01_v2_auth_and_negotiate() {
     for (enc_resp, expected_enc) in [
@@ -74,8 +81,12 @@ async fn str_01_v2_auth_and_negotiate() {
             ProofEncoding::Gzip,
         ),
         (
-            json!({"id": 1, "result": true, "error": null}),
+            json!({"id": 1, "result": true, "error": null, "encoding": "zstd"}),
             ProofEncoding::Zstd,
+        ),
+        (
+            json!({"id": 1, "result": true, "error": null}),
+            ProofEncoding::Raw,
         ),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -617,13 +628,14 @@ async fn str_07_pearl_challenge_dedup_cancel_and_missing_seed() {
     let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
 }
 
-/// STR-08: `mining.submit` PlainProof round-trip (`0 B` and `64 B` tail_patch) in V2 zstd/gzip & V1.
+/// STR-08: `mining.submit` PlainProof round-trip (`0 B` and `64 B` tail_patch) in V2 zstd/gzip/raw & V1.
 #[tokio::test]
 async fn str_08_mining_submit_plain_proof_decode() {
-    for (legacy, enc_str, enc) in [
-        (false, "zstd", ProofEncoding::Zstd),
-        (false, "gzip", ProofEncoding::Gzip),
-        (true, "zstd", ProofEncoding::Zstd),
+    for (legacy, enc_str_opt, enc) in [
+        (false, Some("zstd"), ProofEncoding::Zstd),
+        (false, Some("gzip"), ProofEncoding::Gzip),
+        (false, None, ProofEncoding::Raw),
+        (true, None, ProofEncoding::Raw),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -637,12 +649,14 @@ async fn str_08_mining_submit_plain_proof_decode() {
             let _ = read_json_line(&mut reader).await.unwrap();
             if legacy {
                 write_json_line(&mut wh, &json!({"id": 1, "result": true, "error": null})).await;
-            } else {
+            } else if let Some(enc_str) = enc_str_opt {
                 write_json_line(
                     &mut wh,
                     &json!({"id": 1, "result": {"authorized": true, "type": "v2", "encoding": enc_str}, "error": null}),
                 )
                 .await;
+            } else {
+                write_json_line(&mut wh, &json!({"id": 1, "result": true, "error": null})).await;
             }
             write_json_line(
                 &mut wh,

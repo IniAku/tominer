@@ -75,8 +75,8 @@ pub enum ProtocolError {
     #[error("invalid proof encoding '{input}': expected 'zstd' or 'gzip'")]
     InvalidProofEncoding { input: String },
 
-    #[error("invalid PlainProof raw_tail length {len}: must be 0 or 64 bytes")]
-    InvalidTailPatchLen { len: usize },
+    #[error("invalid PlainProof structure: {reason}")]
+    InvalidProofStructure { reason: String },
 
     #[error("invalid hex for {field}: {detail}")]
     InvalidHex { field: &'static str, detail: String },
@@ -367,35 +367,53 @@ pub struct PearlMiningParams {
 }
 
 impl PearlMiningParams {
-    /// Canonical default architecture geometry (`16384 x 65536 x 8192`, `rank=128`, `8x16`).
+    /// Canonical default architecture geometry (`4097 x 32768 x 4096`, `rank=128`, `16x16`).
     pub const fn default_arch() -> Self {
         Self {
-            m: 16_384,
-            n: 65_536,
-            k: 8_192,
+            m: 4_097,
+            n: 32_768,
+            k: 4_096,
             rank: 128,
-            rows_pattern: 8,
+            rows_pattern: 16,
             cols_pattern: 16,
         }
     }
 
-    /// Validates strict NoisyGEMM geometry invariants:
-    /// `m > 0 && m % 128 == 0`, `n > 0 && n % 256 == 0`, `k > 0 && k % 128 == 0 && k <= 65536`,
-    /// `rank == 128`, and `(rows_pattern, cols_pattern)` in `{(8, 16), (8, 32), (2, 64)}`.
+    /// Number of searchable rows `0..search_m()`, keeping row `m - 1` strictly disjoint
+    /// as the per-nonce header/nonce row.
+    pub const fn search_m(&self) -> u32 {
+        if self.rows_pattern == 0 {
+            return 0;
+        }
+        ((self.m.saturating_sub(1)) / self.rows_pattern) * self.rows_pattern
+    }
+
+    /// Validates strict Pearl consensus NoisyGEMM geometry invariants.
     pub fn validate(&self) -> Result<(), ProtocolError> {
-        if self.m == 0 || self.m % 128 != 0 {
+        if self.m < 129
+            || self.m > (1 << 24)
+            || (self.m % 128 != 0 && (self.m - 1) % 128 != 0)
+        {
             return Err(ProtocolError::InvalidMiningParams {
-                reason: format!("m={} must be > 0 and divisible by 128", self.m),
+                reason: format!(
+                    "m={} must be in 129..={} with m % 128 == 0 or (m - 1) % 128 == 0",
+                    self.m,
+                    1u32 << 24
+                ),
             });
         }
-        if self.n == 0 || self.n % 256 != 0 {
+        if self.n < 256 || self.n > (1 << 24) || self.n % 256 != 0 {
             return Err(ProtocolError::InvalidMiningParams {
-                reason: format!("n={} must be > 0 and divisible by 256", self.n),
+                reason: format!(
+                    "n={} must be in 256..={} and divisible by 256",
+                    self.n,
+                    1u32 << 24
+                ),
             });
         }
-        if self.k == 0 || self.k % 128 != 0 || self.k > 65_536 {
+        if self.k < 2048 || self.k > 65_536 || self.k % 128 != 0 {
             return Err(ProtocolError::InvalidMiningParams {
-                reason: format!("k={} must be in 1..=65536 and divisible by 128", self.k),
+                reason: format!("k={} must be in 2048..=65536 and divisible by 128", self.k),
             });
         }
         if self.rank != 128 {
@@ -403,14 +421,44 @@ impl PearlMiningParams {
                 reason: format!("rank={} is unsupported (must be 128)", self.rank),
             });
         }
-        if !matches!(
-            (self.rows_pattern, self.cols_pattern),
-            (8, 16) | (8, 32) | (2, 64)
-        ) {
+        if self.rows_pattern == 0
+            || (self.rows_pattern > 1 && self.rows_pattern % 2 != 0)
+            || self.cols_pattern == 0
+            || (self.cols_pattern > 1 && self.cols_pattern % 2 != 0)
+        {
             return Err(ProtocolError::InvalidMiningParams {
                 reason: format!(
-                    "unsupported checker pattern ({}, {}); expected (8,16), (8,32), or (2,64)",
+                    "tile dimensions ({}, {}) must be 1 or positive even integers",
                     self.rows_pattern, self.cols_pattern
+                ),
+            });
+        }
+        let tile_cells = self.rows_pattern.saturating_mul(self.cols_pattern);
+        if !(32..=256).contains(&tile_cells) {
+            return Err(ProtocolError::InvalidMiningParams {
+                reason: format!(
+                    "tile cells rows_pattern*cols_pattern={} must be in 32..=256",
+                    tile_cells
+                ),
+            });
+        }
+        if self.search_m() < self.rows_pattern {
+            return Err(ProtocolError::InvalidMiningParams {
+                reason: format!(
+                    "search_m={} must be >= rows_pattern={}",
+                    self.search_m(),
+                    self.rows_pattern
+                ),
+            });
+        }
+        let strip_bytes = (self.rows_pattern as u64)
+            .saturating_add(self.cols_pattern as u64)
+            .saturating_mul(self.k as u64);
+        if strip_bytes > (1 << 22) {
+            return Err(ProtocolError::InvalidMiningParams {
+                reason: format!(
+                    "worker strip size (h+w)*k={} exceeds 4 MiB limit",
+                    strip_bytes
                 ),
             });
         }
@@ -424,11 +472,32 @@ impl Default for PearlMiningParams {
     }
 }
 
+/// How noise seeds are derived from the A/B Merkle roots based on Pearl `cert_version`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SeedDerivation {
+    /// Pre-V3 chain (`cert_version < 3`): raw Merkle roots feed into the seed chain.
+    Legacy,
+    /// V3+ chain (`cert_version >= 3`): Merkle roots are domain-salted with matrix dimensions.
+    Salted,
+}
+
+impl SeedDerivation {
+    /// Maps Pearl block/job `cert_version` to the active noise-seed derivation rule.
+    pub const fn from_cert_version(cert_version: u32) -> Self {
+        if cert_version >= 3 {
+            Self::Salted
+        } else {
+            Self::Legacy
+        }
+    }
+}
+
 /// Negotiated compression codec for `mining.submit` `"plain_proof"` payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProofEncoding {
     #[default]
+    Raw,
     Zstd,
     Gzip,
 }
@@ -436,6 +505,7 @@ pub enum ProofEncoding {
 impl fmt::Display for ProofEncoding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Raw => f.write_str("raw"),
             Self::Zstd => f.write_str("zstd"),
             Self::Gzip => f.write_str("gzip"),
         }
@@ -447,6 +517,7 @@ impl FromStr for ProofEncoding {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "raw" | "none" | "plain" => Ok(Self::Raw),
             "zstd" => Ok(Self::Zstd),
             "gzip" => Ok(Self::Gzip),
             _ => Err(ProtocolError::InvalidProofEncoding {
@@ -456,48 +527,152 @@ impl FromStr for ProofEncoding {
     }
 }
 
-/// 5-field BLAKE3 Merkle inclusion proof over `1,024 B` operand/commitment leaves.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MerkleProof {
-    pub leaf_index: u64,
-    pub leaf_data: Vec<u8>,
-    pub sibling_hashes: Vec<[u8; 32]>,
-    pub tree_depth: u8,
-    pub root_hash: [u8; 32],
-}
+/// Bincode 1.3 serde adapter matching `pearl-blake3`'s `Vec<&[u8]>` / `Vec<Vec<u8>>` wire encoding
+/// for `[u8; 1024]` leaf chunks (emits an 8-byte LE `1024u64` length prefix per leaf).
+mod serde_chunk_vec {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// 2-field paired matrix commitment opening for left operand `A` and sparse right operand `B`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MatrixMerkleProof {
-    pub a_proof: MerkleProof,
-    pub b_proof: MerkleProof,
-}
+    pub const MERKLE_CHUNK_LEN: usize = 1024;
 
-/// 6-field canonical Pearl submission proof serialized via `bincode -> zstd|gzip -> base64`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlainProof {
-    pub header_hash: [u8; 32],
-    pub nonce: u64,
-    pub matrix_proof: MatrixMerkleProof,
-    pub checker_coords: Vec<(u32, u32)>,
-    pub raw_tail: Vec<u8>,
-    pub ticket_digest: [u8; 32],
-}
+    pub fn serialize<S: Serializer>(
+        data: &[[u8; MERKLE_CHUNK_LEN]],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let vecs: Vec<&[u8]> = data.iter().map(|a| a.as_slice()).collect();
+        vecs.serialize(serializer)
+    }
 
-impl PlainProof {
-    /// Enforces the strict tail-patch invariant: `raw_tail` must be exactly `0` or `64` bytes.
-    pub fn validate_tail_patch(&self) -> Result<(), ProtocolError> {
-        let len = self.raw_tail.len();
-        if len == 0 || len == 64 {
-            Ok(())
-        } else {
-            Err(ProtocolError::InvalidTailPatchLen { len })
-        }
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<[u8; MERKLE_CHUNK_LEN]>, D::Error> {
+        let vecs: Vec<Vec<u8>> = Vec::deserialize(deserializer)?;
+        vecs.into_iter()
+            .map(|v| {
+                v.try_into()
+                    .map_err(|_| serde::de::Error::custom("leaf data must be 1024 bytes"))
+            })
+            .collect()
     }
 }
 
-/// Active validated Pearl mining job distributed via `watch` or IPC.
+/// Multi-leaf BLAKE3 Merkle inclusion proof matching `pearl_blake3::MerkleProof`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MerkleProof {
+    #[serde(with = "serde_chunk_vec")]
+    pub leaf_data: Vec<[u8; 1024]>,
+    pub leaf_indices: Vec<usize>,
+    pub total_leaves: usize,
+    pub root: [u8; 32],
+    pub siblings: Vec<[u8; 32]>,
+}
+
+/// Paired Merkle proof + opened row/column indices for a single matrix (`a` or `bt`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatrixMerkleProof {
+    pub proof: MerkleProof,
+    pub row_indices: Vec<usize>,
+}
+
+/// MoE-specific proof parameters matching `zk_pow::ffi::plain_proof::MoEProofParams`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoEProofParams {
+    pub e: usize,
+    pub top_k: usize,
+    pub expert_idx: u16,
+    pub routing_end_offsets: Vec<u32>,
+    pub inner_a_rows: Vec<usize>,
+    pub routing_proof: MerkleProof,
+}
+
+/// Canonical Pearl mainnet submission proof matching `zk_pow::ffi::plain_proof::PlainProof`,
+/// serialized via `bincode -> zstd|gzip -> base64`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlainProof {
+    pub m: usize,
+    pub n: usize,
+    pub k: usize,
+    pub noise_rank: usize,
+    pub a: MatrixMerkleProof,
+    pub bt: MatrixMerkleProof,
+    pub moe: Option<MoEProofParams>,
+}
+
+impl PlainProof {
+    /// Validates basic structural invariants on a dense `PlainProof` before wire encoding/decoding.
+    pub fn validate_structure(&self) -> Result<(), ProtocolError> {
+        if self.m == 0 || self.n == 0 {
+            return Err(ProtocolError::InvalidProofStructure {
+                reason: format!("m={} and n={} must be non-zero", self.m, self.n),
+            });
+        }
+        if self.k < 1024 {
+            return Err(ProtocolError::InvalidProofStructure {
+                reason: format!("k={} must be >= 1024", self.k),
+            });
+        }
+        if self.noise_rank < 128 {
+            return Err(ProtocolError::InvalidProofStructure {
+                reason: format!("noise_rank={} must be >= 128", self.noise_rank),
+            });
+        }
+        if self.moe.is_some() {
+            return Err(ProtocolError::InvalidProofStructure {
+                reason: "MoE proofs are unsupported on dense-only mainnet".to_string(),
+            });
+        }
+
+        for (name, mat) in [("a", &self.a), ("bt", &self.bt)] {
+            if mat.proof.leaf_indices.is_empty() {
+                return Err(ProtocolError::InvalidProofStructure {
+                    reason: format!("{name}.proof.leaf_indices must be non-empty"),
+                });
+            }
+            if mat.proof.leaf_data.len() != mat.proof.leaf_indices.len() {
+                return Err(ProtocolError::InvalidProofStructure {
+                    reason: format!(
+                        "{name}.proof.leaf_data len ({}) != leaf_indices len ({})",
+                        mat.proof.leaf_data.len(),
+                        mat.proof.leaf_indices.len()
+                    ),
+                });
+            }
+            if !mat.proof.leaf_indices.windows(2).all(|w| w[0] < w[1]) {
+                return Err(ProtocolError::InvalidProofStructure {
+                    reason: format!("{name}.proof.leaf_indices must be strictly sorted and unique"),
+                });
+            }
+            if mat
+                .proof
+                .leaf_indices
+                .last()
+                .is_some_and(|&idx| idx >= mat.proof.total_leaves)
+            {
+                return Err(ProtocolError::InvalidProofStructure {
+                    reason: format!("{name}.proof.leaf_indices contains out-of-range index"),
+                });
+            }
+            if mat.row_indices.is_empty() {
+                return Err(ProtocolError::InvalidProofStructure {
+                    reason: format!("{name}.row_indices must be non-empty"),
+                });
+            }
+            if !mat.row_indices.windows(2).all(|w| w[0] < w[1]) {
+                return Err(ProtocolError::InvalidProofStructure {
+                    reason: format!("{name}.row_indices must be strictly sorted and unique"),
+                });
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn default_cert_version() -> u32 {
+    3
+}
+
+/// Active validated Pearl mining job distributed via `watch` or IPC.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActiveJob {
     pub job_generation: u64,
     pub job_id: String,
@@ -505,6 +680,12 @@ pub struct ActiveJob {
     pub header_76b: [u8; 76],
     pub target_be: [u8; 32],
     pub clean_jobs: bool,
+    #[serde(default = "default_cert_version")]
+    pub cert_version: u32,
+    #[serde(default)]
+    pub height: Option<u64>,
+    #[serde(default)]
+    pub diff: Option<f64>,
     pub params: PearlMiningParams,
 }
 
@@ -784,59 +965,87 @@ mod tests {
 
     #[test]
     fn pearl_mining_params_validation() {
-        assert!(PearlMiningParams::default_arch().validate().is_ok());
+        let def = PearlMiningParams::default_arch();
+        assert_eq!(def.m, 4_097);
+        assert_eq!(def.search_m(), 4_096);
+        assert!(def.validate().is_ok());
 
-        let mut bad_m = PearlMiningParams::default_arch();
+        let compact = PearlMiningParams {
+            m: 129,
+            n: 256,
+            k: 2048,
+            rank: 128,
+            rows_pattern: 16,
+            cols_pattern: 16,
+        };
+        assert_eq!(compact.search_m(), 128);
+        assert!(compact.validate().is_ok());
+
+        let mut bad_m = def;
         bad_m.m = 1;
         assert!(bad_m.validate().is_err());
 
-        let mut bad_n = PearlMiningParams::default_arch();
+        let mut bad_n = def;
         bad_n.n = 128;
         assert!(bad_n.validate().is_err());
 
-        let mut bad_k = PearlMiningParams::default_arch();
+        let mut bad_k = def;
         bad_k.k = 65_536 + 128;
         assert!(bad_k.validate().is_err());
 
-        let mut bad_rank = PearlMiningParams::default_arch();
+        let mut small_k = def;
+        small_k.k = 1024;
+        assert!(small_k.validate().is_err());
+
+        let mut bad_rank = def;
         bad_rank.rank = 256;
         assert!(bad_rank.validate().is_err());
 
-        let mut bad_pat = PearlMiningParams::default_arch();
-        bad_pat.rows_pattern = 4;
+        let mut bad_pat = def;
+        bad_pat.rows_pattern = 1;
         assert!(bad_pat.validate().is_err());
     }
 
     #[test]
-    fn plain_proof_tail_patch_validation() {
-        let mk = |len| PlainProof {
-            header_hash: [0u8; 32],
-            nonce: 42,
-            matrix_proof: MatrixMerkleProof {
-                a_proof: MerkleProof {
-                    leaf_index: 0,
-                    leaf_data: vec![],
-                    sibling_hashes: vec![],
-                    tree_depth: 0,
-                    root_hash: [0u8; 32],
-                },
-                b_proof: MerkleProof {
-                    leaf_index: 0,
-                    leaf_data: vec![],
-                    sibling_hashes: vec![],
-                    tree_depth: 0,
-                    root_hash: [0u8; 32],
-                },
+    fn plain_proof_structure_and_bincode_layout() {
+        let mk_mat = |rows: Vec<usize>, leaves: Vec<usize>| MatrixMerkleProof {
+            proof: MerkleProof {
+                leaf_data: vec![[0x11u8; 1024]; leaves.len()],
+                leaf_indices: leaves,
+                total_leaves: 4,
+                root: [0x22u8; 32],
+                siblings: vec![[0x33u8; 32]],
             },
-            checker_coords: vec![(0, 0)],
-            raw_tail: vec![0u8; len],
-            ticket_digest: [0u8; 32],
+            row_indices: rows,
         };
-        assert!(mk(0).validate_tail_patch().is_ok());
-        assert!(mk(64).validate_tail_patch().is_ok());
-        assert!(mk(1).validate_tail_patch().is_err());
-        assert!(mk(32).validate_tail_patch().is_err());
-        assert!(mk(65).validate_tail_patch().is_err());
+
+        let valid = PlainProof {
+            m: 129,
+            n: 256,
+            k: 2048,
+            noise_rank: 128,
+            a: mk_mat(vec![0, 1], vec![0, 1]),
+            bt: mk_mat(vec![0, 1], vec![0, 1]),
+            moe: None,
+        };
+        assert!(valid.validate_structure().is_ok());
+        assert_eq!(SeedDerivation::from_cert_version(3), SeedDerivation::Salted);
+        assert_eq!(SeedDerivation::from_cert_version(2), SeedDerivation::Legacy);
+
+        // Verify bincode 1.3 emits an 8-byte LE `1024u64` prefix before each chunk
+        // and trailing `0x00` Option::None tag for `moe`.
+        let raw = bincode::serialize(&valid).unwrap();
+        assert_eq!(*raw.last().unwrap(), 0x00);
+        let decoded: PlainProof = bincode::deserialize(&raw).unwrap();
+        assert_eq!(decoded, valid);
+
+        let mut bad_unsorted = valid.clone();
+        bad_unsorted.a.row_indices = vec![2, 1];
+        assert!(bad_unsorted.validate_structure().is_err());
+
+        let mut bad_k = valid.clone();
+        bad_k.k = 512;
+        assert!(bad_k.validate_structure().is_err());
     }
 
     #[test]

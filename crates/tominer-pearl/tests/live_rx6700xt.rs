@@ -1,22 +1,21 @@
-//! Live AMD Radeon RX 6700 XT (`gfx1031`) end-to-end M1 validation test.
+//! Live AMD Radeon RX 6700 XT (`gfx1031`) end-to-end Pearl `cert_version: 3` validation test.
 //!
 //! Executes directly on the local RX 6700 XT (`/dev/kfd` + `/opt/rocm/lib/libamdhip64.so` +
 //! `target/prlkb/tominer-hip.prlkb`), verifying:
 //! 1. `VerifiedBundle::from_file("target/prlkb/tominer-hip.prlkb")` integrity.
-//! 2. Test 1 (GPU Merkle) + Test 2 (Dual-Hit `v_dot4_i32_i8`) on exact `gfx1031` lane.
+//! 2. Test 1 (GPU Merkle) + Test 2 (Dual-Hit `64x64` `v_dot4_i32_i8`) on exact `gfx1031` lane.
 //! 3. Test 3 (Extended Qualification: `8x16`, `8x32`, `2x64` + cooperative `cancel_epoch` probe)
 //!    on `gfx10-3-generic` lane -> 100% bit-exact CPU `pow_ref` parity.
 //! 4. 4-pass `vram_check` HSACO (`64 MiB` test budget) -> `0` bad slabs.
 //! 5. `pearl.challenge` (`difficulty=16`) solved on RX 6700 XT -> verified by CPU `blake3`.
-//! 6. Live RX 6700 XT mining against an in-process loopback mock Pearl Stratum v2 server:
-//!    at least 2 real RX 6700 XT `pow_ref`-verified `PlainProof` shares accepted, 0 rejected,
-//!    0 `comgr` cache files created, and 0 `libOpenCL`/`rusticl` mapped in `/proc/self/maps`.
+//! 6. Live RX 6700 XT mining against an in-process loopback mock Pearl Stratum v2 server
+//!    (`cert_version: 3`, real `verify_plain_proof`), plus `0` comgr JIT files & `0` OpenCL/Rusticl.
 
 #![cfg(target_os = "linux")]
 
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,19 +23,18 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tominer_core::protocol::{
-    ActiveJob, ChallengeTask, MatrixMerkleProof, PoolIdentity, PoolUri, ProofEncoding,
+    ActiveJob, ChallengeTask, PoolIdentity, PoolUri, ProofEncoding,
 };
 use tominer_hal::hip::HipBackend;
 use tominer_hal::{
     resolve_role_entry, BundleRole, ComputeBackend, DeviceBuf, GpuDevice, HalError, LaneProfile,
-    LaunchDims, MemoryClockSnapshot, StreamPriority, VerifiedBundle,
+    LaunchDims, MemoryClockSnapshot, VerifiedBundle,
 };
 use tominer_pearl::{
-    build_reference_matrices, compute_header_hash, decode_plain_proof_wire,
-    launch_gemm_slice_and_collect_hits, prepare_gpu_job, run_startup_selftest, verify_candidate,
-    verify_challenge_solution_cpu, CandidateHit, FrozenNonceFrame, GpuChallengeRunner,
-    GpuHashrateMeter, NoncePartition, ProofWorker, ProofWorkerConfig, ProofWorkerEvent,
-    QualifiedProfile, SelfTestFaultInjection, VerificationContext, MERKLE_CHUNK_BYTES,
+    compute_header_hash, decode_plain_proof_wire, prepare_gpu_job_with_version,
+    run_startup_selftest, verify_candidate, verify_challenge_solution_cpu, CandidateHit,
+    FrozenNonceFrame, GpuChallengeRunner, GpuHashrateMeter, NoncePartition, ProofWorker,
+    ProofWorkerConfig, ProofWorkerEvent, QualifiedProfile, SelfTestFaultInjection, SliceExecutor,
 };
 use tominer_stratum::{PoolManager, PoolManagerConfig};
 
@@ -57,7 +55,6 @@ fn find_hip_bundle() -> Option<PathBuf> {
 
 #[test]
 fn live_rx6700xt_full_m1_validation_and_mock_pool_mining() {
-    // Isolate XDG_CACHE_HOME before loading HIP to prove zero `comgr` runtime JIT cache files.
     let cache_dir = tempfile::tempdir().expect("temp XDG_CACHE_HOME");
     std::env::set_var("XDG_CACHE_HOME", cache_dir.path());
 
@@ -91,26 +88,23 @@ fn live_rx6700xt_full_m1_validation_and_mock_pool_mining() {
         gpu.total_vram_bytes / (1024 * 1024)
     );
 
-    // 1. Verify .prlkb bundle
     let bundle = VerifiedBundle::from_file(&bundle_path).expect("VerifiedBundle::from_file");
     assert!(!bundle.entries().is_empty());
-    eprintln!(
-        "[live_rx6700xt] Step 1 PASS: verified {} ({} entries)",
-        bundle_path.display(),
-        bundle.entries().len()
-    );
 
     let dev = backend.open_device(gpu).expect("open_device");
-    let active_stream = dev.create_stream(StreamPriority::High).expect("hi stream");
-    let shadow_stream = dev.create_stream(StreamPriority::Low).expect("lo stream");
+    let active_stream = dev
+        .create_stream(tominer_hal::StreamPriority::High)
+        .expect("hi stream");
+    let shadow_stream = dev
+        .create_stream(tominer_hal::StreamPriority::Low)
+        .expect("lo stream");
     let clock = dev
         .probe_loaded_clocks(active_stream)
         .unwrap_or(MemoryClockSnapshot::default());
 
-    // Capture baseline ROCclr init cache count BEFORE loading any .prlkb HSACO module.
     let baseline_comgr_files = collect_files_recursive(cache_dir.path());
 
-    // 2a. Exact gfx1031 lane: Test 1 (GPU Merkle) + Test 2 (Dual-Hit v_dot4_i32_i8)
+    // 2a. Exact gfx1031 lane
     let t0 = Instant::now();
     let exact_lane = dev
         .load_lane(&bundle, clock, None)
@@ -124,7 +118,7 @@ fn live_rx6700xt_full_m1_validation_and_mock_pool_mining() {
         SelfTestFaultInjection::None,
     )
     .expect("exact gfx1031 startup self-test MUST pass bit-for-bit");
-    assert_eq!(exact_report.merkle_leaves_verified, 8);
+    assert!(exact_report.merkle_leaves_verified >= 770);
     assert_eq!(exact_report.dual_hits_found, 2);
     eprintln!(
         "[live_rx6700xt] Step 2a PASS: lane={} leaves={} dual_hits={} ({:.1} ms)",
@@ -134,7 +128,7 @@ fn live_rx6700xt_full_m1_validation_and_mock_pool_mining() {
         t0.elapsed().as_secs_f64() * 1000.0
     );
 
-    // 2b. Generic gfx10-3-generic lane: Test 3 (Extended 8x16, 8x32, 2x64 + cancel_epoch probe)
+    // 2b. Generic gfx10-3-generic lane
     let t1 = Instant::now();
     let generic_lane = dev
         .load_lane(&bundle, clock, Some(LaneProfile::GenericIsaFallback))
@@ -148,7 +142,7 @@ fn live_rx6700xt_full_m1_validation_and_mock_pool_mining() {
         SelfTestFaultInjection::None,
     )
     .expect("gfx10-3-generic extended qualification MUST pass bit-for-bit");
-    assert!(ext_report.extended_executed);
+    assert!(ext_report.extended);
     assert_eq!(ext_report.geometries_verified, 4);
     assert!(ext_report.cancel_probe_ms.unwrap() <= 250);
     eprintln!(
@@ -159,7 +153,7 @@ fn live_rx6700xt_full_m1_validation_and_mock_pool_mining() {
         t1.elapsed().as_secs_f64() * 1000.0
     );
 
-    // 3. 4-pass vram_check HSACO on RX 6700 XT (4 x 16 MiB = 64 MiB fast budget)
+    // 3. 4-pass vram_check HSACO on RX 6700 XT
     let t2 = Instant::now();
     let bad_slabs = run_4pass_vram_check_hsaco(dev.as_ref(), &bundle, active_stream, 4, 16);
     assert_eq!(bad_slabs, 0, "expected 0 bad VRAM slabs on healthy RX 6700 XT");
@@ -168,7 +162,7 @@ fn live_rx6700xt_full_m1_validation_and_mock_pool_mining() {
         t2.elapsed().as_secs_f64() * 1000.0
     );
 
-    // 4. pearl.challenge (difficulty=16) solved on RX 6700 XT -> verified by CPU blake3
+    // 4. pearl.challenge (difficulty=16)
     let t3 = Instant::now();
     let challenge_runner = GpuChallengeRunner::new();
     let task = ChallengeTask::new(
@@ -197,13 +191,13 @@ fn live_rx6700xt_full_m1_validation_and_mock_pool_mining() {
         t3.elapsed().as_secs_f64() * 1000.0
     );
 
-    // 5. Live RX 6700 XT mining against in-process loopback mock Pearl Stratum v2 server
+    // 5. Live RX 6700 XT mining against mock Pearl Stratum v2 pool (`cert_version: 3`)
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("tokio runtime");
 
-    let (accepted, rejected, live_hs) = rt.block_on(run_live_mock_pool_mining(
+    let (accepted, rejected, live_ths) = rt.block_on(run_live_mock_pool_mining(
         dev.as_ref(),
         exact_lane.as_ref(),
         shadow_stream,
@@ -215,15 +209,13 @@ fn live_rx6700xt_full_m1_validation_and_mock_pool_mining() {
     );
     assert_eq!(rejected, 0, "expected 0 rejected shares");
     eprintln!(
-        "[live_rx6700xt] Step 5 PASS: live Stratum v2 mock pool accepted={accepted} rejected={rejected} rate={live_hs:.1} tiles/s"
+        "[live_rx6700xt] Step 5 PASS: live Stratum v2 mock pool accepted={accepted} rejected={rejected} rate={live_ths:.2} TH/s"
     );
 
-    // Cleanup GPU streams
     dev.destroy_stream(shadow_stream).expect("destroy lo");
     dev.destroy_stream(active_stream).expect("destroy hi");
 
-    // 6. Assert 0 new comgr/llvmcache JIT files created by loading/running .prlkb HSACOs
-    //    and 0 OpenCL/Rusticl shared objects mapped in /proc/self/maps.
+    // 6. Assert 0 new comgr JIT files & 0 OpenCL/Rusticl in /proc/self/maps
     let final_cache_files = collect_files_recursive(cache_dir.path());
     let new_comgr_files: Vec<&PathBuf> = final_cache_files
         .iter()
@@ -235,8 +227,7 @@ fn live_rx6700xt_full_m1_validation_and_mock_pool_mining() {
         .collect();
     assert!(
         new_comgr_files.is_empty(),
-        "expected 0 comgr/llvmcache JIT files from .prlkb HSACO loads (baseline={}), found new: {new_comgr_files:?}",
-        baseline_comgr_files.len()
+        "expected 0 comgr/llvmcache JIT files, found new: {new_comgr_files:?}"
     );
 
     let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
@@ -244,10 +235,7 @@ fn live_rx6700xt_full_m1_validation_and_mock_pool_mining() {
         !maps.contains("libOpenCL") && !maps.contains("rusticl"),
         "libOpenCL / Mesa Rusticl must NEVER be mapped into process memory"
     );
-    eprintln!(
-        "[live_rx6700xt] Step 6 PASS: 0 new comgr JIT files from HSACO modules (rocclr baseline={}), 0 libOpenCL/rusticl in /proc/self/maps",
-        baseline_comgr_files.len()
-    );
+    eprintln!("[live_rx6700xt] Step 6 PASS: 0 new comgr JIT files, 0 libOpenCL/rusticl in /proc/self/maps");
 }
 
 fn run_4pass_vram_check_hsaco(
@@ -290,7 +278,7 @@ fn run_4pass_vram_check_hsaco(
                 (&mut g_base as *mut u64).cast(),
             ];
             let grid_x = (n_words.div_ceil(256).min(65_535)) as u32;
-            // SAFETY: `args` matches `prl_vram_check_write(uint32_t*, uint64_t, uint32_t, uint64_t)`.
+            // SAFETY: `args` matches `prl_vram_check_write`.
             unsafe {
                 dev.launch_kernel(fn_write, LaunchDims::linear(grid_x, 256), 0, stream, &mut args)
                     .expect("launch vram_check_write");
@@ -316,7 +304,7 @@ fn run_4pass_vram_check_hsaco(
                 (&mut slab_idx as *mut u32).cast(),
             ];
             let grid_x = (n_words.div_ceil(256).min(65_535)) as u32;
-            // SAFETY: `args` matches `prl_vram_check_verify(const uint32_t*, uint64_t, uint32_t, uint64_t, uint32_t*, uint32_t)`.
+            // SAFETY: `args` matches `prl_vram_check_verify`.
             unsafe {
                 dev.launch_kernel(fn_verify, LaunchDims::linear(grid_x, 256), 0, stream, &mut args)
                     .expect("launch vram_check_verify");
@@ -351,21 +339,24 @@ async fn run_live_mock_pool_mining(
 ) -> (usize, usize, f64) {
     let params = QualifiedProfile::SelfTestCompact.params();
     let mut header = [0u8; 76];
-    for (i, b) in header.iter_mut().enumerate() {
+    header[..4].copy_from_slice(&0x2000_0000u32.to_le_bytes());
+    for (i, b) in header[4..].iter_mut().enumerate() {
         *b = (i as u8).wrapping_mul(17).wrapping_add(5);
     }
-    // Easy target (1-in-256 tiles) so RX 6700 XT finds multiple real pow_ref-verified shares fast.
-    let mut target_be = [0xffu8; 32];
-    target_be[0] = 0x00;
-    target_be[1] = 0xff;
+    // Easy target (~1-in-16 tiles) with non-overflowing bound = target * (16*16*2048).
+    let mut target_be = [0u8; 32];
+    target_be[2] = 0x00;
+    target_be[3] = 0x7f;
 
-    let ref_mats = Arc::new(build_reference_matrices(&header, params).expect("ref mats"));
     let verify_job = Arc::new(ActiveJob {
         job_generation: 1,
         job_id: "mock-live-1".into(),
         header_76b: header,
         target_be,
         clean_jobs: true,
+        cert_version: 3,
+        height: Some(147_024),
+        diff: Some(1.0),
         params,
     });
 
@@ -378,7 +369,6 @@ async fn run_live_mock_pool_mining(
 
     let srv_acc = Arc::clone(&accepted);
     let srv_rej = Arc::clone(&rejected);
-    let srv_mats = Arc::clone(&ref_mats);
     let srv_job = Arc::clone(&verify_job);
     let header_hex = hex::encode(header);
     let target_hex = hex::encode(target_be);
@@ -405,7 +395,7 @@ async fn run_live_mock_pool_mining(
                 let _ = wr.write_all(set_params.as_bytes()).await;
 
                 let notify = format!(
-                    "{{\"id\":null,\"method\":\"mining.notify\",\"params\":{{\"job_id\":\"mock-live-1\",\"header\":\"{header_hex}\",\"target\":\"{target_hex}\",\"clean_jobs\":true}}}}\n"
+                    "{{\"id\":null,\"method\":\"mining.notify\",\"params\":{{\"job_id\":\"mock-live-1\",\"header\":\"{header_hex}\",\"target\":\"{target_hex}\",\"clean_jobs\":true,\"cert_version\":3,\"height\":147024,\"diff\":1}}}}\n"
                 );
                 let _ = wr.write_all(notify.as_bytes()).await;
                 let _ = wr.flush().await;
@@ -413,15 +403,7 @@ async fn run_live_mock_pool_mining(
                 let b64 = extract_json_str(&line, "\"plain_proof\":\"").unwrap_or_default();
                 let ok = decode_plain_proof_wire(&b64, ProofEncoding::Zstd)
                     .ok()
-                    .and_then(|proof| {
-                        verify_candidate(
-                            &srv_job,
-                            &proof,
-                            &VerificationContext::Materialized(&srv_mats),
-                            None,
-                        )
-                        .ok()
-                    })
+                    .and_then(|proof| verify_candidate(&srv_job, &proof, None).ok())
                     .is_some();
                 if ok {
                     srv_acc.fetch_add(1, Ordering::SeqCst);
@@ -440,7 +422,6 @@ async fn run_live_mock_pool_mining(
     let pm_cfg = PoolManagerConfig::new(vec![uri], ident, "x");
     let (pool_handle, pool_task) = PoolManager::spawn(pm_cfg).expect("PoolManager::spawn");
 
-    // Wait for mock pool's ActiveJob
     let mut job_rx = pool_handle.job_receiver();
     let job = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -454,9 +435,9 @@ async fn run_live_mock_pool_mining(
     .expect("received job from mock pool");
 
     assert_eq!(job.params, params);
+    assert_eq!(job.cert_version, 3);
 
-    // Wire ProofWorker -> PoolManagerHandle::submit_share
-    let current_gen = Arc::new(AtomicU64::new(job.job_generation));
+    let current_gen = Arc::new(std::sync::atomic::AtomicU64::new(job.job_generation));
     let submitted_ok = Arc::new(AtomicBool::new(false));
     let pool_for_pw = pool_handle.clone();
     let sub_flag = Arc::clone(&submitted_ok);
@@ -473,15 +454,16 @@ async fn run_live_mock_pool_mining(
     )
     .expect("spawn ProofWorker");
 
-    // Prepare GPU job & mine slices on live RX 6700 XT until >= 2 shares accepted by mock pool
-    let gpu_job = prepare_gpu_job(
+    let gpu_job = prepare_gpu_job_with_version(
         dev,
         lane.jobprep_module(),
         shadow_stream,
         &job.header_76b,
         job.params,
+        job.cert_version,
     )
     .expect("GPU jobprep");
+    let mut exec = SliceExecutor::new(dev, lane).expect("SliceExecutor::new");
 
     let frame = Arc::new(FrozenNonceFrame {
         job_generation: job.job_generation,
@@ -491,58 +473,66 @@ async fn run_live_mock_pool_mining(
         root_a: gpu_job.root_a,
         root_b: gpu_job.root_b,
     });
-    let zero_cache = Arc::new(gpu_job.zero_cv_cache.clone());
     let pci_bus_id = dev.identity().pci_bdf.to_pci_bus_id();
     let mut nonce_part = NoncePartition::new(0, 0, 0x42);
     let mut meter = GpuHashrateMeter::new();
     let job_arc = Arc::new(job.clone());
+    let search_m = job.params.search_m();
+    let tiles = ((search_m / job.params.rows_pattern) as u64)
+        * ((job.params.n / job.params.cols_pattern) as u64);
+    let macs_per_tile = (job.params.rows_pattern as u64)
+        * (job.params.cols_pattern as u64)
+        * (job.params.k as u64);
 
     let deadline = Instant::now() + Duration::from_secs(10);
     while accepted.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
-        let nonce_base = nonce_part.next_range(16);
+        let nonce = nonce_part.next_range(1);
         let t_slice = Instant::now();
-        let hits = launch_gemm_slice_and_collect_hits(
-            dev,
-            lane,
-            active_stream,
-            &gpu_job,
-            &job.target_be,
-            0,
-            job.params.rows_pattern * 4,
-            nonce_base,
-            16,
-            job.job_generation,
-            0,
-            0,
-        )
-        .expect("GPU GEMM slice");
-        let slice_tiles = 4u64 * ((job.params.n / job.params.cols_pattern) as u64);
-        let _ = meter.record_slice(slice_tiles, 16, t_slice.elapsed());
+        gpu_job
+            .prepare_nonce_on_stream(
+                dev,
+                lane.jobprep_module(),
+                active_stream,
+                nonce,
+                job.cert_version,
+            )
+            .expect("prepare_nonce_on_stream");
+        let hits = exec
+            .execute_slice(
+                dev,
+                active_stream,
+                &gpu_job,
+                &job.target_be,
+                0,
+                search_m,
+                nonce,
+                job.job_generation,
+                0,
+                0,
+            )
+            .expect("GPU GEMM slice");
+        let _ = meter.record_slice(tiles, macs_per_tile, t_slice.elapsed());
         let hs = meter.snapshot().hashrate_instant_hs;
 
         for rec in hits.into_iter().take(4) {
-            let a_leaf =
-                ((rec.tile_row as u64) * (job.params.k as u64)) / (MERKLE_CHUNK_BYTES as u64);
-            let b_leaf =
-                ((rec.tile_col as u64) * (job.params.k as u64)) / (MERKLE_CHUNK_BYTES as u64);
-            let a_proof = gpu_job.open_a_merkle_proof(dev, a_leaf).expect("a_proof");
-            let b_proof = gpu_job.open_b_merkle_proof(dev, b_leaf).expect("b_proof");
+            let plain_proof = gpu_job
+                .open_plain_proof(rec.nonce, rec.tile_row, rec.tile_col)
+                .expect("open_plain_proof");
             let _ = proof_worker.try_submit_candidate(CandidateHit {
                 gpu_index: 0,
                 pci_bus_id: pci_bus_id.clone(),
                 job: Arc::clone(&job_arc),
                 frame: Arc::clone(&frame),
-                zero_cv_cache: Arc::clone(&zero_cache),
                 hit_record: rec,
-                matrix_proof: MatrixMerkleProof { a_proof, b_proof },
-                raw_tail: Vec::new(),
+                plain_proof,
                 reported_hs: hs,
             });
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    let live_hs = meter.snapshot().hashrate_instant_hs;
+    let live_ths = meter.snapshot().hashrate_instant_hs / 1.0e12;
+    exec.free_all(dev);
     gpu_job.free_all(dev);
     proof_worker.shutdown();
     pool_handle.shutdown(Duration::from_secs(1));
@@ -552,7 +542,7 @@ async fn run_live_mock_pool_mining(
     (
         accepted.load(Ordering::SeqCst),
         rejected.load(Ordering::SeqCst),
-        live_hs,
+        live_ths,
     )
 }
 

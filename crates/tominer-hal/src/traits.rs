@@ -122,6 +122,11 @@ pub trait CompiledLane: Send {
     fn gemm_module(&self) -> ModuleHandle;
     fn challenge_module(&self) -> ModuleHandle;
     fn default_tile_config(&self, params: &PearlGeometry) -> TileDispatchConfig;
+    /// Returns the physical GPU macro-tile dimensions `(macro_h, macro_w)` executed per
+    /// CTA/workgroup for a given Pearl hash tile shape `(tile_h, tile_w)`.
+    fn macro_tile_dims(&self, tile_h: u32, tile_w: u32) -> (u32, u32) {
+        (tile_h, tile_w)
+    }
     fn build_execution_graph(
         &self,
         spec: &GraphBuildSpec,

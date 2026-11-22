@@ -39,7 +39,7 @@ impl StratumDialect {
     pub const fn proof_encoding(self) -> ProofEncoding {
         match self {
             Self::V2(enc) => enc,
-            Self::LegacyV1 => ProofEncoding::Zstd,
+            Self::LegacyV1 => ProofEncoding::Raw,
         }
     }
 }
@@ -266,15 +266,31 @@ where
                 if let Some(ack) = maybe_ack {
                     if unacked.remove(&ack.req_id).is_some() {
                         consecutive_unacked = 0;
+                        let mut counts = None;
                         if let Ok(mut c) = share_counters.lock() {
                             if ack.accepted {
                                 c.record_accepted(unix_now_secs());
                             } else {
                                 c.record_rejected();
                             }
+                            counts = Some((c.accepted, c.rejected));
                         }
-                        if !ack.accepted {
-                            debug!(req_id = ack.req_id, reason = ?ack.reason, "pool rejected share");
+                        let (accepted, rejected) = counts.unwrap_or((0, 0));
+                        if ack.accepted {
+                            info!(
+                                req_id = ack.req_id,
+                                accepted,
+                                rejected,
+                                "share ACCEPTED by pool"
+                            );
+                        } else {
+                            warn!(
+                                req_id = ack.req_id,
+                                accepted,
+                                rejected,
+                                reason = ?ack.reason,
+                                "share REJECTED by pool"
+                            );
                         }
                     }
                 }

@@ -272,7 +272,12 @@ async fn broker_isolate_gpus_single_stratum_disjoint_nonces_api_pause_and_fault_
                                 .to_string();
                             let b64 = msg["params"]["plain_proof"].as_str().unwrap_or_default();
                             if let Ok(proof) = decode_plain_proof(b64, ProofEncoding::Zstd) {
-                                let (slot, epoch, _, _) = NoncePartition::decode(proof.nonce);
+                                let nonce = u64::from_le_bytes(
+                                    proof.a.proof.leaf_data[0][..8]
+                                        .try_into()
+                                        .unwrap_or([0; 8]),
+                                );
+                                let (slot, epoch, _, _) = NoncePartition::decode(nonce);
                                 shares.lock().await.push(SubmittedShareRecord {
                                     job_id,
                                     proof,
@@ -395,7 +400,7 @@ async fn broker_isolate_gpus_single_stratum_disjoint_nonces_api_pause_and_fault_
         assert!(shares.len() >= 2);
         assert!(shares
             .iter()
-            .all(|s| s.job_id == "broker-job-1" && s.proof.header_hash == expected_header_hash));
+            .all(|s| s.job_id == "broker-job-1" && s.proof.a.proof.root == expected_header_hash));
         assert!(
             shares.iter().any(|s| s.slot == 0 && s.epoch == 0),
             "expected verified share from GPU slot 0 (epoch 0), got {:?}",

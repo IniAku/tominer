@@ -276,9 +276,9 @@ pub async fn authorize_stream(
                 });
             }
             AuthorizeOutcome::Accepted => {
-                info!("authorized Pearl Stratum v2 session (default zstd)");
+                info!("authorized Pearl Stratum v2 session (raw bincode)");
                 return Ok(AuthorizedStream {
-                    dialect: StratumDialect::V2(tominer_core::protocol::ProofEncoding::Zstd),
+                    dialect: StratumDialect::V2(tominer_core::protocol::ProofEncoding::Raw),
                     reader,
                     writer: write_half,
                     next_req_id: next_id,
@@ -854,6 +854,12 @@ async fn handle_notification(
                 if parsed.clean_jobs {
                     state.cancel_all_challenges();
                 }
+                if let Some(diff) = parsed.diff {
+                    state.current_difficulty = Some(diff);
+                    update_snapshot(&ctx.runtime_snapshot, |s| {
+                        s.difficulty = Some(diff);
+                    });
+                }
                 let gen = ctx.job_gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
                 let job = ActiveJob {
                     job_generation: gen,
@@ -861,8 +867,19 @@ async fn handle_notification(
                     header_76b: parsed.header_76b,
                     target_be: parsed.target_be,
                     clean_jobs: parsed.clean_jobs,
+                    cert_version: parsed.cert_version,
+                    height: parsed.height,
+                    diff: parsed.diff,
                     params: state.params,
                 };
+                info!(
+                    job_id = %job.job_id,
+                    height = ?job.height,
+                    diff = ?job.diff,
+                    cert_version = job.cert_version,
+                    clean_jobs = job.clean_jobs,
+                    "received new mining job"
+                );
                 state.last_job = Some(job.clone());
                 let _ = ctx.job_tx.send(Some(job));
             }

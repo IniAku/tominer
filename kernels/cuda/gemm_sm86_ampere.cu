@@ -16,13 +16,11 @@ static constexpr bool PRL_SM86_LOW_MEMCLK = false;
 
 extern "C" __global__ __launch_bounds__(256, 2)
 void prl_gemm_sm86_tile(
-    const int8_t*   __restrict__ a_mat,
-    const int8_t*   __restrict__ b_t_mat,
-    const uint32_t* __restrict__ k_job_words,
-    const uint8_t*  __restrict__ root_a,
-    const uint8_t*  __restrict__ root_b,
-    const uint8_t*  __restrict__ target_be,
-    uint32_t                     m,
+    const int8_t*   __restrict__ noise_a,
+    const int8_t*   __restrict__ noise_b_t,
+    const uint32_t* __restrict__ a_noise_seed_words,
+    const uint32_t* __restrict__ bound_le_words,
+    uint32_t                     search_m,
     uint32_t                     n,
     uint32_t                     k,
     uint32_t                     rank,
@@ -30,8 +28,7 @@ void prl_gemm_sm86_tile(
     uint32_t                     tile_w,
     uint32_t                     row_start,
     uint32_t                     row_count,
-    uint64_t                     nonce_base,
-    uint32_t                     nonce_count,
+    uint64_t                     nonce,
     uint64_t                     job_gen,
     const uint32_t* __restrict__ cancel_epoch_ptr,
     uint32_t                     expected_epoch,
@@ -40,10 +37,9 @@ void prl_gemm_sm86_tile(
     uint32_t                     hit_ring_cap
 ) {
     gemm_m16n8k32_slice_impl<true, PRL_SM86_LOW_MEMCLK>(
-        a_mat, b_t_mat, k_job_words, root_a, root_b, target_be,
-        m, n, k, rank, tile_h, tile_w, row_start, row_count,
-        nonce_base, nonce_count, job_gen,
-        cancel_epoch_ptr, expected_epoch,
+        noise_a, noise_b_t, a_noise_seed_words, bound_le_words,
+        search_m, n, k, rank, tile_h, tile_w, row_start, row_count,
+        nonce, job_gen, cancel_epoch_ptr, expected_epoch,
         hit_ring, hit_count_ptr, hit_ring_cap
     );
 }

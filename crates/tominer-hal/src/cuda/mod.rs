@@ -1507,6 +1507,21 @@ impl CompiledLane for CudaLane {
         }
     }
 
+    fn macro_tile_dims(&self, tile_h: u32, tile_w: u32) -> (u32, u32) {
+        if tile_h == 16 && tile_w == 16 {
+            if matches!(
+                self.gemm_symbol.as_str(),
+                "prl_gemm_sm75_dp4a_tile" | "prl_gemm_sm75_tile"
+            ) {
+                (64, 64)
+            } else {
+                (64, 128)
+            }
+        } else {
+            (tile_h, tile_w)
+        }
+    }
+
     fn build_execution_graph(
         &self,
         spec: &GraphBuildSpec,

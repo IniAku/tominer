@@ -132,11 +132,11 @@ pub struct NvccBuildReport {
 }
 
 const JOBPREP_SYMBOLS: &[&str] = &[
-    "prl_jobprep_expand_b_and_leaves",
-    "prl_jobprep_gen_a_leaves",
-    "prl_jobprep_gen_uv",
+    "prl_jobprep_expand_noise",
+    "prl_jobprep_gen_perm",
     "prl_jobprep_merkle_level",
     "prl_jobprep_zero_cv",
+    "prl_jobprep_zero_leaf_cvs",
 ];
 
 fn min_driver_for_arch(arch: &str) -> &'static str {

@@ -312,6 +312,28 @@ __device__ __forceinline__ void blake3_keyed_hash_multi(
     }
 }
 
+// Single-block keyed BLAKE3 hash for a fixed 64-byte (16 LE u32 words) message,
+// returning 8 LE u32 words matching `blake3::keyed_hash(key, msg64)`.
+__device__ __forceinline__ void blake3_keyed_64b(
+    const uint32_t key_words[8],
+    const uint32_t msg_words[16],
+    uint32_t out_words[8]
+) {
+    uint32_t out16[16];
+    blake3_compress(
+        key_words,
+        msg_words,
+        0ull,
+        64u,
+        FLAG_KEYED_HASH | FLAG_CHUNK_START | FLAG_CHUNK_END | FLAG_ROOT,
+        out16
+    );
+    #pragma unroll
+    for (uint32_t i = 0; i < 8u; ++i) {
+        out_words[i] = out16[i];
+    }
+}
+
 // Single-block keyed BLAKE3 XOF generating 1024 bytes (16 output blocks of 64 B).
 __device__ __forceinline__ void blake3_keyed_xof_1024(
     const uint32_t key_words[8],

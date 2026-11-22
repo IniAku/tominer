@@ -19,10 +19,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tominer_core::protocol::{ActiveJob, ProofEncoding};
 use tominer_hal::cuda::CudaBackend;
 use tominer_hal::{ComputeBackend, HalError};
-use tominer_pearl::{
-    build_reference_matrices, decode_plain_proof_wire, verify_candidate, QualifiedProfile,
-    VerificationContext,
-};
+use tominer_pearl::{decode_plain_proof_wire, verify_candidate, QualifiedProfile};
 
 struct ChildGuard(Option<Child>);
 
@@ -171,17 +168,21 @@ fn run_live_cuda_smoke(mode_label: &str, isolate_gpus: bool) {
         for (i, b) in header.iter_mut().enumerate() {
             *b = (i as u8).wrapping_mul(13).wrapping_add(7);
         }
-        // Very generous target (~1 in 16 tiles) so 2 shares are found within 1-2 tiny slices (< 50 ms GPU time).
+        // Very generous target (~1 in 8 tiles) without U256 overflow so shares are found within 1-2 slices.
         let mut target_be = [0xffu8; 32];
-        target_be[0] = 0x10;
+        target_be[0] = 0x00;
+        target_be[1] = 0x00;
+        target_be[2] = 0x03;
 
-        let ref_mats = Arc::new(build_reference_matrices(&header, params).expect("ref mats"));
         let verify_job = Arc::new(ActiveJob {
             job_generation: 1,
             job_id: "cuda-smoke-1".into(),
             header_76b: header,
             target_be,
             clean_jobs: true,
+            cert_version: 3,
+            height: Some(1),
+            diff: Some(1.0),
             params,
         });
 
@@ -199,7 +200,6 @@ fn run_live_cuda_smoke(mode_label: &str, isolate_gpus: bool) {
         let srv_acc = Arc::clone(&accepted);
         let srv_rej = Arc::clone(&rejected);
         let srv_auth = Arc::clone(&authorized);
-        let srv_mats = Arc::clone(&ref_mats);
         let srv_job = Arc::clone(&verify_job);
         let header_hex = hex::encode(header);
         let target_hex = hex::encode(target_be);
@@ -209,7 +209,6 @@ fn run_live_cuda_smoke(mode_label: &str, isolate_gpus: bool) {
                 let acc = Arc::clone(&srv_acc);
                 let rej = Arc::clone(&srv_rej);
                 let auth = Arc::clone(&srv_auth);
-                let mats = Arc::clone(&srv_mats);
                 let job = Arc::clone(&srv_job);
                 let h_hex = header_hex.clone();
                 let t_hex = target_hex.clone();
@@ -237,7 +236,7 @@ fn run_live_cuda_smoke(mode_label: &str, isolate_gpus: bool) {
                             let _ = wr.write_all(set_params.as_bytes()).await;
 
                             let notify = format!(
-                                "{{\"id\":null,\"method\":\"mining.notify\",\"params\":{{\"job_id\":\"cuda-smoke-1\",\"header\":\"{h_hex}\",\"target\":\"{t_hex}\",\"clean_jobs\":true}}}}\n"
+                                "{{\"id\":null,\"method\":\"mining.notify\",\"params\":{{\"job_id\":\"cuda-smoke-1\",\"header\":\"{h_hex}\",\"target\":\"{t_hex}\",\"clean_jobs\":true,\"cert_version\":3,\"height\":1,\"diff\":1}}}}\n"
                             );
                             let _ = wr.write_all(notify.as_bytes()).await;
                             let _ = wr.flush().await;
@@ -249,15 +248,7 @@ fn run_live_cuda_smoke(mode_label: &str, isolate_gpus: bool) {
                                 .unwrap_or("");
                             let ok = decode_plain_proof_wire(b64, ProofEncoding::Zstd)
                                 .ok()
-                                .and_then(|proof| {
-                                    verify_candidate(
-                                        &job,
-                                        &proof,
-                                        &VerificationContext::Materialized(&mats),
-                                        None,
-                                    )
-                                    .ok()
-                                })
+                                .and_then(|proof| verify_candidate(&job, &proof, None).ok())
                                 .is_some();
                             if ok {
                                 acc.fetch_add(1, Ordering::SeqCst);

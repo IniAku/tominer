@@ -60,6 +60,10 @@ pub enum ShutdownReason {
     SupervisorShutdown,
 }
 
+fn default_cert_version() -> u32 {
+    3
+}
+
 /// Commands sent from supervisor (or `--isolate-gpus` broker) to a worker process.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SupervisorToWorker {
@@ -80,6 +84,8 @@ pub enum SupervisorToWorker {
         header_76b: [u8; 76],
         target_be: [u8; 32],
         clean_jobs: bool,
+        #[serde(default = "default_cert_version")]
+        cert_version: u32,
         nonce_start: u64,
         nonce_stride: u64,
     },
@@ -302,6 +308,7 @@ mod tests {
                 header_76b: [0xab; 76],
                 target_be: [0x01; 32],
                 clean_jobs: true,
+                cert_version: 3,
                 nonce_start: 100,
                 nonce_stride: 1,
             },

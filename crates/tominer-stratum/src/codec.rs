@@ -233,7 +233,7 @@ pub fn parse_authorize_v2_response(
 
     match result {
         Some(Value::Bool(true)) => {
-            // Check optional top-level "encoding" extension field; default to zstd.
+            // Check optional top-level "encoding" extension field; default to uncompressed raw bincode.
             if let Some(enc_str) = raw.get("encoding").and_then(Value::as_str) {
                 match enc_str.parse::<ProofEncoding>() {
                     Ok(encoding) => AuthorizeOutcome::V2 { encoding },
@@ -243,7 +243,7 @@ pub fn parse_authorize_v2_response(
                 }
             } else {
                 AuthorizeOutcome::V2 {
-                    encoding: ProofEncoding::Zstd,
+                    encoding: ProofEncoding::Raw,
                 }
             }
         }
@@ -270,7 +270,7 @@ pub fn parse_authorize_v2_response(
                         };
                     }
                 },
-                None => ProofEncoding::Zstd,
+                None => ProofEncoding::Raw,
             };
             AuthorizeOutcome::V2 { encoding }
         }
@@ -308,12 +308,15 @@ pub fn parse_authorize_v1_response(
 }
 
 /// Parsed `mining.notify` payload (normalized from V2 object or V1 9-element array).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ParsedNotify {
     pub job_id: String,
     pub header_76b: [u8; 76],
     pub target_be: [u8; 32],
     pub clean_jobs: bool,
+    pub cert_version: u32,
+    pub height: Option<u64>,
+    pub diff: Option<f64>,
 }
 
 /// Parses `mining.notify` permissively across V2 object and V1 9-element array formats while
@@ -349,11 +352,26 @@ pub fn parse_notify(params: &Value) -> Result<ParsedNotify, String> {
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
 
+            let cert_version = map
+                .get("cert_version")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(3);
+            let height = map.get("height").and_then(Value::as_u64);
+            let diff = map
+                .get("diff")
+                .or_else(|| map.get("difficulty"))
+                .and_then(Value::as_f64)
+                .filter(|d| d.is_finite() && *d > 0.0);
+
             Ok(ParsedNotify {
                 job_id,
                 header_76b,
                 target_be,
                 clean_jobs,
+                cert_version,
+                height,
+                diff,
             })
         }
         Value::Array(arr) => {
@@ -382,6 +400,9 @@ pub fn parse_notify(params: &Value) -> Result<ParsedNotify, String> {
                 header_76b,
                 target_be,
                 clean_jobs,
+                cert_version: 3,
+                height: None,
+                diff: None,
             })
         }
         _ => Err("notify params must be a JSON object or 9-element array".to_string()),
@@ -505,10 +526,11 @@ pub fn encode_plain_proof(
     proof: &PlainProof,
     encoding: ProofEncoding,
 ) -> Result<String, CodecError> {
-    proof.validate_tail_patch()?;
+    proof.validate_structure()?;
 
     let raw = bincode::serialize(proof).map_err(|e| CodecError::ProofEncode(e.to_string()))?;
     let compressed = match encoding {
+        ProofEncoding::Raw => raw,
         ProofEncoding::Zstd => {
             zstd::encode_all(raw.as_slice(), 3).map_err(|e| CodecError::ProofEncode(e.to_string()))?
         }
@@ -546,6 +568,7 @@ pub fn decode_plain_proof(
     }
 
     let raw = match encoding {
+        ProofEncoding::Raw => compressed,
         ProofEncoding::Zstd => zstd::decode_all(compressed.as_slice())
             .map_err(|e| CodecError::ProofDecode(format!("zstd decode failed: {e}")))?,
         ProofEncoding::Gzip => {
@@ -559,7 +582,7 @@ pub fn decode_plain_proof(
 
     let proof: PlainProof = bincode::deserialize(&raw)
         .map_err(|e| CodecError::ProofDecode(format!("bincode deserialize failed: {e}")))?;
-    proof.validate_tail_patch()?;
+    proof.validate_structure()?;
     Ok(proof)
 }
 
@@ -674,41 +697,45 @@ mod tests {
     use super::*;
     use tominer_core::protocol::{MatrixMerkleProof, MerkleProof};
 
-    fn sample_proof(tail_len: usize) -> PlainProof {
+    fn sample_proof(k: usize, noise_rank: usize) -> PlainProof {
         let mp = MerkleProof {
-            leaf_index: 42,
-            leaf_data: vec![0xAB; 64],
-            sibling_hashes: vec![[0x11; 32], [0x22; 32]],
-            tree_depth: 2,
-            root_hash: [0x33; 32],
+            leaf_data: vec![[0xAB; 1024]],
+            leaf_indices: vec![0],
+            total_leaves: 4,
+            root: [0x33; 32],
+            siblings: vec![[0x11; 32], [0x22; 32]],
         };
         PlainProof {
-            header_hash: [0x44; 32],
-            nonce: 0x1234_5678_9abc_def0,
-            matrix_proof: MatrixMerkleProof {
-                a_proof: mp.clone(),
-                b_proof: mp,
+            m: 4097,
+            n: 32768,
+            k,
+            noise_rank,
+            a: MatrixMerkleProof {
+                proof: mp.clone(),
+                row_indices: vec![0],
             },
-            checker_coords: vec![(0, 1), (7, 15)],
-            raw_tail: vec![0x55; tail_len],
-            ticket_digest: [0x66; 32],
+            bt: MatrixMerkleProof {
+                proof: mp,
+                row_indices: vec![0],
+            },
+            moe: None,
         }
     }
 
     #[test]
-    fn plain_proof_zstd_and_gzip_roundtrip() {
-        for enc in [ProofEncoding::Zstd, ProofEncoding::Gzip] {
-            for tail in [0usize, 64usize] {
-                let proof = sample_proof(tail);
-                let b64 = encode_plain_proof(&proof, enc).unwrap();
-                let decoded = decode_plain_proof(&b64, enc).unwrap();
-                assert_eq!(decoded, proof);
-            }
+    fn plain_proof_raw_zstd_and_gzip_roundtrip() {
+        for enc in [ProofEncoding::Raw, ProofEncoding::Zstd, ProofEncoding::Gzip] {
+            let proof = sample_proof(4096, 128);
+            let b64 = encode_plain_proof(&proof, enc).unwrap();
+            let decoded = decode_plain_proof(&b64, enc).unwrap();
+            assert_eq!(decoded, proof);
         }
 
-        // Invalid tail patch length (e.g. 32 B) must be rejected.
-        let bad = sample_proof(32);
-        assert!(encode_plain_proof(&bad, ProofEncoding::Zstd).is_err());
+        // Structurally invalid PlainProof (e.g. k < 1024 or noise_rank < 128) must be rejected.
+        let bad_k = sample_proof(512, 128);
+        assert!(encode_plain_proof(&bad_k, ProofEncoding::Zstd).is_err());
+        let bad_rank = sample_proof(4096, 64);
+        assert!(encode_plain_proof(&bad_rank, ProofEncoding::Zstd).is_err());
     }
 
     #[test]
@@ -720,17 +747,26 @@ mod tests {
             "job_id": "j1",
             "header": hdr,
             "target": tgt,
-            "clean_jobs": true
+            "clean_jobs": true,
+            "cert_version": 3,
+            "height": 123456,
+            "diff": 2097152.0
         });
         let p2 = parse_notify(&v2).unwrap();
         assert_eq!(p2.job_id, "j1");
         assert_eq!(p2.header_76b, [0xaa; 76]);
         assert!(p2.clean_jobs);
+        assert_eq!(p2.cert_version, 3);
+        assert_eq!(p2.height, Some(123456));
+        assert_eq!(p2.diff, Some(2097152.0));
 
         let v1 = json!(["j2", "prev", hdr, "cb2", [], "ver", "1d00ffff", "ntime", false]);
         let p1 = parse_notify(&v1).unwrap();
         assert_eq!(p1.job_id, "j2");
         assert!(!p1.clean_jobs);
+        assert_eq!(p1.cert_version, 3);
+        assert_eq!(p1.height, None);
+        assert_eq!(p1.diff, None);
 
         // Malformed frames must return Err (never panic).
         assert!(parse_notify(&json!({"header": hdr, "target": tgt})).is_err());

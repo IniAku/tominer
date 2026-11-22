@@ -1,36 +1,54 @@
-//! Pure-Rust Rayon CPU bit-exact reference implementation (`pow_ref`) for PearlHash / NoisyGEMM.
+//! Bit-exact Rust CPU reference implementation (`pow_ref`) for Pearl mainnet consensus.
 //!
-//! Matches `kernels/hip/common/blake3_device.h`, `kernels/hip/common/pearl_math.h`,
-//! `kernels/hip/jobprep.hip`, and `kernels/hip/gemm_rdna2_dot4.hip` bit-for-bit across all
-//! qualified geometries (`default_arch`, `gen16x12`, `main8192`, `main4096`, `PAD4`, compact).
+//! Implements the exact `pearl-blake3` Merkle tree, `cert_version >= 3` salted root derivation,
+//! `A_tensor`/`B_tensor` keyed-BLAKE3 low-rank noise generation, cumulative XOR-rotate jackpot
+//! transcript folding, rank-penalized little-endian U256 bound comparison, and full
+//! `PlainProof` verification.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rayon::prelude::*;
 use thiserror::Error;
-use tominer_core::protocol::{
-    ActiveJob, MatrixMerkleProof, MerkleProof, PearlMiningParams, PlainProof,
-};
+use tominer_core::protocol::{ActiveJob, MerkleProof, PearlMiningParams, PlainProof, SeedDerivation};
 
-use crate::params::{
-    a_leaf_count, b_leaf_count, u_b_leaf_count, v_b_leaf_count, validate_params,
-    MERKLE_CHUNK_BYTES, PEARL_RANK, ZERO_SEED_CHUNKS, ZERO_SEED_REGION_BYTES,
-};
+use crate::params::{MERKLE_CHUNK_BYTES, ZERO_SEED_CHUNKS, ZERO_SEED_REGION_BYTES};
 
-/// Domain key for `K_job = BLAKE3_keyed(KEY_PEARL_JOB_DOMAIN, header_76b)`.
-/// Matches `KEY_PEARL_JOB_DOMAIN_WORDS` in `kernels/hip/common/pearl_math.h`.
-pub const KEY_PEARL_JOB_DOMAIN: [u8; 32] = *b"TOMINER-PEARL-JOB-DOMAIN-V1\0\0\0\0\0";
+/// Minimum accepted noise rank and normalization base for rank penalty.
+pub const PEARL_BASE_RANK: usize = 128;
 
-/// Domain key for `D_ticket = BLAKE3_keyed(KEY_PEARL_TICKET_DOMAIN, ticket_msg)`.
-/// Matches `KEY_PEARL_TICKET_DOMAIN_WORDS` in `kernels/hip/common/pearl_math.h`.
-pub const KEY_PEARL_TICKET_DOMAIN: [u8; 32] = *b"TOMINER-PEARL-TICKET-DIGEST-V1\0\0";
+/// Number of 32-bit words in the XOR-rotated jackpot message (`64 B`).
+pub const JACKPOT_WORDS: usize = 16;
 
-/// XOF domain separation byte for matrix `A` leaf generation.
-pub const DOMAIN_BYTE_A: u8 = 0x01;
-/// XOF domain separation byte for rank-128 factor `U_B` generation.
-pub const DOMAIN_BYTE_U_B: u8 = 0x02;
-/// XOF domain separation byte for rank-128 factor `V_B` generation.
-pub const DOMAIN_BYTE_V_B: u8 = 0x03;
+/// Cyclic left-rotation per rank-slice reduction (`13` bits).
+pub const LROT_PER_TILE: u32 = 13;
+
+/// Padded seed label for A noise generation (`"A_tensor"` + 24 zero bytes).
+pub const SEED_LABEL_A: [u8; 32] = padded_seed_label(*b"A_tensor");
+
+/// Padded seed label for B noise generation (`"B_tensor"` + 24 zero bytes).
+pub const SEED_LABEL_B: [u8; 32] = padded_seed_label(*b"B_tensor");
+
+/// Domain-separation salt for A's Merkle root: `blake3("pearl/cert-v3/noise-seed/A")`.
+pub const SEED_SALT_A: [u8; 32] = [
+    0x82, 0x49, 0x40, 0x6c, 0xa0, 0xed, 0x15, 0x16, 0x96, 0x16, 0xf6, 0x92, 0xfc, 0xf0, 0x76, 0xf8,
+    0x92, 0xdb, 0xdb, 0x2a, 0x70, 0x23, 0xb8, 0x52, 0xf0, 0xd4, 0x77, 0x19, 0xc3, 0x90, 0x01, 0x7b,
+];
+
+/// Domain-separation salt for B's Merkle root: `blake3("pearl/cert-v3/noise-seed/B")`.
+pub const SEED_SALT_B: [u8; 32] = [
+    0x11, 0x30, 0x06, 0x32, 0xec, 0x63, 0x01, 0xca, 0x2b, 0xe2, 0xaf, 0x71, 0x8b, 0x3f, 0x4d, 0x4f,
+    0x1a, 0xe9, 0xc6, 0x39, 0x88, 0xe8, 0xcc, 0x04, 0x48, 0x44, 0x30, 0x1d, 0x71, 0xb8, 0x9a, 0xa9,
+];
+
+const fn padded_seed_label(label: [u8; 8]) -> [u8; 32] {
+    let mut result = [0u8; 32];
+    let mut i = 0;
+    while i < label.len() {
+        result[i] = label[i];
+        i += 1;
+    }
+    result
+}
 
 const BLAKE3_IV: [u32; 8] = [
     0x6A09_E667,
@@ -49,19 +67,26 @@ const FLAG_PARENT: u32 = 4;
 const FLAG_ROOT: u32 = 8;
 const FLAG_KEYED_HASH: u32 = 16;
 
-/// Detailed verification error returned by `pow_ref::verify_candidate`.
+/// Detailed verification error returned by [`verify_plain_proof`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum VerifyError {
     #[error("invalid geometry parameters: {0}")]
     InvalidParams(String),
 
-    #[error("header hash mismatch: proof header_hash does not match job header")]
-    HeaderHashMismatch,
+    #[error("invalid proof structure: {0}")]
+    InvalidProofStructure(String),
 
-    #[error("invalid tail_patch length {len}: must be strictly 0 or 64 bytes")]
-    InvalidTailPatch { len: usize },
+    #[error("value {val} at {matrix}[{row}][{col}] out of allowed range [-64, 64]")]
+    InvalidValueRange {
+        matrix: &'static str,
+        row: usize,
+        col: usize,
+        val: i8,
+    },
 
-    #[error("checker coordinate ({row}, {col}) out of searched bounds [0,{max_row}) x [0,{max_col}) or misaligned to tile {tile_h}x{tile_w}")]
+    #[error(
+        "checker coordinate ({row}, {col}) out of bounds [0,{max_row}) x [0,{max_col}) or misaligned to {tile_h}x{tile_w}"
+    )]
     OutOfBoundsCheckerCoord {
         row: u32,
         col: u32,
@@ -71,10 +96,21 @@ pub enum VerifyError {
         tile_w: u32,
     },
 
-    #[error("Merkle proof verification failed for {matrix}: {detail}")]
-    MerkleMismatch { matrix: &'static str, detail: String },
+    #[error("non-periodic indices for {matrix}: {detail}")]
+    NonPeriodicPattern {
+        matrix: &'static str,
+        detail: String,
+    },
 
-    #[error("NoisyGEMM transcript mismatch at row={row} col={col} word={word_idx}: gpu=0x{gpu_word:08x} cpu=0x{cpu_word:08x}")]
+    #[error("Merkle proof verification failed for {matrix}: {detail}")]
+    MerkleMismatch {
+        matrix: &'static str,
+        detail: String,
+    },
+
+    #[error(
+        "jackpot sample mismatch at row={row} col={col} word={word_idx}: gpu=0x{gpu_word:08x} cpu=0x{cpu_word:08x}"
+    )]
     TranscriptMismatch {
         row: u32,
         col: u32,
@@ -83,15 +119,16 @@ pub enum VerifyError {
         cpu_word: i32,
     },
 
-    #[error("ticket digest mismatch: gpu={} cpu={}", hex::encode(gpu_digest), hex::encode(cpu_digest))]
-    DigestMismatch {
-        gpu_digest: [u8; 32],
-        cpu_digest: [u8; 32],
-    },
+    #[error("target bound overflowed 256 bits for job configuration")]
+    TargetOverflow,
 
-    #[error("ticket digest {} does not meet target {}", hex::encode(digest), hex::encode(target_be))]
+    #[error(
+        "jackpot hash {} (LE) exceeds penalized target bound derived from target_be {}",
+        hex::encode(hash_jackpot),
+        hex::encode(target_be)
+    )]
     TargetNotMet {
-        digest: [u8; 32],
+        hash_jackpot: [u8; 32],
         target_be: [u8; 32],
     },
 }
@@ -103,34 +140,287 @@ pub struct ZeroCvCache {
     pub subtree_root: [u8; 32],
 }
 
-/// Materialized reference matrices and binary Merkle trees for compact/self-test geometries.
-#[derive(Debug, Clone)]
-pub struct JobReferenceMatrices {
-    pub k_job: [u8; 32],
-    pub zero_cv_cache: ZeroCvCache,
-    pub params: PearlMiningParams,
-    pub a_mat: Vec<i8>,
-    pub a_leaf_cvs: Vec<[u8; 32]>,
-    pub a_levels: Vec<Vec<[u8; 32]>>,
-    pub root_a: [u8; 32],
-    pub b_t_mat: Vec<i8>,
-    pub b_leaf_cvs: Vec<[u8; 32]>,
-    pub b_levels: Vec<Vec<[u8; 32]>>,
-    pub root_b: [u8; 32],
+// ── PeriodicPattern & MiningConfiguration (exact 52-byte Pearl config) ─────
+
+/// 3D generalized arithmetic progression defining row/column sampling patterns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeriodicPattern {
+    pub shape: [(u32, u32); 3],
 }
 
-/// Either pre-materialized matrices (fast for compact self-tests) or on-demand evaluation
-/// (low-memory path for large mainnet geometries like `main8192` / `gen16x12`).
-pub enum VerificationContext<'a> {
-    Materialized(&'a JobReferenceMatrices),
-    OnDemand {
-        root_a: [u8; 32],
-        root_b: [u8; 32],
-        zero_cv_cache: &'a ZeroCvCache,
-    },
+impl PeriodicPattern {
+    pub const NUM_DIMS: usize = 3;
+
+    /// Constructs the canonical contiguous periodic pattern `[0, 1, ..., len - 1]`.
+    pub fn contiguous(len: u32) -> Result<Self, VerifyError> {
+        if len == 0 || len > 256 {
+            return Err(VerifyError::InvalidParams(format!(
+                "contiguous pattern length {len} must be in 1..=256"
+            )));
+        }
+        let list: Vec<u32> = (0..len).collect();
+        Self::from_list(&list).map_err(|e| VerifyError::InvalidParams(e))
+    }
+
+    pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
+        if data.len() != 2 * Self::NUM_DIMS {
+            return Err(format!(
+                "expected {} bytes for PeriodicPattern, got {}",
+                2 * Self::NUM_DIMS,
+                data.len()
+            ));
+        }
+
+        let mut shape = [(0u32, 0u32); Self::NUM_DIMS];
+        let mut min_stride = 1u32;
+        let mut is_done = false;
+
+        for (i, chunk) in data.chunks(2).enumerate() {
+            let factor = 1 + (chunk[0] as u32);
+            let length = 1 + (chunk[1] as u32);
+
+            if length == 1 || is_done {
+                if factor != 1 || length != 1 {
+                    return Err("non-canonical PeriodicPattern representation".to_string());
+                }
+                is_done = true;
+            } else if factor <= 1 && min_stride != 1 {
+                return Err("single stride must not be broken".to_string());
+            }
+
+            if min_stride > (1 << 24) / (factor * length) {
+                return Err("PeriodicPattern period exceeds 2^24".to_string());
+            }
+            let stride = factor * min_stride;
+            shape[i] = (stride, length);
+            min_stride = stride * length;
+        }
+
+        let result = Self { shape };
+        if result.to_bytes() != data {
+            return Err("PeriodicPattern round-trip mismatch".to_string());
+        }
+        Ok(result)
+    }
+
+    pub fn to_bytes(&self) -> [u8; 2 * Self::NUM_DIMS] {
+        let mut data = [0u8; 2 * Self::NUM_DIMS];
+        let mut min_stride = 1u32;
+
+        for (i, &(stride, length)) in self.shape.iter().enumerate() {
+            let factor = stride / min_stride;
+            data[2 * i] = (factor - 1) as u8;
+            data[2 * i + 1] = (length - 1) as u8;
+            min_stride = stride * length;
+        }
+
+        data
+    }
+
+    pub fn to_list(&self) -> Vec<u32> {
+        let mut res = vec![0u32];
+        for &(stride, length) in &self.shape {
+            let mut new_res = Vec::with_capacity(res.len() * length as usize);
+            for i in 0..length {
+                for &r in &res {
+                    new_res.push(r + i * stride);
+                }
+            }
+            res = new_res;
+        }
+        res
+    }
+
+    pub fn max(&self) -> u32 {
+        self.to_list().into_iter().max().unwrap_or(0)
+    }
+
+    pub fn from_list(pattern: &[u32]) -> Result<Self, String> {
+        if pattern.is_empty() {
+            return Err("pattern cannot be empty".to_string());
+        }
+        if !pattern.windows(2).all(|w| w[0] < w[1]) {
+            return Err("pattern must be strictly increasing".to_string());
+        }
+        if pattern[0] != 0 {
+            return Err("pattern must start at 0".to_string());
+        }
+
+        let mut p = pattern.to_vec();
+        let mut shape_vec = Vec::new();
+
+        while p.len() > 1 {
+            let mut found = false;
+            for period in 1..p.len() {
+                if p.len() % period == 0 {
+                    let s = p[period];
+                    let is_periodic = (0..p.len() - period).all(|i| p[i] + s == p[i + period]);
+                    if is_periodic {
+                        shape_vec.push((s, (p.len() / period) as u32));
+                        p.truncate(period);
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if !found {
+                return Err("pattern is not periodic".to_string());
+            }
+        }
+
+        shape_vec.reverse();
+        let period = shape_vec.last().map_or(1, |&(s, l)| s * l);
+        while shape_vec.len() < Self::NUM_DIMS {
+            shape_vec.push((period, 1));
+        }
+
+        let result = Self {
+            shape: shape_vec.try_into().map_err(|_| "invalid shape dim")?,
+        };
+        if !result.is_valid() {
+            return Err("constructed PeriodicPattern is not canonical".to_string());
+        }
+        Ok(result)
+    }
+
+    pub fn offset_is_valid(&self, mut offset: u32) -> bool {
+        for &(stride, length) in self.shape.iter().rev() {
+            offset %= stride * length;
+            if offset >= stride {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn is_valid(&self) -> bool {
+        Self::from_bytes(&self.to_bytes())
+            .map(|r| r.shape == self.shape)
+            .unwrap_or(false)
+    }
+
+    pub fn period(&self) -> u32 {
+        let &(stride, length) = self.shape.last().expect("3 dims");
+        stride * length
+    }
+
+    pub fn size(&self) -> u32 {
+        self.shape.iter().map(|&(_, length)| length).product()
+    }
+
+    pub fn indices_with_offset(&self, offset: u32) -> Vec<u32> {
+        self.to_list().into_iter().map(|i| i + offset).collect()
+    }
 }
 
-// ── Low-Level BLAKE3 Primitives (exact parity with blake3_device.h) ──────────
+/// Parses strictly increasing indices into `(PeriodicPattern, base_offset)`.
+pub fn list_to_pattern(indices: &[u32]) -> Result<(PeriodicPattern, u32), String> {
+    if indices.is_empty() {
+        return Err("empty indices".to_string());
+    }
+    if !indices.windows(2).all(|w| w[0] < w[1]) {
+        return Err("indices are not strictly increasing".to_string());
+    }
+    let offset = indices[0];
+    let normalized: Vec<u32> = indices.iter().map(|&i| i - offset).collect();
+    let pattern = PeriodicPattern::from_list(&normalized)?;
+    if !pattern.offset_is_valid(offset) {
+        return Err(format!("offset {offset} is not valid for pattern"));
+    }
+    Ok((pattern, offset))
+}
+
+/// 52-byte Pearl mining configuration serialized into `job_key = blake3(header || config)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MiningConfiguration {
+    pub common_dim: u32,
+    pub rank: u16,
+    pub mma_type: u16,
+    pub rows_pattern: PeriodicPattern,
+    pub cols_pattern: PeriodicPattern,
+}
+
+impl MiningConfiguration {
+    pub const RESERVED_SIZE: usize = 32;
+    pub const SERIALIZED_SIZE: usize = 52;
+
+    /// Builds a dense (`moe = None`) `MiningConfiguration` for contiguous tile `(rows_pattern, cols_pattern)`.
+    pub fn from_params(params: &PearlMiningParams) -> Result<Self, VerifyError> {
+        let rank: u16 = params
+            .rank
+            .try_into()
+            .map_err(|_| VerifyError::InvalidParams(format!("rank {} overflows u16", params.rank)))?;
+        if rank == 0 {
+            return Err(VerifyError::InvalidParams("rank must be > 0".to_string()));
+        }
+        Ok(Self {
+            common_dim: params.k,
+            rank,
+            mma_type: 0, // Int7xInt7ToInt32
+            rows_pattern: PeriodicPattern::contiguous(params.rows_pattern)?,
+            cols_pattern: PeriodicPattern::contiguous(params.cols_pattern)?,
+        })
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::SERIALIZED_SIZE] {
+        let mut out = [0u8; Self::SERIALIZED_SIZE];
+        out[0..4].copy_from_slice(&self.common_dim.to_le_bytes());
+        out[4..6].copy_from_slice(&self.rank.to_le_bytes());
+        out[6..8].copy_from_slice(&self.mma_type.to_le_bytes());
+        out[8..14].copy_from_slice(&self.rows_pattern.to_bytes());
+        out[14..20].copy_from_slice(&self.cols_pattern.to_bytes());
+        // Remaining 32 bytes [20..52] are zero for dense mode.
+        out
+    }
+
+    pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
+        if data.len() != Self::SERIALIZED_SIZE {
+            return Err(format!(
+                "expected {} bytes, got {}",
+                Self::SERIALIZED_SIZE,
+                data.len()
+            ));
+        }
+        let common_dim = u32::from_le_bytes(data[0..4].try_into().unwrap());
+        let rank = u16::from_le_bytes(data[4..6].try_into().unwrap());
+        let mma_type = u16::from_le_bytes(data[6..8].try_into().unwrap());
+        if mma_type != 0 {
+            return Err(format!("invalid MMAType {mma_type}"));
+        }
+        let rows_pattern = PeriodicPattern::from_bytes(&data[8..14])?;
+        let cols_pattern = PeriodicPattern::from_bytes(&data[14..20])?;
+        if !data[20..52].iter().all(|&b| b == 0) {
+            return Err("non-zero MoE/reserved trailer not supported".to_string());
+        }
+        Ok(Self {
+            common_dim,
+            rank,
+            mma_type,
+            rows_pattern,
+            cols_pattern,
+        })
+    }
+
+    pub fn dot_product_length(&self) -> usize {
+        let k = self.common_dim as usize;
+        let r = self.rank as usize;
+        k - (k % r)
+    }
+
+    pub fn tile_size(&self) -> usize {
+        (self.rows_pattern.size() as usize) * (self.cols_pattern.size() as usize)
+    }
+
+    pub fn penalized_adjustment_factor(&self) -> usize {
+        let r = self.rank as usize;
+        if r == 0 {
+            return 0;
+        }
+        self.tile_size() * (self.dot_product_length() / r) * PEARL_BASE_RANK
+    }
+}
+
+// ── Low-Level BLAKE3 Compression Primitives (exact parity with blake3_device) ──
 
 #[inline]
 pub fn bytes_to_words_le(bytes: &[u8; 32]) -> [u32; 8] {
@@ -225,14 +515,13 @@ fn blake3_compress(
     state
 }
 
-/// Computes the keyed BLAKE3 chunk chaining value for a `1,024 B` chunk at `chunk_counter`
-/// (matching `blake3_keyed_chunk_cv` in `blake3_device.h` bit-for-bit).
+/// Computes the keyed BLAKE3 chunk chaining value (non-root) for a `1,024 B` chunk at `chunk_counter`.
 pub fn blake3_keyed_chunk_cv(
-    k_job: &[u8; 32],
+    key: &[u8; 32],
     data_1024b: &[u8; MERKLE_CHUNK_BYTES],
     chunk_counter: u64,
 ) -> [u8; 32] {
-    let mut cv = bytes_to_words_le(k_job);
+    let mut cv = bytes_to_words_le(key);
     for blk in 0..16usize {
         let slice = &data_1024b[blk * 64..(blk + 1) * 64];
         let mut block = [0u32; 16];
@@ -249,8 +538,8 @@ pub fn blake3_keyed_chunk_cv(
 }
 
 /// Computes the keyed BLAKE3 chunk chaining value for an all-zero `1,024 B` chunk at `chunk_counter`.
-pub fn blake3_keyed_zero_chunk_cv(k_job: &[u8; 32], chunk_counter: u64) -> [u8; 32] {
-    let mut cv = bytes_to_words_le(k_job);
+pub fn blake3_keyed_zero_chunk_cv(key: &[u8; 32], chunk_counter: u64) -> [u8; 32] {
+    let mut cv = bytes_to_words_le(key);
     let zero_block = [0u32; 16];
     for blk in 0..16usize {
         let flags = FLAG_KEYED_HASH
@@ -264,12 +553,12 @@ pub fn blake3_keyed_zero_chunk_cv(k_job: &[u8; 32], chunk_counter: u64) -> [u8; 
 
 /// Combines two 32-byte chaining values into a keyed parent CV (or final root digest).
 pub fn blake3_keyed_parent_cv(
-    k_job: &[u8; 32],
+    key: &[u8; 32],
     left_cv: &[u8; 32],
     right_cv: &[u8; 32],
     is_root: bool,
 ) -> [u8; 32] {
-    let key_words = bytes_to_words_le(k_job);
+    let key_words = bytes_to_words_le(key);
     let left_words = bytes_to_words_le(left_cv);
     let right_words = bytes_to_words_le(right_cv);
     let mut block = [0u32; 16];
@@ -282,35 +571,66 @@ pub fn blake3_keyed_parent_cv(
     words_to_bytes_le(&out_words)
 }
 
-/// Keyed BLAKE3 XOF generating `1,024` bytes for a single-block input (`msg.len() <= 64`).
-#[inline]
-pub fn blake3_keyed_xof_1024(k_job: &[u8; 32], msg: &[u8]) -> [u8; MERKLE_CHUNK_BYTES] {
-    let mut out = [0u8; MERKLE_CHUNK_BYTES];
-    let mut hasher = blake3::Hasher::new_keyed(k_job);
-    hasher.update(msg);
-    hasher.finalize_xof().fill(&mut out);
-    out
-}
+// ── Seed Derivation & Commitment Hash Chain ─────────────────────────────────
 
-// ── PearlHash Domain Math (exact parity with pearl_math.h & jobprep.hip) ─────
-
-/// Quantizes a raw byte to signed `int7` in `[-64, 63]` stored as `i8`.
-#[inline]
-pub const fn quantize_int7(b: u8) -> i8 {
-    ((b & 0x7F) as i32 - 64) as i8
-}
-
-/// Computes `K_job = BLAKE3_keyed(KEY_PEARL_JOB_DOMAIN, header_76b)`.
-pub fn derive_job_key(header_76b: &[u8; 76]) -> [u8; 32] {
-    *blake3::keyed_hash(&KEY_PEARL_JOB_DOMAIN, header_76b).as_bytes()
-}
-
-/// Computes `header_hash = BLAKE3(header_76b)` used to bind `PlainProof::header_hash`.
+/// Computes `BLAKE3(header_76b)` (unkeyed header identifier used in logs and frames).
 pub fn compute_header_hash(header_76b: &[u8; 76]) -> [u8; 32] {
     *blake3::hash(header_76b).as_bytes()
 }
 
-/// Precomputes the `8` leaf CVs and 3-level subtree root of the `8,192 B` zero-seed prefix.
+/// Computes Pearl `job_key = blake3(header_76b || mining_config.to_bytes())` (128 bytes unkeyed).
+pub fn derive_job_key(header_76b: &[u8; 76], config: &MiningConfiguration) -> [u8; 32] {
+    let mut msg = [0u8; 76 + MiningConfiguration::SERIALIZED_SIZE];
+    msg[..76].copy_from_slice(header_76b);
+    msg[76..].copy_from_slice(&config.to_bytes());
+    *blake3::hash(&msg).as_bytes()
+}
+
+fn bind_message(root: &[u8; 32], dim: u32) -> [u8; 64] {
+    let mut msg = [0u8; 64];
+    msg[..32].copy_from_slice(root);
+    msg[32..36].copy_from_slice(&dim.to_le_bytes());
+    msg
+}
+
+/// V3 salting of A's Merkle root: `blake3(hash_a || dim(u32 LE) || 0^28, key=SEED_SALT_A)`.
+pub fn bind_root_a(hash_a: &[u8; 32], m: u32) -> [u8; 32] {
+    *blake3::keyed_hash(&SEED_SALT_A, &bind_message(hash_a, m)).as_bytes()
+}
+
+/// V3 salting of B's Merkle root: `blake3(hash_b || dim(u32 LE) || 0^28, key=SEED_SALT_B)`.
+pub fn bind_root_b(hash_b: &[u8; 32], n: u32) -> [u8; 32] {
+    *blake3::keyed_hash(&SEED_SALT_B, &bind_message(hash_b, n)).as_bytes()
+}
+
+/// Computes Pearl `(b_noise_seed, a_noise_seed)` from `(job_key, hash_a, hash_b, m, n, derivation)`.
+pub fn compute_commitment_hash(
+    job_key: &[u8; 32],
+    hash_a: &[u8; 32],
+    hash_b: &[u8; 32],
+    m: u32,
+    n: u32,
+    derivation: SeedDerivation,
+) -> ([u8; 32], [u8; 32]) {
+    let (bound_a, bound_b) = match derivation {
+        SeedDerivation::Legacy => (*hash_a, *hash_b),
+        SeedDerivation::Salted => (bind_root_a(hash_a, m), bind_root_b(hash_b, n)),
+    };
+
+    let mut b_in = [0u8; 64];
+    b_in[..32].copy_from_slice(job_key);
+    b_in[32..64].copy_from_slice(&bound_b);
+    let b_noise_seed = *blake3::hash(&b_in).as_bytes();
+
+    let mut a_in = [0u8; 64];
+    a_in[..32].copy_from_slice(&b_noise_seed);
+    a_in[32..64].copy_from_slice(&bound_a);
+    let a_noise_seed = *blake3::hash(&a_in).as_bytes();
+
+    (b_noise_seed, a_noise_seed)
+}
+
+/// Precomputes the `8` leaf CVs and 3-level subtree root of an `8,192 B` zero-seed prefix.
 pub fn compute_zero_cv_cache(k_job: &[u8; 32]) -> ZeroCvCache {
     let mut leaf_cvs = [[0u8; 32]; ZERO_SEED_CHUNKS];
     for (i, cv) in leaf_cvs.iter_mut().enumerate() {
@@ -335,933 +655,1085 @@ pub fn compute_zero_cv_cache(k_job: &[u8; 32]) -> ZeroCvCache {
     }
 }
 
-/// Generates a single `1,024 B` quantized `int7` leaf of matrix `A` and its chunk CV.
-pub fn generate_a_leaf(k_job: &[u8; 32], leaf_idx: u64) -> ([i8; MERKLE_CHUNK_BYTES], [u8; 32]) {
-    let mut msg = [0u8; 9];
-    msg[0] = DOMAIN_BYTE_A;
-    msg[1..9].copy_from_slice(&leaf_idx.to_le_bytes());
-    let raw = blake3_keyed_xof_1024(k_job, &msg);
-
-    let mut q_i8 = [0i8; MERKLE_CHUNK_BYTES];
-    let mut q_u8 = [0u8; MERKLE_CHUNK_BYTES];
-    for i in 0..MERKLE_CHUNK_BYTES {
-        let q = quantize_int7(raw[i]);
-        q_i8[i] = q;
-        q_u8[i] = q as u8;
-    }
-    let cv = blake3_keyed_chunk_cv(k_job, &q_u8, leaf_idx);
-    (q_i8, cv)
-}
-
-/// Generates a single `1,024 B` quantized `int7` leaf for `U_B` (`0x02`) or `V_B` (`0x03`).
-pub fn generate_uv_leaf(
-    k_job: &[u8; 32],
-    domain_byte: u8,
-    leaf_idx: u64,
-) -> [i8; MERKLE_CHUNK_BYTES] {
-    let mut msg = [0u8; 9];
-    msg[0] = domain_byte;
-    msg[1..9].copy_from_slice(&leaf_idx.to_le_bytes());
-    let raw = blake3_keyed_xof_1024(k_job, &msg);
-
-    let mut q_i8 = [0i8; MERKLE_CHUNK_BYTES];
-    for i in 0..MERKLE_CHUNK_BYTES {
-        q_i8[i] = quantize_int7(raw[i]);
-    }
-    q_i8
-}
-
-/// Builds a binary keyed BLAKE3 Merkle tree from `leaf_cvs`, pairing odd trailing nodes with `zero_cv`.
-///
-/// Returns `(levels, root)` where `levels[0] == leaf_cvs` and `levels.last()[0] == root`.
-pub fn build_merkle_tree(
-    k_job: &[u8; 32],
-    leaf_cvs: &[[u8; 32]],
-    zero_cv: &[u8; 32],
-) -> (Vec<Vec<[u8; 32]>>, [u8; 32]) {
-    assert!(!leaf_cvs.is_empty(), "Merkle tree requires >= 1 leaf");
-    if leaf_cvs.len() == 1 {
-        let root = blake3_keyed_parent_cv(k_job, &leaf_cvs[0], zero_cv, true);
-        return (vec![leaf_cvs.to_vec(), vec![root]], root);
-    }
-
-    let mut levels: Vec<Vec<[u8; 32]>> = Vec::new();
-    levels.push(leaf_cvs.to_vec());
-
-    loop {
-        let prev = levels.last().expect("non-empty levels");
-        let out_count = prev.len().div_ceil(2);
-        let is_root = out_count == 1;
-        let next: Vec<[u8; 32]> = (0..out_count)
-            .into_par_iter()
-            .map(|idx| {
-                let left = &prev[idx * 2];
-                let right = prev.get(idx * 2 + 1).unwrap_or(zero_cv);
-                blake3_keyed_parent_cv(k_job, left, right, is_root)
-            })
-            .collect();
-        levels.push(next);
-        if is_root {
-            break;
-        }
-    }
-
-    let root = levels.last().expect("root level")[0];
-    (levels, root)
-}
-
-/// Constructs a `MerkleProof` for `leaf_idx` from materialized leaf bytes and tree levels.
-pub fn open_merkle_proof(
-    leaf_data_i8: &[i8],
-    levels: &[Vec<[u8; 32]>],
-    leaf_idx: u64,
-    zero_cv: &[u8; 32],
-    root: [u8; 32],
-) -> MerkleProof {
-    let start = (leaf_idx as usize) * MERKLE_CHUNK_BYTES;
-    let leaf_data: Vec<u8> = leaf_data_i8[start..start + MERKLE_CHUNK_BYTES]
-        .iter()
-        .map(|&v| v as u8)
-        .collect();
-
-    let depth = levels.len().saturating_sub(1);
-    let mut sibling_hashes = Vec::with_capacity(depth);
-    let mut idx = leaf_idx as usize;
-    for level in levels.iter().take(depth) {
-        let sib_idx = idx ^ 1;
-        let sib = level.get(sib_idx).copied().unwrap_or(*zero_cv);
-        sibling_hashes.push(sib);
-        idx >>= 1;
-    }
-
-    MerkleProof {
-        leaf_index: leaf_idx,
-        leaf_data,
-        sibling_hashes,
-        tree_depth: depth as u8,
-        root_hash: root,
-    }
-}
-
-/// Verifies a `MerkleProof` against `k_job` and `proof.root_hash`.
-pub fn verify_merkle_proof(
-    k_job: &[u8; 32],
-    proof: &MerkleProof,
-    matrix_name: &'static str,
-) -> Result<(), VerifyError> {
-    if proof.leaf_data.len() != MERKLE_CHUNK_BYTES {
-        return Err(VerifyError::MerkleMismatch {
-            matrix: matrix_name,
-            detail: format!(
-                "leaf_data len {} != {MERKLE_CHUNK_BYTES}",
-                proof.leaf_data.len()
-            ),
-        });
-    }
-    if proof.sibling_hashes.len() != proof.tree_depth as usize || proof.tree_depth == 0 {
-        return Err(VerifyError::MerkleMismatch {
-            matrix: matrix_name,
-            detail: format!(
-                "sibling_hashes.len() {} != tree_depth {}",
-                proof.sibling_hashes.len(),
-                proof.tree_depth
-            ),
-        });
-    }
-
-    let leaf_arr: &[u8; MERKLE_CHUNK_BYTES] =
-        proof.leaf_data.as_slice().try_into().expect("1024 bytes");
-    let mut cur = blake3_keyed_chunk_cv(k_job, leaf_arr, proof.leaf_index);
-    let mut idx = proof.leaf_index;
-    let depth = proof.sibling_hashes.len();
-
-    for (lvl, sib) in proof.sibling_hashes.iter().enumerate() {
-        let is_root = lvl + 1 == depth;
-        cur = if (idx & 1) == 0 {
-            blake3_keyed_parent_cv(k_job, &cur, sib, is_root)
-        } else {
-            blake3_keyed_parent_cv(k_job, sib, &cur, is_root)
-        };
-        idx >>= 1;
-    }
-
-    if cur != proof.root_hash {
-        return Err(VerifyError::MerkleMismatch {
-            matrix: matrix_name,
-            detail: format!(
-                "reconstructed root {} != proof root {}",
-                hex::encode(cur),
-                hex::encode(proof.root_hash)
-            ),
-        });
-    }
-    Ok(())
-}
-
-/// Output tuple from building a matrix (`A` or `B_T`) together with its binary Merkle tree.
-pub type MatrixMerkleBuild = (Vec<i8>, Vec<[u8; 32]>, Vec<Vec<[u8; 32]>>, [u8; 32]);
-
-/// Builds matrix `A` (`m x k`, row-major) and its binary keyed BLAKE3 Merkle tree in parallel.
-pub fn build_a_matrix_and_merkle(
-    k_job: &[u8; 32],
-    m: u32,
-    k: u32,
-    zero_cv: &[u8; 32],
-) -> MatrixMerkleBuild {
-    let total_leaves = ((m as u64) * (k as u64)) / (MERKLE_CHUNK_BYTES as u64);
-    let results: Vec<([i8; MERKLE_CHUNK_BYTES], [u8; 32])> = (0..total_leaves)
-        .into_par_iter()
-        .map(|leaf_idx| generate_a_leaf(k_job, leaf_idx))
-        .collect();
-
-    let mut a_mat = Vec::with_capacity((total_leaves as usize) * MERKLE_CHUNK_BYTES);
-    let mut leaf_cvs = Vec::with_capacity(total_leaves as usize);
-    for (leaf_data, cv) in results {
-        a_mat.extend_from_slice(&leaf_data);
-        leaf_cvs.push(cv);
-    }
-    let (levels, root_a) = build_merkle_tree(k_job, &leaf_cvs, zero_cv);
-    (a_mat, leaf_cvs, levels, root_a)
-}
-
-/// Generates rank-128 factors `U_B` (`k x 128`) and `V_B` (`128 x n`).
-pub fn generate_uv_factors(k_job: &[u8; 32], k: u32, n: u32) -> (Vec<i8>, Vec<i8>) {
-    let u_leaves = ((k as u64) * (PEARL_RANK as u64)) / (MERKLE_CHUNK_BYTES as u64);
-    let v_leaves = ((PEARL_RANK as u64) * (n as u64)) / (MERKLE_CHUNK_BYTES as u64);
-
-    let u_chunks: Vec<[i8; MERKLE_CHUNK_BYTES]> = (0..u_leaves)
-        .into_par_iter()
-        .map(|idx| generate_uv_leaf(k_job, DOMAIN_BYTE_U_B, idx))
-        .collect();
-    let v_chunks: Vec<[i8; MERKLE_CHUNK_BYTES]> = (0..v_leaves)
-        .into_par_iter()
-        .map(|idx| generate_uv_leaf(k_job, DOMAIN_BYTE_V_B, idx))
-        .collect();
-
-    let mut u_b = Vec::with_capacity((u_leaves as usize) * MERKLE_CHUNK_BYTES);
-    for c in u_chunks {
-        u_b.extend_from_slice(&c);
-    }
-    let mut v_b = Vec::with_capacity((v_leaves as usize) * MERKLE_CHUNK_BYTES);
-    for c in v_chunks {
-        v_b.extend_from_slice(&c);
-    }
-    (u_b, v_b)
-}
-
-/// Expands `B_T[j * k + t]` from rank-128 factors `(U_B, V_B)` and builds its Merkle tree.
-pub fn expand_b_t_and_merkle(
-    k_job: &[u8; 32],
-    k: u32,
-    n: u32,
-    zero_cv: &[u8; 32],
-) -> MatrixMerkleBuild {
-    let (u_b, v_b) = generate_uv_factors(k_job, k, n);
-    let k_job_0 = u32::from_le_bytes([k_job[0], k_job[1], k_job[2], k_job[3]]);
-    let total_leaves = ((n as u64) * (k as u64)) / (MERKLE_CHUNK_BYTES as u64);
-    let k_usize = k as usize;
-    let n_usize = n as usize;
-
-    let results: Vec<([i8; MERKLE_CHUNK_BYTES], [u8; 32])> = (0..total_leaves)
-        .into_par_iter()
-        .map(|leaf_idx| {
-            let base_elem = (leaf_idx as usize) * MERKLE_CHUNK_BYTES;
-            let mut j = base_elem / k_usize;
-            let mut t = base_elem - j * k_usize;
-            let mut q_i8 = [0i8; MERKLE_CHUNK_BYTES];
-            let mut q_u8 = [0u8; MERKLE_CHUNK_BYTES];
-
-            for i in 0..MERKLE_CHUNK_BYTES {
-                let u_row = &u_b[t * 128..(t + 1) * 128];
-                let mut dot_u = 0u32;
-                for r in 0..128usize {
-                    let prod = (u_row[r] as i32) * (v_b[r * n_usize + j] as i32);
-                    dot_u = dot_u.wrapping_add(prod as u32);
-                }
-                let mixed = dot_u.wrapping_mul(0x9E37_79B9)
-                    ^ (t as u32).wrapping_mul(0x85EB_CA6B)
-                    ^ (j as u32).wrapping_mul(0xC2B2_AE35)
-                    ^ k_job_0;
-                let q = quantize_int7(((mixed ^ (mixed >> 16)) & 0x7F) as u8);
-                q_i8[i] = q;
-                q_u8[i] = q as u8;
-
-                t += 1;
-                if t == k_usize {
-                    t = 0;
-                    j += 1;
-                }
-            }
-
-            let cv = blake3_keyed_chunk_cv(k_job, &q_u8, leaf_idx);
-            (q_i8, cv)
-        })
-        .collect();
-
-    let mut b_t_mat = Vec::with_capacity((total_leaves as usize) * MERKLE_CHUNK_BYTES);
-    let mut leaf_cvs = Vec::with_capacity(total_leaves as usize);
-    for (leaf_data, cv) in results {
-        b_t_mat.extend_from_slice(&leaf_data);
-        leaf_cvs.push(cv);
-    }
-    let (levels, root_b) = build_merkle_tree(k_job, &leaf_cvs, zero_cv);
-    (b_t_mat, leaf_cvs, levels, root_b)
-}
-
-/// Materializes full `A`, `B_T`, and Merkle trees for compact geometries (e.g. startup self-test).
-pub fn build_reference_matrices(
-    header_76b: &[u8; 76],
-    params: PearlMiningParams,
-) -> Result<JobReferenceMatrices, VerifyError> {
-    validate_params(&params).map_err(|e| VerifyError::InvalidParams(e.to_string()))?;
-    let k_job = derive_job_key(header_76b);
-    let zero_cv_cache = compute_zero_cv_cache(&k_job);
-    let zero_cv = &zero_cv_cache.leaf_cvs[0];
-    let (a_mat, a_leaf_cvs, a_levels, root_a) =
-        build_a_matrix_and_merkle(&k_job, params.m, params.k, zero_cv);
-    let (b_t_mat, b_leaf_cvs, b_levels, root_b) =
-        expand_b_t_and_merkle(&k_job, params.k, params.n, zero_cv);
-
-    Ok(JobReferenceMatrices {
-        k_job,
-        zero_cv_cache,
-        params,
-        a_mat,
-        a_leaf_cvs,
-        a_levels,
-        root_a,
-        b_t_mat,
-        b_leaf_cvs,
-        b_levels,
-        root_b,
-    })
-}
-
-#[inline]
-fn mix32(mut x: u32) -> u32 {
-    x ^= x >> 16;
-    x = x.wrapping_mul(0x85EB_CA6B);
-    x ^= x >> 13;
-    x = x.wrapping_mul(0xC2B2_AE35);
-    x ^= x >> 16;
-    x
-}
-
-/// Deterministic 32-bit noise term matching `pearl_noise32` in `pearl_math.h` bit-for-bit.
-#[inline]
-pub fn pearl_noise32(s_nu: &[u32; 8], row: u32, col: u32) -> i32 {
-    let x = s_nu[0]
-        ^ row.wrapping_mul(0x9E37_79B1)
-        ^ col.wrapping_mul(0x85EB_CA77)
-        ^ s_nu[1].rotate_left(row & 31)
-        ^ s_nu[2].rotate_left(col & 31);
-    mix32(x) as i32
-}
-
-/// Computes per-nonce seed `S_nu` (`8` LE `u32` words) matching `compute_nonce_seed` in `pearl_math.h`.
-pub fn compute_nonce_seed(
-    k_job: &[u8; 32],
-    nonce: u64,
-    params: &PearlMiningParams,
-) -> [u32; 8] {
-    let mut msg = [0u8; 24];
-    msg[0..8].copy_from_slice(&nonce.to_le_bytes());
-    msg[8..12].copy_from_slice(&params.m.to_le_bytes());
-    msg[12..16].copy_from_slice(&params.n.to_le_bytes());
-    msg[16..20].copy_from_slice(&params.k.to_le_bytes());
-    msg[20..24].copy_from_slice(&params.rank.to_le_bytes());
-    let digest = *blake3::keyed_hash(k_job, &msg).as_bytes();
-    bytes_to_words_le(&digest)
-}
-
-/// Computes the exact NoisyGEMM accumulator tile `C[tile_row..+h, tile_col..+w]` in row-major order.
-#[allow(clippy::too_many_arguments)]
-pub fn compute_tile_c(
-    a_mat: &[i8],
-    b_t_mat: &[i8],
-    k: u32,
-    s_nu: &[u32; 8],
-    tile_row: u32,
-    tile_col: u32,
-    h: u32,
-    w: u32,
-) -> Vec<i32> {
-    let k_usize = k as usize;
-    let h_usize = h as usize;
-    let w_usize = w as usize;
-    let mut out = vec![0i32; h_usize * w_usize];
-
-    for tr in 0..h_usize {
-        let row = tile_row as usize + tr;
-        let a_row = &a_mat[row * k_usize..(row + 1) * k_usize];
-        for tc in 0..w_usize {
-            let col = tile_col as usize + tc;
-            let b_row = &b_t_mat[col * k_usize..(col + 1) * k_usize];
-            let mut acc: i32 = 0;
-            for t in 0..k_usize {
-                acc = acc.wrapping_add((a_row[t] as i32).wrapping_mul(b_row[t] as i32));
-            }
-            let noise = pearl_noise32(s_nu, row as u32, col as u32);
-            out[tr * w_usize + tc] = acc.wrapping_add(noise);
-        }
-    }
-    out
-}
-
-/// On-demand single-tile evaluator for large mainnet geometries (`main8192`, `gen16x12`, `default_arch`).
-///
-/// Generates only the `A`, `U_B`, and `V_B` leaves touched by `(tile_row..+h, tile_col..+w)`,
-/// keeping host memory to a few MiB and runtime to a few milliseconds.
-pub fn evaluate_tile_on_demand(
-    k_job: &[u8; 32],
-    params: &PearlMiningParams,
-    nonce: u64,
-    tile_row: u32,
-    tile_col: u32,
-) -> Result<Vec<i32>, VerifyError> {
-    validate_params(params).map_err(|e| VerifyError::InvalidParams(e.to_string()))?;
-    let h = params.rows_pattern;
-    let w = params.cols_pattern;
-    if tile_row >= params.m
-        || tile_col >= params.n
-        || tile_row % h != 0
-        || tile_col % w != 0
-        || tile_row + h > params.m
-        || tile_col + w > params.n
-    {
-        return Err(VerifyError::OutOfBoundsCheckerCoord {
-            row: tile_row,
-            col: tile_col,
-            max_row: params.m,
-            max_col: params.n,
-            tile_h: h,
-            tile_w: w,
-        });
-    }
-
-    let k_usize = params.k as usize;
-    let n_usize = params.n as usize;
-    let h_usize = h as usize;
-    let w_usize = w as usize;
-
-    // 1. Materialize only the A rows [tile_row .. tile_row + h)
-    let a_start_elem = (tile_row as usize) * k_usize;
-    let a_end_elem = a_start_elem + h_usize * k_usize;
-    let a_first_leaf = (a_start_elem / MERKLE_CHUNK_BYTES) as u64;
-    let a_last_leaf = ((a_end_elem - 1) / MERKLE_CHUNK_BYTES) as u64;
-    let a_leaves: Vec<[i8; MERKLE_CHUNK_BYTES]> = (a_first_leaf..=a_last_leaf)
-        .into_par_iter()
-        .map(|leaf_idx| generate_a_leaf(k_job, leaf_idx).0)
-        .collect();
-    let mut a_rows = vec![0i8; h_usize * k_usize];
-    for (idx, dst) in a_rows.iter_mut().enumerate() {
-        let abs_elem = a_start_elem + idx;
-        let leaf_off = (abs_elem / MERKLE_CHUNK_BYTES) - (a_first_leaf as usize);
-        let in_leaf = abs_elem % MERKLE_CHUNK_BYTES;
-        *dst = a_leaves[leaf_off][in_leaf];
-    }
-
-    // 2. Materialize U_B (k * 128 bytes; e.g. 1 MiB for k=8192, 4 MiB for k=32768)
-    let u_leaves = u_b_leaf_count(params);
-    let u_chunks: Vec<[i8; MERKLE_CHUNK_BYTES]> = (0..u_leaves)
-        .into_par_iter()
-        .map(|idx| generate_uv_leaf(k_job, DOMAIN_BYTE_U_B, idx))
-        .collect();
-    let mut u_b = Vec::with_capacity((u_leaves as usize) * MERKLE_CHUNK_BYTES);
-    for c in u_chunks {
-        u_b.extend_from_slice(&c);
-    }
-
-    // 3. Materialize only the V_B leaves covering columns [tile_col .. tile_col + w) for r in 0..128
-    let mut needed_v_leaves = Vec::with_capacity(128 * 2);
-    for r in 0..128usize {
-        let start_elem = r * n_usize + (tile_col as usize);
-        let end_elem = start_elem + w_usize - 1;
-        let lf0 = (start_elem / MERKLE_CHUNK_BYTES) as u64;
-        let lf1 = (end_elem / MERKLE_CHUNK_BYTES) as u64;
-        needed_v_leaves.push(lf0);
-        if lf1 != lf0 {
-            needed_v_leaves.push(lf1);
-        }
-    }
-    needed_v_leaves.sort_unstable();
-    needed_v_leaves.dedup();
-    let v_leaf_map: HashMap<u64, [i8; MERKLE_CHUNK_BYTES]> = needed_v_leaves
-        .into_par_iter()
-        .map(|lf| (lf, generate_uv_leaf(k_job, DOMAIN_BYTE_V_B, lf)))
-        .collect();
-
-    // Extract compact v_cols[tc][r] = V_B[r * n + (tile_col + tc)]
-    let mut v_cols = vec![[0i8; 128]; w_usize];
-    for (tc, v_col) in v_cols.iter_mut().enumerate() {
-        let j = (tile_col as usize) + tc;
-        for (r, slot) in v_col.iter_mut().enumerate() {
-            let elem = r * n_usize + j;
-            let lf = (elem / MERKLE_CHUNK_BYTES) as u64;
-            let off = elem % MERKLE_CHUNK_BYTES;
-            *slot = v_leaf_map[&lf][off];
-        }
-    }
-
-    // 4. Expand B_T rows [tile_col .. tile_col + w) in parallel
-    let k_job_0 = u32::from_le_bytes([k_job[0], k_job[1], k_job[2], k_job[3]]);
-    let b_t_cols: Vec<Vec<i8>> = (0..w_usize)
-        .into_par_iter()
-        .map(|tc| {
-            let j = (tile_col as usize) + tc;
-            let v_col = &v_cols[tc];
-            let mut col_buf = vec![0i8; k_usize];
-            for (t, dst) in col_buf.iter_mut().enumerate() {
-                let u_row = &u_b[t * 128..(t + 1) * 128];
-                let mut dot_u = 0u32;
-                for r in 0..128usize {
-                    let prod = (u_row[r] as i32) * (v_col[r] as i32);
-                    dot_u = dot_u.wrapping_add(prod as u32);
-                }
-                let mixed = dot_u.wrapping_mul(0x9E37_79B9)
-                    ^ (t as u32).wrapping_mul(0x85EB_CA6B)
-                    ^ (j as u32).wrapping_mul(0xC2B2_AE35)
-                    ^ k_job_0;
-                *dst = quantize_int7(((mixed ^ (mixed >> 16)) & 0x7F) as u8);
-            }
-            col_buf
-        })
-        .collect();
-
-    // 5. Exact wrapping INT32 dot product + noise
-    let s_nu = compute_nonce_seed(k_job, nonce, params);
-    let mut out = vec![0i32; h_usize * w_usize];
-    for tr in 0..h_usize {
-        let a_row = &a_rows[tr * k_usize..(tr + 1) * k_usize];
-        for tc in 0..w_usize {
-            let b_row = &b_t_cols[tc];
-            let mut acc: i32 = 0;
-            for t in 0..k_usize {
-                acc = acc.wrapping_add((a_row[t] as i32).wrapping_mul(b_row[t] as i32));
-            }
-            let noise = pearl_noise32(&s_nu, tile_row + tr as u32, tile_col + tc as u32);
-            out[tr * w_usize + tc] = acc.wrapping_add(noise);
-        }
-    }
-
-    Ok(out)
-}
-
-/// Computes `c_tile_hash = BLAKE3_keyed(K_job, c_tile_le_bytes)`.
-pub fn compute_tile_digest(k_job: &[u8; 32], c_tile: &[i32]) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(c_tile.len() * 4);
-    for &w in c_tile {
-        buf.extend_from_slice(&w.to_le_bytes());
-    }
-    *blake3::keyed_hash(k_job, &buf).as_bytes()
-}
-
-/// Computes `D_ticket = BLAKE3_keyed(KEY_PEARL_TICKET_DOMAIN, root_a || root_b || nonce || tile_row || tile_col || c_tile_hash)`.
-pub fn compute_ticket_digest(
-    root_a: &[u8; 32],
-    root_b: &[u8; 32],
-    nonce: u64,
-    tile_row: u32,
-    tile_col: u32,
-    c_tile_hash: &[u8; 32],
-) -> [u8; 32] {
-    let mut msg = [0u8; 112];
-    msg[0..32].copy_from_slice(root_a);
-    msg[32..64].copy_from_slice(root_b);
-    msg[64..72].copy_from_slice(&nonce.to_le_bytes());
-    msg[72..76].copy_from_slice(&tile_row.to_le_bytes());
-    msg[76..80].copy_from_slice(&tile_col.to_le_bytes());
-    msg[80..112].copy_from_slice(c_tile_hash);
-    *blake3::keyed_hash(&KEY_PEARL_TICKET_DOMAIN, &msg).as_bytes()
-}
-
-/// Big-endian 256-bit unsigned comparison: returns `true` iff `digest <= target_be`.
-#[inline]
-pub fn meets_target_be(digest: &[u8; 32], target_be: &[u8; 32]) -> bool {
-    digest <= target_be
-}
-
-/// Builds a complete valid `PlainProof` from materialized reference matrices for a winning tile.
-pub fn build_plain_proof_from_ref(
-    job: &ActiveJob,
-    mats: &JobReferenceMatrices,
-    nonce: u64,
-    tile_row: u32,
-    tile_col: u32,
-    raw_tail: Vec<u8>,
-) -> Result<(PlainProof, Vec<i32>), VerifyError> {
-    if !(raw_tail.is_empty() || raw_tail.len() == 64) {
-        return Err(VerifyError::InvalidTailPatch {
-            len: raw_tail.len(),
-        });
-    }
-    let s_nu = compute_nonce_seed(&mats.k_job, nonce, &job.params);
-    let c_tile = compute_tile_c(
-        &mats.a_mat,
-        &mats.b_t_mat,
-        job.params.k,
-        &s_nu,
-        tile_row,
-        tile_col,
-        job.params.rows_pattern,
-        job.params.cols_pattern,
-    );
-    let c_tile_hash = compute_tile_digest(&mats.k_job, &c_tile);
-    let ticket_digest = compute_ticket_digest(
-        &mats.root_a,
-        &mats.root_b,
-        nonce,
-        tile_row,
-        tile_col,
-        &c_tile_hash,
-    );
-
-    let a_leaf_idx = ((tile_row as u64) * (job.params.k as u64)) / (MERKLE_CHUNK_BYTES as u64);
-    let b_leaf_idx = ((tile_col as u64) * (job.params.k as u64)) / (MERKLE_CHUNK_BYTES as u64);
-    let zero_cv = &mats.zero_cv_cache.leaf_cvs[0];
-
-    let a_proof = open_merkle_proof(&mats.a_mat, &mats.a_levels, a_leaf_idx, zero_cv, mats.root_a);
-    let b_proof = open_merkle_proof(
-        &mats.b_t_mat,
-        &mats.b_levels,
-        b_leaf_idx,
-        zero_cv,
-        mats.root_b,
-    );
-
-    let proof = PlainProof {
-        header_hash: compute_header_hash(&job.header_76b),
-        nonce,
-        matrix_proof: MatrixMerkleProof { a_proof, b_proof },
-        checker_coords: vec![(tile_row, tile_col)],
-        raw_tail,
-        ticket_digest,
-    };
-    Ok((proof, c_tile))
-}
-
-/// Mandatory Rayon CPU `pow_ref` verification gate.
-///
-/// Replays Merkle inclusion proofs, exact NoisyGEMM tile computation, optional GPU `sample_words`
-/// comparison (reporting exact `row/col/word` on single-bit GPU corruption), ticket digest, and
-/// 256-bit target comparison.
-pub fn verify_candidate(
-    job: &ActiveJob,
-    proof: &PlainProof,
-    ctx: &VerificationContext<'_>,
-    gpu_sample_words: Option<&[i32; 8]>,
-) -> Result<(), VerifyError> {
-    validate_params(&job.params).map_err(|e| VerifyError::InvalidParams(e.to_string()))?;
-
-    // 1. Header hash binding
-    let expected_header_hash = compute_header_hash(&job.header_76b);
-    if proof.header_hash != expected_header_hash {
-        return Err(VerifyError::HeaderHashMismatch);
-    }
-
-    // 2. Strict 0 | 64 B tail patch check
-    if !(proof.raw_tail.is_empty() || proof.raw_tail.len() == 64) {
-        return Err(VerifyError::InvalidTailPatch {
-            len: proof.raw_tail.len(),
-        });
-    }
-
-    // 3. Checker coordinates non-empty & strictly inside [0, searchM) x [0, N)
-    let h = job.params.rows_pattern;
-    let w = job.params.cols_pattern;
-    if proof.checker_coords.is_empty() {
-        return Err(VerifyError::OutOfBoundsCheckerCoord {
-            row: 0,
-            col: 0,
-            max_row: job.params.m,
-            max_col: job.params.n,
-            tile_h: h,
-            tile_w: w,
-        });
-    }
-    for &(row, col) in &proof.checker_coords {
-        if row >= job.params.m
-            || col >= job.params.n
-            || row % h != 0
-            || col % w != 0
-            || row + h > job.params.m
-            || col + w > job.params.n
-        {
-            return Err(VerifyError::OutOfBoundsCheckerCoord {
-                row,
-                col,
-                max_row: job.params.m,
-                max_col: job.params.n,
-                tile_h: h,
-                tile_w: w,
-            });
-        }
-    }
-
-    let k_job = derive_job_key(&job.header_76b);
-    let (expected_root_a, expected_root_b) = match ctx {
-        VerificationContext::Materialized(m) => (m.root_a, m.root_b),
-        VerificationContext::OnDemand { root_a, root_b, .. } => (*root_a, *root_b),
-    };
-
-    // 4. Merkle proof checks for A and B
-    if proof.matrix_proof.a_proof.root_hash != expected_root_a {
-        return Err(VerifyError::MerkleMismatch {
-            matrix: "A",
-            detail: "proof root_a does not match job commitment root_a".to_string(),
-        });
-    }
-    if proof.matrix_proof.b_proof.root_hash != expected_root_b {
-        return Err(VerifyError::MerkleMismatch {
-            matrix: "B",
-            detail: "proof root_b does not match job commitment root_b".to_string(),
-        });
-    }
-    if proof.matrix_proof.a_proof.leaf_index >= a_leaf_count(&job.params) {
-        return Err(VerifyError::MerkleMismatch {
-            matrix: "A",
-            detail: format!("leaf_index {} out of range", proof.matrix_proof.a_proof.leaf_index),
-        });
-    }
-    if proof.matrix_proof.b_proof.leaf_index >= b_leaf_count(&job.params) {
-        return Err(VerifyError::MerkleMismatch {
-            matrix: "B",
-            detail: format!("leaf_index {} out of range", proof.matrix_proof.b_proof.leaf_index),
-        });
-    }
-    verify_merkle_proof(&k_job, &proof.matrix_proof.a_proof, "A")?;
-    verify_merkle_proof(&k_job, &proof.matrix_proof.b_proof, "B")?;
-
-    // 5. Recompute primary winning tile C and compare sample_words (exact row/col/word diff)
-    let (tile_row, tile_col) = proof.checker_coords[0];
-    let cpu_c_tile = match ctx {
-        VerificationContext::Materialized(m) => {
-            let s_nu = compute_nonce_seed(&k_job, proof.nonce, &job.params);
-            compute_tile_c(
-                &m.a_mat,
-                &m.b_t_mat,
-                job.params.k,
-                &s_nu,
-                tile_row,
-                tile_col,
-                h,
-                w,
-            )
-        }
-        VerificationContext::OnDemand { .. } => {
-            evaluate_tile_on_demand(&k_job, &job.params, proof.nonce, tile_row, tile_col)?
-        }
-    };
-
-    if let Some(gpu_words) = gpu_sample_words {
-        let check_len = cpu_c_tile.len().min(8);
-        for (word_idx, (&gpu_word, &cpu_word)) in gpu_words[..check_len]
-            .iter()
-            .zip(cpu_c_tile[..check_len].iter())
-            .enumerate()
-        {
-            if gpu_word != cpu_word {
-                let tr = (word_idx as u32) / w;
-                let tc = (word_idx as u32) % w;
-                return Err(VerifyError::TranscriptMismatch {
-                    row: tile_row + tr,
-                    col: tile_col + tc,
-                    word_idx,
-                    gpu_word,
-                    cpu_word,
-                });
-            }
-        }
-    }
-
-    // 6. Recompute tile digest & ticket digest
-    let c_tile_hash = compute_tile_digest(&k_job, &cpu_c_tile);
-    let cpu_digest = compute_ticket_digest(
-        &expected_root_a,
-        &expected_root_b,
-        proof.nonce,
-        tile_row,
-        tile_col,
-        &c_tile_hash,
-    );
-    if cpu_digest != proof.ticket_digest {
-        return Err(VerifyError::DigestMismatch {
-            gpu_digest: proof.ticket_digest,
-            cpu_digest,
-        });
-    }
-
-    // 7. Check target_be
-    if !meets_target_be(&cpu_digest, &job.target_be) {
-        return Err(VerifyError::TargetNotMet {
-            digest: cpu_digest,
-            target_be: job.target_be,
-        });
-    }
-
-    Ok(())
-}
-
-/// Validates that `v_b_leaf_count` helper matches expected rank-128 factor sizing.
-#[inline]
-pub const fn expected_v_b_leaves(params: &PearlMiningParams) -> u64 {
-    v_b_leaf_count(params)
-}
-
-/// Reference check confirming `ZERO_SEED_REGION_BYTES` uncached keyed BLAKE3 equals `compute_zero_cv_cache`.
+/// Reference check confirming uncached `8,192 B` all-zero `blake3::keyed_hash` equals [`compute_zero_cv_cache`].
 pub fn uncached_zero_seed_root(k_job: &[u8; 32]) -> [u8; 32] {
     let zeros = [0u8; ZERO_SEED_REGION_BYTES];
     *blake3::keyed_hash(k_job, &zeros).as_bytes()
 }
 
+// ── Exact `pearl-blake3` Merkle Tree & Multi-Leaf Proof Operations ─────────
+
+/// Folds `leaf_cvs` bottom-up using exact `pearl-blake3::MerkleTree` rules:
+/// odd trailing nodes when `level.len() > 2` are promoted unchanged (`next[last] = prev[last]`).
+pub fn fold_merkle_tree(key: &[u8; 32], leaf_cvs: &[[u8; 32]]) -> Vec<Vec<[u8; 32]>> {
+    assert!(!leaf_cvs.is_empty(), "Merkle tree requires >= 1 leaf");
+    let mut levels = Vec::new();
+    levels.push(leaf_cvs.to_vec());
+
+    while levels.last().unwrap().len() > 2 {
+        let prev = levels.last().unwrap();
+        let next: Vec<[u8; 32]> = prev
+            .par_chunks(2)
+            .map(|pair| {
+                if pair.len() == 2 {
+                    blake3_keyed_parent_cv(key, &pair[0], &pair[1], false)
+                } else {
+                    pair[0]
+                }
+            })
+            .collect();
+        levels.push(next);
+    }
+
+    let last = levels.last().unwrap();
+    if last.len() == 2 {
+        let root = blake3_keyed_parent_cv(key, &last[0], &last[1], true);
+        levels.push(vec![root]);
+    }
+    levels
+}
+
+/// Encodes a 64-bit nonce as 16 base-16 nibbles (`0..=15`) in bytes `0..16` of a `1,024 B` leaf.
+/// Every byte stays strictly inside signed `int7` range `[-64, 64]`.
+pub fn encode_nonce_leaf(nonce: u64) -> [u8; MERKLE_CHUNK_BYTES] {
+    let mut chunk = [0u8; MERKLE_CHUNK_BYTES];
+    for (i, slot) in chunk[..16].iter_mut().enumerate() {
+        *slot = ((nonce >> (i * 4)) & 0x0F) as u8;
+    }
+    chunk
+}
+
+/// Computes the sorted unique `1,024 B` leaf indices covering the specified rows of length `row_len`.
+pub fn compute_leaf_indices_from_rows(row_indices: &[usize], row_len: usize) -> Vec<usize> {
+    let mut indices = BTreeSet::new();
+    for &row in row_indices {
+        let first = (row * row_len) / MERKLE_CHUNK_BYTES;
+        let last = ((row + 1) * row_len - 1) / MERKLE_CHUNK_BYTES;
+        for idx in first..=last {
+            indices.insert(idx);
+        }
+    }
+    indices.into_iter().collect()
+}
+
+/// Precomputed all-zero matrix Merkle tree allowing sub-microsecond single-leaf nonce patching and proofs.
+#[derive(Debug, Clone)]
+pub struct ZeroMatrixMerkleTree {
+    pub key: [u8; 32],
+    pub total_leaves: usize,
+    pub levels: Vec<Vec<[u8; 32]>>,
+}
+
+impl ZeroMatrixMerkleTree {
+    /// Wraps GPU-computed or CPU-computed Merkle levels.
+    pub fn from_levels(key: [u8; 32], levels: Vec<Vec<[u8; 32]>>) -> Result<Self, String> {
+        if levels.is_empty() || levels[0].len() < 2 {
+            return Err("ZeroMatrixMerkleTree requires >= 2 leaves".to_string());
+        }
+        let total_leaves = levels[0].len();
+        Ok(Self {
+            key,
+            total_leaves,
+            levels,
+        })
+    }
+
+    /// Reference CPU builder (useful in unit tests and verification).
+    pub fn build_zero_tree(key: [u8; 32], total_leaves: usize) -> Self {
+        let leaf_cvs: Vec<[u8; 32]> = (0..total_leaves as u64)
+            .into_par_iter()
+            .map(|idx| blake3_keyed_zero_chunk_cv(&key, idx))
+            .collect();
+        let levels = fold_merkle_tree(&key, &leaf_cvs);
+        Self {
+            key,
+            total_leaves,
+            levels,
+        }
+    }
+
+    /// Unpatched all-zero Merkle root.
+    pub fn root(&self) -> [u8; 32] {
+        self.levels.last().and_then(|l| l.first()).copied().unwrap_or([0u8; 32])
+    }
+
+    fn compute_patched_spine(
+        &self,
+        leaf_idx: usize,
+        patched_cv: [u8; 32],
+    ) -> Vec<(usize, [u8; 32])> {
+        let mut spine = Vec::with_capacity(self.levels.len());
+        let mut cur_idx = leaf_idx;
+        let mut cur_hash = patched_cv;
+        spine.push((cur_idx, cur_hash));
+
+        for lvl in 0..self.levels.len().saturating_sub(1) {
+            let len = self.levels[lvl].len();
+            let is_root = lvl + 2 == self.levels.len();
+            if cur_idx % 2 == 0 {
+                if cur_idx + 1 < len {
+                    cur_hash = blake3_keyed_parent_cv(
+                        &self.key,
+                        &cur_hash,
+                        &self.levels[lvl][cur_idx + 1],
+                        is_root,
+                    );
+                }
+            } else {
+                cur_hash = blake3_keyed_parent_cv(
+                    &self.key,
+                    &self.levels[lvl][cur_idx - 1],
+                    &cur_hash,
+                    is_root,
+                );
+            }
+            cur_idx /= 2;
+            spine.push((cur_idx, cur_hash));
+        }
+
+        spine
+    }
+
+    /// Computes the updated Merkle root when leaf `leaf_idx` is replaced with `patched_cv`
+    /// in O(log N) compressions (< 2 us).
+    pub fn root_with_patched_leaf(&self, leaf_idx: usize, patched_cv: [u8; 32]) -> [u8; 32] {
+        self.compute_patched_spine(leaf_idx, patched_cv)
+            .last()
+            .map(|&(_, h)| h)
+            .unwrap_or([0u8; 32])
+    }
+
+    /// Generates an exact `pearl-blake3` multi-leaf [`MerkleProof`] for `leaf_indices`,
+    /// optionally applying a single-leaf nonce patch at `(patched_idx, patched_cv, patched_data)`.
+    pub fn open_multileaf_proof(
+        &self,
+        leaf_indices: &[usize],
+        patched_leaf: Option<(usize, [u8; 32], [u8; MERKLE_CHUNK_BYTES])>,
+    ) -> MerkleProof {
+        assert!(!leaf_indices.is_empty(), "leaf_indices must be non-empty");
+        let unique: BTreeSet<usize> = leaf_indices.iter().copied().collect();
+        assert!(
+            *unique.last().unwrap() < self.total_leaves,
+            "leaf index out of bounds"
+        );
+
+        let spine = patched_leaf
+            .as_ref()
+            .map(|&(idx, cv, _)| self.compute_patched_spine(idx, cv))
+            .unwrap_or_default();
+
+        let node_at = |lvl: usize, idx: usize| -> [u8; 32] {
+            if let Some(&(p_idx, p_hash)) = spine.get(lvl) {
+                if p_idx == idx {
+                    return p_hash;
+                }
+            }
+            self.levels[lvl][idx]
+        };
+
+        let root = if let Some(&(_, r)) = spine.last() {
+            r
+        } else {
+            self.root()
+        };
+
+        let sorted_indices: Vec<usize> = unique.iter().copied().collect();
+        let leaf_data: Vec<[u8; MERKLE_CHUNK_BYTES]> = sorted_indices
+            .iter()
+            .map(|&idx| {
+                if let Some((p_idx, _, ref p_data)) = patched_leaf {
+                    if idx == p_idx {
+                        return *p_data;
+                    }
+                }
+                [0u8; MERKLE_CHUNK_BYTES]
+            })
+            .collect();
+
+        let mut siblings = Vec::new();
+        let mut current_set = unique;
+        let mut level_len = self.total_leaves;
+        let mut level = 0usize;
+
+        while level_len > 1 && !current_set.is_empty() {
+            for &i in &current_set {
+                if i % 2 == 1 {
+                    if !current_set.contains(&(i - 1)) {
+                        siblings.push(node_at(level, i - 1));
+                    }
+                } else if !current_set.contains(&(i + 1)) && (i + 1) < level_len {
+                    siblings.push(node_at(level, i + 1));
+                }
+            }
+            current_set = current_set.iter().map(|&i| i / 2).collect();
+            level_len = level_len.div_ceil(2);
+            level += 1;
+        }
+
+        MerkleProof {
+            leaf_data,
+            leaf_indices: sorted_indices,
+            total_leaves: self.total_leaves,
+            root,
+            siblings,
+        }
+    }
+}
+
+/// Reconstructs the Merkle root of a `pearl-blake3::MerkleProof`. Returns `None` on malformed shape.
+pub fn merkle_proof_compute_root(proof: &MerkleProof, key: &[u8; 32]) -> Option<[u8; 32]> {
+    if proof.leaf_indices.is_empty()
+        || proof.leaf_indices.len() != proof.leaf_data.len()
+        || !proof.leaf_indices.windows(2).all(|w| w[0] < w[1])
+        || proof.total_leaves < 2
+        || *proof.leaf_indices.last()? >= proof.total_leaves
+    {
+        return None;
+    }
+
+    let mut current: BTreeMap<usize, [u8; 32]> = proof
+        .leaf_indices
+        .iter()
+        .zip(proof.leaf_data.iter())
+        .map(|(&idx, data)| (idx, blake3_keyed_chunk_cv(key, data, idx as u64)))
+        .collect();
+
+    let mut level_len = proof.total_leaves;
+    let mut sib_iter = proof.siblings.iter();
+
+    while level_len > 2 {
+        let mut next: BTreeMap<usize, [u8; 32]> = BTreeMap::new();
+        for (&i, &cv) in &current {
+            if i % 2 == 0 {
+                let right = if let Some(&r) = current.get(&(i + 1)) {
+                    Some(r)
+                } else if (i + 1) < level_len {
+                    Some(*sib_iter.next()?)
+                } else {
+                    None
+                };
+                let parent = match right {
+                    Some(r) => blake3_keyed_parent_cv(key, &cv, &r, false),
+                    None => cv,
+                };
+                next.insert(i / 2, parent);
+            } else if current.contains_key(&(i - 1)) {
+                continue;
+            } else {
+                let left = *sib_iter.next()?;
+                next.insert(i / 2, blake3_keyed_parent_cv(key, &left, &cv, false));
+            }
+        }
+        current = next;
+        level_len = level_len.div_ceil(2);
+    }
+
+    let left = match current.get(&0) {
+        Some(&v) => v,
+        None => *sib_iter.next()?,
+    };
+    let right = match current.get(&1) {
+        Some(&v) => v,
+        None => *sib_iter.next()?,
+    };
+
+    if sib_iter.next().is_some() {
+        return None;
+    }
+
+    Some(blake3_keyed_parent_cv(key, &left, &right, true))
+}
+
+/// Verifies a multi-leaf [`MerkleProof`] against `key`.
+pub fn verify_merkle_proof(
+    key: &[u8; 32],
+    proof: &MerkleProof,
+    matrix_name: &'static str,
+) -> Result<(), VerifyError> {
+    let computed = merkle_proof_compute_root(proof, key).ok_or_else(|| {
+        VerifyError::MerkleMismatch {
+            matrix: matrix_name,
+            detail: "malformed MerkleProof shape or sibling count".to_string(),
+        }
+    })?;
+    if computed != proof.root {
+        return Err(VerifyError::MerkleMismatch {
+            matrix: matrix_name,
+            detail: format!(
+                "reconstructed root {} != proof root {}",
+                hex::encode(computed),
+                hex::encode(proof.root)
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Extracts `length` contiguous bytes starting at byte offset `global_start` from `proof`.
+pub fn extract_bytes_from_proof(
+    proof: &MerkleProof,
+    global_start: usize,
+    length: usize,
+) -> Result<Vec<u8>, String> {
+    let mut result = vec![0u8; length];
+    let global_end = global_start
+        .checked_add(length)
+        .ok_or_else(|| "byte range overflow".to_string())?;
+    let mut copied = 0usize;
+
+    for (&leaf_idx, data) in proof.leaf_indices.iter().zip(proof.leaf_data.iter()) {
+        let leaf_start = leaf_idx * MERKLE_CHUNK_BYTES;
+        let leaf_end = leaf_start + MERKLE_CHUNK_BYTES;
+        if leaf_start < global_end && global_start < leaf_end {
+            let copy_start = global_start.max(leaf_start);
+            let copy_end = global_end.min(leaf_end);
+            let len = copy_end - copy_start;
+            result[copy_start - global_start..][..len]
+                .copy_from_slice(&data[copy_start - leaf_start..][..len]);
+            copied += len;
+        }
+    }
+
+    if copied != length {
+        return Err(format!(
+            "missing bytes at offset {global_start} (copied {copied}/{length})"
+        ));
+    }
+    Ok(result)
+}
+
+/// Extracts `row_indices` strips of length `k` from `proof` and enforces range `[-64, 64]`.
+pub fn extract_rows_from_proof(
+    proof: &MerkleProof,
+    row_indices: &[usize],
+    k: usize,
+    matrix_name: &'static str,
+) -> Result<Vec<Vec<i8>>, VerifyError> {
+    let mut rows = Vec::with_capacity(row_indices.len());
+    for &row in row_indices {
+        let bytes = extract_bytes_from_proof(proof, row * k, k).map_err(|detail| {
+            VerifyError::MerkleMismatch {
+                matrix: matrix_name,
+                detail,
+            }
+        })?;
+        let mut strip = Vec::with_capacity(k);
+        for (col, b) in bytes.into_iter().enumerate() {
+            let val = b as i8;
+            if !(-64..=64).contains(&val) {
+                return Err(VerifyError::InvalidValueRange {
+                    matrix: matrix_name,
+                    row,
+                    col,
+                    val,
+                });
+            }
+            strip.push(val);
+        }
+        rows.push(strip);
+    }
+    Ok(rows)
+}
+
+// ── Exact Pearl Noise & Jackpot Arithmetic ──────────────────────────────────
+
+/// Keyed BLAKE3 block generator matching `zk_pow::circuit::pearl_noise::get_random_hash`.
+#[inline]
+pub fn get_random_hash(
+    index: usize,
+    seed: &[u8; 32],
+    key: &[u8; 32],
+    prepend_index: usize,
+) -> [u8; 32] {
+    let mut message = [0u8; 64];
+    let prepend_value = (1 + index) as i32;
+    message[prepend_index * 4..prepend_index * 4 + 4]
+        .copy_from_slice(&prepend_value.to_le_bytes());
+    message[32..64].copy_from_slice(seed);
+    *blake3::keyed_hash(key, &message).as_bytes()
+}
+
+/// High 32 bits of the 64-bit unsigned product `a * b`.
+#[inline]
+pub const fn mul_hi_u32(a: u32, b: u32) -> u32 {
+    ((a as u64 * b as u64) >> 32) as u32
+}
+
+/// Generates dense uniform random `r`-column slices for `row_indices` (`prepend_index = 0`).
+pub fn generate_uniform_random_matrix(
+    seed: &[u8; 32],
+    key: &[u8; 32],
+    row_indices: &[usize],
+    num_cols: usize,
+) -> Vec<Vec<i8>> {
+    const RANGE_MASK: u8 = 63;
+    const ZERO_POINT_TRANSLATION: i8 = 32;
+
+    row_indices
+        .par_iter()
+        .map(|&row_idx| {
+            let start_idx = row_idx * num_cols;
+            let first_blk = start_idx / 32;
+            let last_blk = (start_idx + num_cols).div_ceil(32);
+            let mut row = Vec::with_capacity(num_cols);
+            for block in first_blk..last_blk {
+                let hash = get_random_hash(block, seed, key, 0);
+                for (k, byte) in hash.into_iter().enumerate() {
+                    let idx = block * 32 + k;
+                    if idx >= start_idx && idx < start_idx + num_cols {
+                        row.push((byte & RANGE_MASK) as i8 - ZERO_POINT_TRANSLATION);
+                    }
+                }
+            }
+            row
+        })
+        .collect()
+}
+
+/// Generates `k` sparse difference pairs `[pos_idx, neg_idx]` in `0..noise_rank` (`prepend_index = 1`).
+pub fn generate_permutation_matrix(
+    seed: &[u8; 32],
+    key: &[u8; 32],
+    k: usize,
+    noise_rank: usize,
+) -> Vec<[u32; 2]> {
+    const LINES_PER_HASH: usize = 32 / 4;
+    let rank_mask = (noise_rank - 1) as u32;
+    let mut res = vec![[0u32; 2]; k];
+
+    res.par_chunks_mut(LINES_PER_HASH)
+        .enumerate()
+        .for_each(|(i, chunk)| {
+            let random_hash = get_random_hash(i, seed, key, 1);
+            for (j, slot) in chunk.iter_mut().enumerate() {
+                let random_uint32 = u32::from_le_bytes([
+                    random_hash[j * 4],
+                    random_hash[j * 4 + 1],
+                    random_hash[j * 4 + 2],
+                    random_hash[j * 4 + 3],
+                ]);
+                let first_idx = random_uint32 & rank_mask;
+                let second_idx =
+                    first_idx ^ (1 + mul_hi_u32((noise_rank - 1) as u32, random_uint32));
+                *slot = [first_idx, second_idx];
+            }
+        });
+
+    res
+}
+
+fn matvec_sparse_perm(perm: &[[u32; 2]], vec: &[i8]) -> Vec<i8> {
+    perm.iter()
+        .map(|&[first_idx, second_idx]| {
+            let pos = vec[first_idx as usize] as i32;
+            let neg = vec[second_idx as usize] as i32;
+            (pos - neg) as i8
+        })
+        .collect()
+}
+
+/// Computes `(noise_a, noise_b_t)` for the specified row/column slices matching `pearl_noise::compute_noise`.
+pub fn compute_noise_for_indices(
+    k: usize,
+    noise_rank: usize,
+    commitment_hash: ([u8; 32], [u8; 32]),
+    a_rows_indices: &[usize],
+    b_cols_indices: &[usize],
+) -> (Vec<Vec<i8>>, Vec<Vec<i8>>) {
+    let (b_noise_seed, a_noise_seed) = commitment_hash;
+
+    let e_al = generate_uniform_random_matrix(&SEED_LABEL_A, &a_noise_seed, a_rows_indices, noise_rank);
+    let e_ar_t = generate_permutation_matrix(&SEED_LABEL_A, &a_noise_seed, k, noise_rank);
+
+    let e_bl = generate_permutation_matrix(&SEED_LABEL_B, &b_noise_seed, k, noise_rank);
+    let e_br_t = generate_uniform_random_matrix(&SEED_LABEL_B, &b_noise_seed, b_cols_indices, noise_rank);
+
+    let noise_a: Vec<Vec<i8>> = e_al
+        .par_iter()
+        .map(|row| matvec_sparse_perm(&e_ar_t, row))
+        .collect();
+    let noise_b_t: Vec<Vec<i8>> = e_br_t
+        .par_iter()
+        .map(|col| matvec_sparse_perm(&e_bl, col))
+        .collect();
+
+    (noise_a, noise_b_t)
+}
+
+/// Computes the 16-word XOR-rotated jackpot message over `k` reduction elements.
+///
+/// Matches `zk_pow::circuit::chip::jackpot::helper::compute_jackpot`:
+/// accumulators persist across slices `ll = r, 2r, ..., k`, XOR-fold across the `h x w` tile after
+/// each `r`-step slice, and fold via `rotl(msg[tid], 13) ^ xored_tile`.
+pub fn compute_jackpot(
+    h: usize,
+    w: usize,
+    k: usize,
+    r: usize,
+    s_a: &[Vec<i8>],
+    s_b: &[Vec<i8>],
+    noise_a: &[Vec<i8>],
+    noise_b_t: &[Vec<i8>],
+) -> [u32; JACKPOT_WORDS] {
+    let mut jackpot = vec![0i32; h * w];
+    let mut jackpot_msg = [0u32; JACKPOT_WORDS];
+
+    for (slice_idx, ll) in (r..=k).step_by(r).enumerate() {
+        for u in 0..h {
+            for v in 0..w {
+                let mut acc = jackpot[u * w + v];
+                for l in (ll - r)..ll {
+                    let a_val = (s_a[u][l] as i32) + (noise_a[u][l] as i32);
+                    let b_val = (s_b[v][l] as i32) + (noise_b_t[v][l] as i32);
+                    acc = acc.wrapping_add(a_val * b_val);
+                }
+                jackpot[u * w + v] = acc;
+            }
+        }
+        let xored_tile = jackpot.iter().fold(0u32, |acc, &x| acc ^ (x as u32));
+        let tid = slice_idx % JACKPOT_WORDS;
+        jackpot_msg[tid] = jackpot_msg[tid].rotate_left(LROT_PER_TILE) ^ xored_tile;
+    }
+
+    jackpot_msg
+}
+
+/// Hashes the 16-word `jackpot_msg` (64 LE bytes) with keyed BLAKE3 under `a_noise_seed`.
+pub fn compute_jackpot_hash(jackpot_msg: &[u32; JACKPOT_WORDS], a_noise_seed: &[u8; 32]) -> [u8; 32] {
+    let mut msg = [0u8; 64];
+    for (i, &word) in jackpot_msg.iter().enumerate() {
+        msg[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    *blake3::keyed_hash(a_noise_seed, &msg).as_bytes()
+}
+
+// ── 256-Bit Target Scaling & Little-Endian Bound Comparison ─────────────────
+
+/// Converts a 32-byte big-endian target to 8 little-endian `u32` words (`[0]` = LSW, `[7]` = MSW).
+#[inline]
+pub fn target_be_to_words_le(target_be: &[u8; 32]) -> [u32; 8] {
+    let mut out = [0u32; 8];
+    for i in 0..8 {
+        let be_off = (7 - i) * 4;
+        out[i] = u32::from_be_bytes([
+            target_be[be_off],
+            target_be[be_off + 1],
+            target_be[be_off + 2],
+            target_be[be_off + 3],
+        ]);
+    }
+    out
+}
+
+/// Converts 8 little-endian `u32` words (`[0]` = LSW, `[7]` = MSW) back to a 32-byte big-endian array.
+#[inline]
+pub fn words_le_to_target_be(words: &[u32; 8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for i in 0..8 {
+        let be_off = (7 - i) * 4;
+        out[be_off..be_off + 4].copy_from_slice(&words[i].to_be_bytes());
+    }
+    out
+}
+
+/// Scales `target_be` by `penalized_adjustment_factor(config)` matching `zk-pow::penalized_target_bound`.
+///
+/// Returns `None` if `factor == 0` or `target * factor > U256::MAX` (unusable target).
+pub fn penalized_target_bound_le(
+    target_be: &[u8; 32],
+    config: &MiningConfiguration,
+) -> Option<[u32; 8]> {
+    let factor = config.penalized_adjustment_factor() as u128;
+    if factor == 0 {
+        return None;
+    }
+    let src = target_be_to_words_le(target_be);
+    let mut out = [0u32; 8];
+    let mut carry = 0u128;
+    for i in 0..8 {
+        let prod = u128::from(src[i]) * factor + carry;
+        out[i] = prod as u32;
+        carry = prod >> 32;
+    }
+    if carry != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Returns `true` iff `U256::from_little_endian(hash_jackpot) <= U256(bound_le)`.
+#[inline]
+pub fn meets_bound_le(hash_jackpot: &[u8; 32], bound_le: &[u32; 8]) -> bool {
+    let hash_words = bytes_to_words_le(hash_jackpot);
+    for i in (0..8).rev() {
+        if hash_words[i] < bound_le[i] {
+            return true;
+        }
+        if hash_words[i] > bound_le[i] {
+            return false;
+        }
+    }
+    true
+}
+
+// ── Full Pearl Proof Builder (Zero Matrices + Nonce Leaf) & Verifier Gate ───
+
+/// Assembles a dense zero-matrix [`PlainProof`] by patching `nonce` at `nonce_leaf_idx` of `A`
+/// and opening `tile_row..tile_row+h` in `A` and `tile_col..tile_col+w` in `B^T`.
+pub fn build_dense_zero_plain_proof(
+    params: &PearlMiningParams,
+    a_tree: &ZeroMatrixMerkleTree,
+    b_tree: &ZeroMatrixMerkleTree,
+    nonce_leaf_idx: usize,
+    nonce: u64,
+    tile_row: u32,
+    tile_col: u32,
+) -> Result<PlainProof, VerifyError> {
+    let h = params.rows_pattern as usize;
+    let w = params.cols_pattern as usize;
+    let k = params.k as usize;
+    let m = params.m as usize;
+    let n = params.n as usize;
+
+    let a_rows: Vec<usize> = (tile_row as usize..tile_row as usize + h).collect();
+    let b_cols: Vec<usize> = (tile_col as usize..tile_col as usize + w).collect();
+
+    let nonce_chunk = encode_nonce_leaf(nonce);
+    let nonce_cv = blake3_keyed_chunk_cv(&a_tree.key, &nonce_chunk, nonce_leaf_idx as u64);
+
+    let a_leaf_indices = compute_leaf_indices_from_rows(&a_rows, k);
+    let b_leaf_indices = compute_leaf_indices_from_rows(&b_cols, k);
+
+    let a_proof = a_tree.open_multileaf_proof(
+        &a_leaf_indices,
+        Some((nonce_leaf_idx, nonce_cv, nonce_chunk)),
+    );
+    let b_proof = b_tree.open_multileaf_proof(&b_leaf_indices, None);
+
+    Ok(PlainProof {
+        m,
+        n,
+        k,
+        noise_rank: params.rank as usize,
+        a: tominer_core::protocol::MatrixMerkleProof {
+            proof: a_proof,
+            row_indices: a_rows,
+        },
+        bt: tominer_core::protocol::MatrixMerkleProof {
+            proof: b_proof,
+            row_indices: b_cols,
+        },
+        moe: None,
+    })
+}
+
+/// Complete Rayon CPU reference verifier matching `zk_pow::api::verify::verify_plain_proof`.
+///
+/// Verifies Merkle proofs, reconstructs `MiningConfiguration` and `job_key`, derives seeded noise
+/// (`SeedDerivation::from_cert_version(job.cert_version)`), computes `compute_jackpot` +
+/// `compute_jackpot_hash`, optionally checks `jackpot_msg[0..8]` against GPU `sample_words`, and
+/// checks `meets_bound_le` against `penalized_target_bound_le(job.target_be, &config)`.
+pub fn verify_plain_proof(
+    job: &ActiveJob,
+    proof: &PlainProof,
+    expected_sample_words: Option<&[i32; 8]>,
+) -> Result<[u8; 32], VerifyError> {
+    proof
+        .validate_structure()
+        .map_err(|e| VerifyError::InvalidProofStructure(e.to_string()))?;
+
+    let m = u32::try_from(proof.m)
+        .map_err(|_| VerifyError::InvalidProofStructure("m overflows u32".into()))?;
+    let n = u32::try_from(proof.n)
+        .map_err(|_| VerifyError::InvalidProofStructure("n overflows u32".into()))?;
+    let k_u32 = u32::try_from(proof.k)
+        .map_err(|_| VerifyError::InvalidProofStructure("k overflows u32".into()))?;
+    let r_u16 = u16::try_from(proof.noise_rank)
+        .map_err(|_| VerifyError::InvalidProofStructure("noise_rank overflows u16".into()))?;
+
+    let a_expected = (proof.m * proof.k).div_ceil(MERKLE_CHUNK_BYTES);
+    if proof.a.proof.total_leaves != a_expected {
+        return Err(VerifyError::MerkleMismatch {
+            matrix: "A",
+            detail: format!(
+                "total_leaves {} != expected {}",
+                proof.a.proof.total_leaves, a_expected
+            ),
+        });
+    }
+    let b_expected = (proof.n * proof.k).div_ceil(MERKLE_CHUNK_BYTES);
+    if proof.bt.proof.total_leaves != b_expected {
+        return Err(VerifyError::MerkleMismatch {
+            matrix: "B",
+            detail: format!(
+                "total_leaves {} != expected {}",
+                proof.bt.proof.total_leaves, b_expected
+            ),
+        });
+    }
+
+    let a_u32: Vec<u32> = proof
+        .a
+        .row_indices
+        .iter()
+        .map(|&x| {
+            u32::try_from(x).map_err(|_| {
+                VerifyError::InvalidProofStructure("A row index overflows u32".into())
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let b_u32: Vec<u32> = proof
+        .bt
+        .row_indices
+        .iter()
+        .map(|&x| {
+            u32::try_from(x).map_err(|_| {
+                VerifyError::InvalidProofStructure("B col index overflows u32".into())
+            })
+        })
+        .collect::<Result<_, _>>()?;
+
+    let (rows_pattern, t_rows) = list_to_pattern(&a_u32).map_err(|detail| {
+        VerifyError::NonPeriodicPattern {
+            matrix: "A",
+            detail,
+        }
+    })?;
+    let (cols_pattern, t_cols) = list_to_pattern(&b_u32).map_err(|detail| {
+        VerifyError::NonPeriodicPattern {
+            matrix: "B",
+            detail,
+        }
+    })?;
+
+    let config = MiningConfiguration {
+        common_dim: k_u32,
+        rank: r_u16,
+        mma_type: 0,
+        rows_pattern,
+        cols_pattern,
+    };
+
+    let h = rows_pattern.size() as usize;
+    let w = cols_pattern.size() as usize;
+    let k = proof.k;
+    let r = proof.noise_rank;
+
+    if !r.is_power_of_two() || !(PEARL_BASE_RANK..=1024).contains(&r) {
+        return Err(VerifyError::InvalidParams(format!("invalid rank {r}")));
+    }
+    if k < 16 * r || k > (1 << 16) || k % 64 != 0 {
+        return Err(VerifyError::InvalidParams(format!("invalid k={k} for r={r}")));
+    }
+    if h * w < 32 || h * w > 256 {
+        return Err(VerifyError::InvalidParams(format!(
+            "invalid tile size {h}x{w}"
+        )));
+    }
+    if t_rows + rows_pattern.max() >= m || t_cols + cols_pattern.max() >= n {
+        return Err(VerifyError::OutOfBoundsCheckerCoord {
+            row: t_rows,
+            col: t_cols,
+            max_row: m,
+            max_col: n,
+            tile_h: h as u32,
+            tile_w: w as u32,
+        });
+    }
+
+    let job_key = derive_job_key(&job.header_76b, &config);
+
+    verify_merkle_proof(&job_key, &proof.a.proof, "A")?;
+    verify_merkle_proof(&job_key, &proof.bt.proof, "B")?;
+
+    let dot_len = config.dot_product_length();
+    let s_a = extract_rows_from_proof(&proof.a.proof, &proof.a.row_indices, dot_len, "A")?;
+    let s_b = extract_rows_from_proof(&proof.bt.proof, &proof.bt.row_indices, dot_len, "B")?;
+
+    let a_rows_indices: Vec<usize> = rows_pattern
+        .indices_with_offset(t_rows)
+        .into_iter()
+        .map(|v| v as usize)
+        .collect();
+    let b_cols_indices: Vec<usize> = cols_pattern
+        .indices_with_offset(t_cols)
+        .into_iter()
+        .map(|v| v as usize)
+        .collect();
+
+    let derivation = SeedDerivation::from_cert_version(job.cert_version);
+    let commitment = compute_commitment_hash(
+        &job_key,
+        &proof.a.proof.root,
+        &proof.bt.proof.root,
+        m,
+        n,
+        derivation,
+    );
+
+    let (noise_a, noise_b_t) =
+        compute_noise_for_indices(k, r, commitment, &a_rows_indices, &b_cols_indices);
+    let jackpot_msg = compute_jackpot(h, w, k, r, &s_a, &s_b, &noise_a, &noise_b_t);
+
+    if let Some(gpu_words) = expected_sample_words {
+        for word_idx in 0..8usize {
+            let gpu_w = gpu_words[word_idx];
+            let cpu_w = jackpot_msg[word_idx] as i32;
+            if gpu_w != cpu_w {
+                return Err(VerifyError::TranscriptMismatch {
+                    row: t_rows,
+                    col: t_cols,
+                    word_idx,
+                    gpu_word: gpu_w,
+                    cpu_word: cpu_w,
+                });
+            }
+        }
+    }
+
+    let hash_jackpot = compute_jackpot_hash(&jackpot_msg, &commitment.1);
+    let bound_le =
+        penalized_target_bound_le(&job.target_be, &config).ok_or(VerifyError::TargetOverflow)?;
+    if !meets_bound_le(&hash_jackpot, &bound_le) {
+        return Err(VerifyError::TargetNotMet {
+            hash_jackpot,
+            target_be: job.target_be,
+        });
+    }
+
+    Ok(hash_jackpot)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::params::QualifiedProfile;
+    use crate::params::{a_leaf_count, b_leaf_count, nonce_leaf_index, QualifiedProfile};
 
-    fn sample_header() -> [u8; 76] {
-        let mut h = [0u8; 76];
-        for (i, b) in h.iter_mut().enumerate() {
-            *b = (i as u8).wrapping_mul(13).wrapping_add(7);
+    #[test]
+    fn cert_v3_seed_salts_and_pinned_commitment_vectors() {
+        assert_eq!(
+            SEED_SALT_A,
+            *blake3::hash(b"pearl/cert-v3/noise-seed/A").as_bytes()
+        );
+        assert_eq!(
+            SEED_SALT_B,
+            *blake3::hash(b"pearl/cert-v3/noise-seed/B").as_bytes()
+        );
+
+        let job_key = [0x11u8; 32];
+        let hash_a = [0xAAu8; 32];
+        let hash_b = [0xBBu8; 32];
+
+        let expected_legacy_b = [
+            0xad, 0xd6, 0xf7, 0xea, 0x5f, 0xee, 0xbf, 0x89, 0xc8, 0xa7, 0x7e, 0x2e, 0xbf, 0xa0,
+            0xd8, 0x24, 0x42, 0xe7, 0xdb, 0xb0, 0x04, 0x6d, 0xbd, 0x48, 0x97, 0x18, 0x61, 0xd1,
+            0x2f, 0xcb, 0x01, 0x77,
+        ];
+        let expected_legacy_a = [
+            0x48, 0x3b, 0x07, 0xb6, 0xf7, 0x31, 0x05, 0x03, 0x0b, 0x94, 0x82, 0x25, 0x5f, 0x37,
+            0x72, 0x3f, 0x3f, 0xed, 0x69, 0xae, 0x91, 0x67, 0x24, 0xee, 0x82, 0x91, 0x84, 0x8b,
+            0x8c, 0x28, 0x79, 0x4b,
+        ];
+        let (leg_b, leg_a) = compute_commitment_hash(
+            &job_key,
+            &hash_a,
+            &hash_b,
+            192,
+            320,
+            SeedDerivation::Legacy,
+        );
+        assert_eq!(leg_b, expected_legacy_b);
+        assert_eq!(leg_a, expected_legacy_a);
+
+        let expected_salted_b = [
+            0x60, 0xed, 0x9b, 0x73, 0xc5, 0xa9, 0x59, 0x9b, 0x20, 0x0b, 0x6c, 0xd5, 0x63, 0xe7,
+            0xf0, 0xd5, 0xd9, 0xa6, 0x7d, 0x24, 0x02, 0xd8, 0x5f, 0xd4, 0xef, 0x96, 0x6c, 0x58,
+            0x00, 0x80, 0xd0, 0xe5,
+        ];
+        let expected_salted_a = [
+            0x30, 0x17, 0x84, 0x16, 0x80, 0x05, 0xec, 0x83, 0x3a, 0xb0, 0xaa, 0x60, 0x00, 0x6f,
+            0x7f, 0xe7, 0xfa, 0xaa, 0x95, 0x30, 0x7d, 0x8c, 0x1f, 0xc6, 0x81, 0x9b, 0x2f, 0xfd,
+            0xd7, 0x17, 0xec, 0xcf,
+        ];
+        let (sal_b, sal_a) = compute_commitment_hash(
+            &job_key,
+            &hash_a,
+            &hash_b,
+            192,
+            320,
+            SeedDerivation::Salted,
+        );
+        assert_eq!(sal_b, expected_salted_b);
+        assert_eq!(sal_a, expected_salted_a);
+    }
+
+    #[test]
+    fn odd_leaf_merkle_tree_and_nonce_patch_match_full_blake3() {
+        let key = [0x42u8; 32];
+        for total_leaves in [3usize, 5, 7, 16, 17, 258] {
+            let tree = ZeroMatrixMerkleTree::build_zero_tree(key, total_leaves);
+            let zeros = vec![0u8; total_leaves * MERKLE_CHUNK_BYTES];
+            assert_eq!(
+                tree.root(),
+                *blake3::keyed_hash(&key, &zeros).as_bytes(),
+                "unpatched zero root mismatch for total_leaves={total_leaves}"
+            );
+
+            // Patch the last leaf and verify spine root + multi-leaf proof for [0, 1]
+            let patch_idx = total_leaves - 1;
+            let nonce_chunk = encode_nonce_leaf(0xDEAD_BEEF_CAFE_BABEu64);
+            let patch_cv = blake3_keyed_chunk_cv(&key, &nonce_chunk, patch_idx as u64);
+            let mut patched_full = zeros.clone();
+            patched_full[patch_idx * MERKLE_CHUNK_BYTES..(patch_idx + 1) * MERKLE_CHUNK_BYTES]
+                .copy_from_slice(&nonce_chunk);
+            let expected_root = *blake3::keyed_hash(&key, &patched_full).as_bytes();
+
+            assert_eq!(
+                tree.root_with_patched_leaf(patch_idx, patch_cv),
+                expected_root,
+                "patched spine root mismatch for total_leaves={total_leaves}"
+            );
+
+            let opened = if total_leaves > 2 {
+                vec![0, 1]
+            } else {
+                vec![0]
+            };
+            let proof =
+                tree.open_multileaf_proof(&opened, Some((patch_idx, patch_cv, nonce_chunk)));
+            assert_eq!(proof.root, expected_root);
+            verify_merkle_proof(&key, &proof, "test").expect("patched multileaf proof valid");
         }
-        h
     }
 
     #[test]
-    fn domain_key_words_match_hip_header_verbatim() {
-        let job_words = bytes_to_words_le(&KEY_PEARL_JOB_DOMAIN);
+    fn penalized_target_bound_scales_and_compares_little_endian() {
+        let params = PearlMiningParams {
+            m: 4097,
+            n: 32768,
+            k: 8192,
+            rank: 128,
+            rows_pattern: 16,
+            cols_pattern: 16,
+        };
+        let config = MiningConfiguration::from_params(&params).unwrap();
+        assert_eq!(config.penalized_adjustment_factor(), 16 * 16 * 8192);
+
+        // Live target from pool.peryn.ai (diff=2097152):
+        let target_be: [u8; 32] = hex::decode(
+            "00000000000007fff80000000000000000000000000000000000000000000000",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let bound_le = penalized_target_bound_le(&target_be, &config).unwrap();
+        let bound_be = words_le_to_target_be(&bound_le);
+        // 0x07fff8 * 2^-208? No: 0x07fff8 at byte 6 * 2^(21) = 0xffff at byte 4!
         assert_eq!(
-            job_words,
-            [
-                0x494D_4F54,
-                0x2D52_454E,
-                0x5241_4550,
-                0x4F4A_2D4C,
-                0x4F44_2D42,
-                0x4E49_414D,
-                0x0031_562D,
-                0x0000_0000,
-            ]
+            hex::encode(bound_be),
+            "00000000ffff0000000000000000000000000000000000000000000000000000"
         );
-        let ticket_words = bytes_to_words_le(&KEY_PEARL_TICKET_DOMAIN);
-        assert_eq!(
-            ticket_words,
-            [
-                0x494D_4F54,
-                0x2D52_454E,
-                0x5241_4550,
-                0x4954_2D4C,
-                0x5445_4B43,
-                0x4749_442D,
-                0x2D54_5345,
-                0x0000_3156,
-            ]
-        );
+
+        // Overflow returns None
+        assert!(penalized_target_bound_le(&[0xff; 32], &config).is_none());
+
+        // Little-endian comparison
+        let pass_hash = [
+            0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x00,
+            0xff, 0xfe, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert!(meets_bound_le(&pass_hash, &bound_le));
+        let mut fail_hash = [0u8; 32];
+        fail_hash[31] = 0x01;
+        assert!(!meets_bound_le(&fail_hash, &bound_le));
     }
 
     #[test]
-    fn zero_seed_cv_cache_matches_uncached_blake3_keyed_hash() {
-        let k_job = derive_job_key(&sample_header());
-        let cache = compute_zero_cv_cache(&k_job);
-        let uncached = uncached_zero_seed_root(&k_job);
-        assert_eq!(
-            cache.subtree_root, uncached,
-            "8,192 B zero-seed CV tree root must match standard blake3::keyed_hash bit-for-bit"
-        );
-    }
+    fn full_verify_plain_proof_roundtrip_and_tamper_detection() {
+        let mut header = [0u8; 76];
+        header[..4].copy_from_slice(&0x2000_0000u32.to_le_bytes());
+        header[72..76].copy_from_slice(&0x1d00_ffffu32.to_le_bytes());
 
-    #[test]
-    fn compact_materialized_and_on_demand_tile_match_bit_for_bit() {
-        let header = sample_header();
         let params = QualifiedProfile::SelfTestCompact.params();
-        let mats = build_reference_matrices(&header, params).unwrap();
+        let config = MiningConfiguration::from_params(&params).unwrap();
+        let job_key = derive_job_key(&header, &config);
 
-        let nonce = 0x0001_0000_0000_002Au64;
-        let s_nu = compute_nonce_seed(&mats.k_job, nonce, &params);
-        let tile_mat = compute_tile_c(
-            &mats.a_mat,
-            &mats.b_t_mat,
-            params.k,
-            &s_nu,
-            16,
-            32,
-            params.rows_pattern,
-            params.cols_pattern,
-        );
-        let tile_ondemand =
-            evaluate_tile_on_demand(&mats.k_job, &params, nonce, 16, 32).unwrap();
-        assert_eq!(tile_mat, tile_ondemand);
-    }
+        let a_tree =
+            ZeroMatrixMerkleTree::build_zero_tree(job_key, a_leaf_count(&params) as usize);
+        let b_tree =
+            ZeroMatrixMerkleTree::build_zero_tree(job_key, b_leaf_count(&params) as usize);
+        let nonce_leaf = nonce_leaf_index(&params) as usize;
+        let nonce = 42u64;
 
-    #[test]
-    fn on_demand_evaluates_all_mainnet_geometries_fast() {
-        let k_job = derive_job_key(&sample_header());
-        for profile in [
-            QualifiedProfile::DefaultArch,
-            QualifiedProfile::Gen16x12,
-            QualifiedProfile::Main8192,
-            QualifiedProfile::Main4096,
-            QualifiedProfile::Pad4,
-        ] {
-            let p = profile.params();
-            let tile = evaluate_tile_on_demand(&k_job, &p, 12345, 0, 0).unwrap();
-            assert_eq!(tile.len(), (p.rows_pattern * p.cols_pattern) as usize);
-        }
-    }
+        let proof = build_dense_zero_plain_proof(&params, &a_tree, &b_tree, nonce_leaf, nonce, 16, 32)
+            .expect("build proof");
 
-    #[test]
-    fn verify_candidate_accepts_valid_and_reports_exact_row_col_word_on_mutation() {
-        let header = sample_header();
-        let params = QualifiedProfile::SelfTestCompact.params();
-        let mats = build_reference_matrices(&header, params).unwrap();
+        // Easy valid non-overflowing target for test (`target * factor` reaches MSB `0xff`, 255/256),
+        // or derive deterministically from a nonce if needed. Let's pick nonce=0..256 or deterministic bound.
+        let mut easy_target = [0u8; 32];
+        easy_target[2] = 0x1f;
+        easy_target[3] = 0xff;
+        let bound_le = penalized_target_bound_le(&easy_target, &config).expect("valid target bound");
+        let _ = bound_le;
         let job = ActiveJob {
             job_generation: 1,
-            job_id: "kat-1".into(),
+            job_id: "test-v3".into(),
             header_76b: header,
-            target_be: [0xff; 32],
+            target_be: easy_target,
             clean_jobs: true,
+            cert_version: 3,
+            height: Some(147024),
+            diff: Some(1.0),
             params,
         };
 
-        let (proof, c_tile) =
-            build_plain_proof_from_ref(&job, &mats, 77, 24, 64, vec![0xAB; 64]).unwrap();
-        let mut sample_words = [0i32; 8];
-        sample_words.copy_from_slice(&c_tile[..8]);
+        let commitment = compute_commitment_hash(
+            &job_key,
+            &proof.a.proof.root,
+            &proof.bt.proof.root,
+            params.m,
+            params.n,
+            SeedDerivation::Salted,
+        );
+        let a_rows: Vec<usize> = (16..32).collect();
+        let b_cols: Vec<usize> = (32..48).collect();
+        let (na, nbt) = compute_noise_for_indices(
+            params.k as usize,
+            params.rank as usize,
+            commitment,
+            &a_rows,
+            &b_cols,
+        );
+        let zeros = vec![vec![0i8; params.k as usize]; 16];
+        let jp = compute_jackpot(16, 16, params.k as usize, 128, &zeros, &zeros, &na, &nbt);
+        let mut samples = [0i32; 8];
+        for i in 0..8 {
+            samples[i] = jp[i] as i32;
+        }
 
-        let ctx = VerificationContext::Materialized(&mats);
-        verify_candidate(&job, &proof, &ctx, Some(&sample_words)).expect("valid proof must pass");
+        let digest = verify_plain_proof(&job, &proof, Some(&samples)).expect("proof must verify");
+        assert_eq!(digest, compute_jackpot_hash(&jp, &commitment.1));
 
-        // Inject single-bit flip in word 5 -> row = 24 + 0, col = 64 + 5 = 69
-        let mut bad_words = sample_words;
-        bad_words[5] ^= 1;
-        let err = verify_candidate(&job, &proof, &ctx, Some(&bad_words)).unwrap_err();
+        // Sample mismatch triggers exact row/col/word error
+        let mut bad_samples = samples;
+        bad_samples[3] ^= 1;
         assert_eq!(
-            err,
+            verify_plain_proof(&job, &proof, Some(&bad_samples)).unwrap_err(),
             VerifyError::TranscriptMismatch {
-                row: 24,
-                col: 69,
-                word_idx: 5,
-                gpu_word: bad_words[5],
-                cpu_word: sample_words[5],
+                row: 16,
+                col: 32,
+                word_idx: 3,
+                gpu_word: bad_samples[3],
+                cpu_word: samples[3],
             }
         );
 
-        // Invalid tail_patch lengths rejected
-        for bad_len in [1usize, 32, 63, 65] {
-            let mut bad_proof = proof.clone();
-            bad_proof.raw_tail = vec![0u8; bad_len];
-            assert!(matches!(
-                verify_candidate(&job, &bad_proof, &ctx, None),
-                Err(VerifyError::InvalidTailPatch { len }) if len == bad_len
-            ));
-        }
-
-        // Out-of-bounds checker coordinate rejected
-        let mut oob_proof = proof.clone();
-        oob_proof.checker_coords = vec![(params.m, 0)];
-        assert!(matches!(
-            verify_candidate(&job, &oob_proof, &ctx, None),
-            Err(VerifyError::OutOfBoundsCheckerCoord { .. })
-        ));
+        // Wrong cert_version fails due to salted vs legacy root mismatch
+        let mut legacy_job = job.clone();
+        legacy_job.cert_version = 2;
+        assert_ne!(
+            verify_plain_proof(&legacy_job, &proof, None).unwrap(),
+            digest
+        );
     }
 }

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tominer_core::exit_codes::{EXIT_CLI_ERROR, EXIT_ERROR, EXIT_GPU_FAULT, EXIT_OK};
-use tominer_core::protocol::{ActiveJob, MatrixMerkleProof, PlainProof};
+use tominer_core::protocol::ActiveJob;
 use tominer_core::types::{DeviceDescriptor, DeviceVendor, PciBusId};
 use tominer_hal::{HitRecord, StreamPriority};
 use tominer_hwmon::{
@@ -24,8 +24,8 @@ use tominer_hwmon::{
 #[cfg(unix)]
 use tominer_hwmon::OcHelperClient;
 use tominer_pearl::{
-    compute_header_hash, launch_gemm_slice_and_collect_hits, prepare_gpu_job, to_hal_geometry,
-    verify_candidate, GpuHashrateMeter, QualifiedProfile, VerificationContext, MERKLE_CHUNK_BYTES,
+    prepare_gpu_job_with_version, to_hal_geometry, verify_candidate, GpuHashrateMeter,
+    QualifiedProfile, SliceExecutor,
 };
 
 use crate::cli::TuneArgs;
@@ -435,19 +435,20 @@ pub fn run_tune_worker_subprocess() -> i32 {
     }
     let mut target_be = [0xffu8; 32];
     target_be[0] = 0x00;
+    target_be[1] = 0x00;
     if use_compact {
-        target_be[1] = 0x10;
+        target_be[2] = 0x01;
     } else {
-        target_be[1] = 0x00;
         target_be[2] = 0x08;
     }
 
-    let gpu_job = match prepare_gpu_job(
+    let gpu_job = match prepare_gpu_job_with_version(
         dev.as_ref(),
         lane.jobprep_module(),
         shadow_stream,
         &header_76b,
         params,
+        3,
     ) {
         Ok(j) => j,
         Err(err) => {
@@ -460,15 +461,33 @@ pub fn run_tune_worker_subprocess() -> i32 {
 
     let geom = to_hal_geometry(&params);
     let tile_cfg = lane.default_tile_config(&geom);
-    let persist_bytes = tile_cfg.a_band_bytes.min(gpu_job.a_buf.bytes);
+    let persist_bytes = tile_cfg.a_band_bytes.min(gpu_job.noise_a_buf.bytes);
     if persist_bytes > 0 {
-        let _ = dev.configure_l2_persistence(active_stream, gpu_job.a_buf.ptr, persist_bytes, 0.75);
+        let _ = dev.configure_l2_persistence(
+            active_stream,
+            gpu_job.noise_a_buf.ptr,
+            persist_bytes,
+            0.75,
+        );
     }
+
+    let mut slice_exec = match SliceExecutor::new(dev.as_ref(), lane.as_ref()) {
+        Ok(exec) => exec,
+        Err(err) => {
+            let _ = dev.reset_l2_persistence(active_stream);
+            gpu_job.free_all(dev.as_ref());
+            let _ = dev.destroy_stream(shadow_stream);
+            let _ = dev.destroy_stream(active_stream);
+            eprintln!("error: SliceExecutor init({pci}) failed: {err}");
+            return EXIT_GPU_FAULT;
+        }
+    };
 
     let cancel_pinned = match dev.alloc_pinned_mapped(64) {
         Ok(p) => p,
         Err(err) => {
             let _ = dev.reset_l2_persistence(active_stream);
+            slice_exec.free_all(dev.as_ref());
             gpu_job.free_all(dev.as_ref());
             let _ = dev.destroy_stream(shadow_stream);
             let _ = dev.destroy_stream(active_stream);
@@ -491,24 +510,45 @@ pub fn run_tune_worker_subprocess() -> i32 {
     };
     let mut bg_sampler = GpuSensorSampler::start(sampler_cfg.clone()).ok();
 
-    let nonce_count = 32u32;
-    let mut nonce_base: u64 = 1;
+    let search_m = params.search_m();
+    let macs_per_tile =
+        u64::from(params.rows_pattern) * u64::from(params.cols_pattern) * u64::from(params.k);
+    let mut current_nonce: u64 = 1;
     let mut next_row_start: u32 = 0;
 
     // 1. Settle window: run real GPU NoisyGEMM slices to stabilize clocks & thermals.
     let settle_deadline = Instant::now() + settle_dur;
     while !settle_dur.is_zero() && Instant::now() < settle_deadline {
-        let slice_rows = (params.rows_pattern * 8).min(params.m - next_row_start);
-        if let Err(err) = launch_gemm_slice_and_collect_hits(
+        let slice_rows = (params.rows_pattern * 8).min(search_m - next_row_start);
+        if next_row_start == 0 {
+            if let Err(err) = gpu_job.prepare_nonce_on_stream(
+                dev.as_ref(),
+                lane.jobprep_module(),
+                active_stream,
+                current_nonce,
+                3,
+            ) {
+                if let Some(ref mut s) = bg_sampler {
+                    s.stop();
+                }
+                let _ = dev.reset_l2_persistence(active_stream);
+                slice_exec.free_all(dev.as_ref());
+                gpu_job.free_all(dev.as_ref());
+                let _ = dev.free_pinned_mapped(cancel_pinned);
+                let _ = dev.destroy_stream(shadow_stream);
+                let _ = dev.destroy_stream(active_stream);
+                eprintln!("error: settle prepare_nonce failed on {pci}: {err}");
+                return EXIT_GPU_FAULT;
+            }
+        }
+        if let Err(err) = slice_exec.execute_slice(
             dev.as_ref(),
-            lane.as_ref(),
             active_stream,
             &gpu_job,
             &target_be,
             next_row_start,
             slice_rows,
-            nonce_base,
-            nonce_count,
+            current_nonce,
             1,
             cancel_pinned.device_ptr,
             0,
@@ -517,6 +557,7 @@ pub fn run_tune_worker_subprocess() -> i32 {
                 s.stop();
             }
             let _ = dev.reset_l2_persistence(active_stream);
+            slice_exec.free_all(dev.as_ref());
             gpu_job.free_all(dev.as_ref());
             let _ = dev.free_pinned_mapped(cancel_pinned);
             let _ = dev.destroy_stream(shadow_stream);
@@ -524,10 +565,10 @@ pub fn run_tune_worker_subprocess() -> i32 {
             eprintln!("error: settle GPU slice failed on {pci}: {err}");
             return EXIT_GPU_FAULT;
         }
-        nonce_base = nonce_base.wrapping_add(u64::from(nonce_count));
         next_row_start += slice_rows;
-        if next_row_start >= params.m {
+        if next_row_start >= search_m {
             next_row_start = 0;
+            current_nonce = current_nonce.wrapping_add(1);
         }
     }
 
@@ -545,30 +586,38 @@ pub fn run_tune_worker_subprocess() -> i32 {
     let measure_start = Instant::now();
     let measure_deadline = measure_start + measure_dur;
     loop {
-        let slice_rows = (params.rows_pattern * 8).min(params.m - next_row_start);
+        let slice_rows = (params.rows_pattern * 8).min(search_m - next_row_start);
         let slice_tiles =
             u64::from(slice_rows / params.rows_pattern) * u64::from(params.n / params.cols_pattern);
 
         let slice_start = Instant::now();
-        match launch_gemm_slice_and_collect_hits(
-            dev.as_ref(),
-            lane.as_ref(),
-            active_stream,
-            &gpu_job,
-            &target_be,
-            next_row_start,
-            slice_rows,
-            nonce_base,
-            nonce_count,
-            2,
-            cancel_pinned.device_ptr,
-            0,
-        ) {
+        let slice_res = (|| -> Result<Vec<HitRecord>, tominer_pearl::SelfTestError> {
+            if next_row_start == 0 {
+                gpu_job.prepare_nonce_on_stream(
+                    dev.as_ref(),
+                    lane.jobprep_module(),
+                    active_stream,
+                    current_nonce,
+                    3,
+                )?;
+            }
+            slice_exec.execute_slice(
+                dev.as_ref(),
+                active_stream,
+                &gpu_job,
+                &target_be,
+                next_row_start,
+                slice_rows,
+                current_nonce,
+                2,
+                cancel_pinned.device_ptr,
+                0,
+            )
+        })();
+        match slice_res {
             Ok(hits) => {
                 let slice_elapsed = slice_start.elapsed();
-                if let Err(err) =
-                    meter.record_slice(slice_tiles, u64::from(nonce_count), slice_elapsed)
-                {
+                if let Err(err) = meter.record_slice(slice_tiles, macs_per_tile, slice_elapsed) {
                     slice_fault = Some(format!("hashrate meter overflow: {err}"));
                     break;
                 }
@@ -604,10 +653,10 @@ pub fn run_tune_worker_subprocess() -> i32 {
             }
         }
 
-        nonce_base = nonce_base.wrapping_add(u64::from(nonce_count));
         next_row_start += slice_rows;
-        if next_row_start >= params.m {
+        if next_row_start >= search_m {
             next_row_start = 0;
+            current_nonce = current_nonce.wrapping_add(1);
         }
 
         if Instant::now() >= measure_deadline {
@@ -622,6 +671,7 @@ pub fn run_tune_worker_subprocess() -> i32 {
 
     if let Some(err) = slice_fault {
         let _ = dev.reset_l2_persistence(active_stream);
+        slice_exec.free_all(dev.as_ref());
         gpu_job.free_all(dev.as_ref());
         let _ = dev.free_pinned_mapped(cancel_pinned);
         let _ = dev.destroy_stream(shadow_stream);
@@ -654,39 +704,17 @@ pub fn run_tune_worker_subprocess() -> i32 {
             header_76b,
             target_be,
             clean_jobs: true,
+            cert_version: 3,
+            height: Some(1),
+            diff: Some(1.0),
             params,
-        };
-        let header_hash = compute_header_hash(&header_76b);
-        let verify_ctx = VerificationContext::OnDemand {
-            root_a: gpu_job.root_a,
-            root_b: gpu_job.root_b,
-            zero_cv_cache: &gpu_job.zero_cv_cache,
         };
 
         for rec in &collected_hits {
-            let a_leaf = (u64::from(rec.tile_row) * u64::from(params.k))
-                / (MERKLE_CHUNK_BYTES as u64);
-            let b_leaf = (u64::from(rec.tile_col) * u64::from(params.k))
-                / (MERKLE_CHUNK_BYTES as u64);
-            match (
-                gpu_job.open_a_merkle_proof(dev.as_ref(), a_leaf),
-                gpu_job.open_b_merkle_proof(dev.as_ref(), b_leaf),
-            ) {
-                (Ok(a_proof), Ok(b_proof)) => {
-                    let proof = PlainProof {
-                        header_hash,
-                        nonce: rec.nonce,
-                        matrix_proof: MatrixMerkleProof { a_proof, b_proof },
-                        checker_coords: vec![(rec.tile_row, rec.tile_col)],
-                        raw_tail: Vec::new(),
-                        ticket_digest: rec.ticket_digest,
-                    };
-                    if let Err(err) = verify_candidate(
-                        &bench_job,
-                        &proof,
-                        &verify_ctx,
-                        Some(&rec.sample_words),
-                    ) {
+            match gpu_job.open_plain_proof(rec.nonce, rec.tile_row, rec.tile_col) {
+                Ok(proof) => {
+                    if let Err(err) = verify_candidate(&bench_job, &proof, Some(&rec.sample_words))
+                    {
                         eprintln!(
                             "warning: tune pow_ref rejected hit nonce=0x{:016x} ({},{}): {err}",
                             rec.nonce, rec.tile_row, rec.tile_col
@@ -694,8 +722,8 @@ pub fn run_tune_worker_subprocess() -> i32 {
                         pow_ref_errors = pow_ref_errors.saturating_add(1);
                     }
                 }
-                (Err(e), _) | (_, Err(e)) => {
-                    eprintln!("warning: tune failed to open Merkle proof for {pci}: {e}");
+                Err(e) => {
+                    eprintln!("warning: tune failed to open PlainProof for {pci}: {e}");
                     pow_ref_errors = pow_ref_errors.saturating_add(1);
                 }
             }
@@ -703,6 +731,7 @@ pub fn run_tune_worker_subprocess() -> i32 {
     }
 
     let _ = dev.reset_l2_persistence(active_stream);
+    slice_exec.free_all(dev.as_ref());
     gpu_job.free_all(dev.as_ref());
     let _ = dev.free_pinned_mapped(cancel_pinned);
     let _ = dev.destroy_stream(shadow_stream);

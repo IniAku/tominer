@@ -569,6 +569,15 @@ async fn run_isolated_broker_async(
         sensor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut safety_tick = tokio::time::interval(Duration::from_secs(CONTROL_TICK_SECS));
         safety_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut status_tick = if cfg.status_interval_secs > 0 {
+            let first = Duration::from_secs(cfg.status_interval_secs.min(15));
+            let period = Duration::from_secs(cfg.status_interval_secs);
+            let mut t = tokio::time::interval_at(tokio::time::Instant::now() + first, period);
+            t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            Some(t)
+        } else {
+            None
+        };
         let mut hotkeys_guard = hotkeys::spawn_tty_hotkeys(pool_handle.clone(), cfg.pools.len());
         let mut tips_engine = tips::TipsEngine::from_resolved(&cfg);
 
@@ -697,6 +706,15 @@ async fn run_isolated_broker_async(
                     if let Some(tip) = tips_engine.poll(started_at.elapsed().as_secs()) {
                         info!("{tip}");
                     }
+                }
+
+                _ = async {
+                    match status_tick.as_mut() {
+                        Some(t) => t.tick().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    crate::worker::log_rig_status_summary(&snapshot.load());
                 }
 
                 _ = tick.tick() => {
@@ -1558,6 +1576,7 @@ fn send_assign_job_to_slot(slot: &ManagedSlot, job: &ActiveJob, session_salt: u8
             header_76b: job.header_76b,
             target_be: job.target_be,
             clean_jobs: job.clean_jobs,
+            cert_version: job.cert_version,
             nonce_start,
             nonce_stride: 1,
         },

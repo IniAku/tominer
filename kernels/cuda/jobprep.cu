@@ -1,6 +1,5 @@
-// Clean-room Tier-1 NVIDIA CUDA GPU Jobprep & Merkle commitment kernels for PearlHash.
-// Offloads 8,192 B zero-seed CV cache, A leaf generation + CV, U_B/V_B generation,
-// rank-128 B_T expansion + leaf CV, and binary Merkle tree level folding.
+// Clean-room Tier-1 NVIDIA CUDA Jobprep, Merkle Commitment & Pearl Noise Expansion Kernels.
+// Exact bit-for-bit parity with `kernels/hip/jobprep.hip` and `pow_ref.rs`.
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include "common/blake3_device.cuh"
@@ -35,7 +34,7 @@ extern "C" __global__ void prl_jobprep_zero_cv(
         uint32_t cv[8];
         blake3_keyed_zero_chunk_cv(s_k_job, static_cast<uint64_t>(tid), cv);
         #pragma unroll
-        for (uint32_t w = 0; w < 8u; ++w) {
+        for (uint32_t w = 0u; w < 8u; ++w) {
             s_lvl0[tid][w] = cv[w];
             out_zero_cvs[tid * 8u + w] = cv[w];
         }
@@ -46,7 +45,7 @@ extern "C" __global__ void prl_jobprep_zero_cv(
         uint32_t parent[8];
         blake3_keyed_parent_cv(s_k_job, s_lvl0[tid * 2u], s_lvl0[tid * 2u + 1u], false, parent);
         #pragma unroll
-        for (uint32_t w = 0; w < 8u; ++w) {
+        for (uint32_t w = 0u; w < 8u; ++w) {
             s_lvl1[tid][w] = parent[w];
         }
     }
@@ -56,7 +55,7 @@ extern "C" __global__ void prl_jobprep_zero_cv(
         uint32_t parent[8];
         blake3_keyed_parent_cv(s_k_job, s_lvl1[tid * 2u], s_lvl1[tid * 2u + 1u], false, parent);
         #pragma unroll
-        for (uint32_t w = 0; w < 8u; ++w) {
+        for (uint32_t w = 0u; w < 8u; ++w) {
             s_lvl2[tid][w] = parent[w];
         }
     }
@@ -66,249 +65,200 @@ extern "C" __global__ void prl_jobprep_zero_cv(
         uint32_t root[8];
         blake3_keyed_parent_cv(s_k_job, s_lvl2[0], s_lvl2[1], true, root);
         #pragma unroll
-        for (uint32_t w = 0; w < 8u; ++w) {
+        for (uint32_t w = 0u; w < 8u; ++w) {
             out_subtree_root[w] = root[w];
         }
     }
 }
 
-// Generates matrix A (1024-byte leaves, quantized to signed int7) and its leaf CVs.
-extern "C" __global__ void prl_jobprep_gen_a_leaves(
+// Computes keyed BLAKE3 chunk chaining values for `total_leaves` all-zero 1024-byte leaves.
+extern "C" __global__ void prl_jobprep_zero_leaf_cvs(
     const uint32_t* __restrict__ k_job_words,
-    int8_t*         __restrict__ out_a,
     uint32_t*       __restrict__ out_leaf_cvs,
     uint64_t                     total_leaves
 ) {
+    __shared__ uint32_t s_k_job[8];
+    if (threadIdx.x < 8u) {
+        s_k_job[threadIdx.x] = k_job_words[threadIdx.x];
+    }
+    __syncthreads();
+
     uint64_t leaf_idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (leaf_idx >= total_leaves) {
         return;
-    }
-
-    uint32_t k_job[8];
-    #pragma unroll
-    for (uint32_t w = 0; w < 8u; ++w) {
-        k_job[w] = k_job_words[w];
-    }
-
-    uint8_t xof_msg[9];
-    xof_msg[0] = 0x01u;
-    store_le64(xof_msg + 1, leaf_idx);
-    uint32_t xof_block[16];
-    load_block_le(xof_msg, 9u, xof_block);
-
-    uint32_t cv[8];
-    #pragma unroll
-    for (uint32_t w = 0; w < 8u; ++w) {
-        cv[w] = k_job[w];
-    }
-
-    int8_t* dst_leaf = out_a + leaf_idx * 1024ull;
-    constexpr uint32_t XOF_FLAGS = FLAG_KEYED_HASH | FLAG_CHUNK_START | FLAG_CHUNK_END | FLAG_ROOT;
-
-    for (uint32_t blk = 0; blk < 16u; ++blk) {
-        uint32_t xof_out[16];
-        blake3_compress(k_job, xof_block, static_cast<uint64_t>(blk), 9u, XOF_FLAGS, xof_out);
-
-        uint32_t q_words[16];
-        int8_t* dst_blk = dst_leaf + (blk << 6);
-        #pragma unroll
-        for (uint32_t w = 0; w < 16u; ++w) {
-            uint32_t raw = xof_out[w];
-            int8_t q0 = quantize_int7(static_cast<uint8_t>(raw & 0xFFu));
-            int8_t q1 = quantize_int7(static_cast<uint8_t>((raw >> 8) & 0xFFu));
-            int8_t q2 = quantize_int7(static_cast<uint8_t>((raw >> 16) & 0xFFu));
-            int8_t q3 = quantize_int7(static_cast<uint8_t>((raw >> 24) & 0xFFu));
-            dst_blk[(w << 2) + 0u] = q0;
-            dst_blk[(w << 2) + 1u] = q1;
-            dst_blk[(w << 2) + 2u] = q2;
-            dst_blk[(w << 2) + 3u] = q3;
-            q_words[w] = static_cast<uint32_t>(static_cast<uint8_t>(q0))
-                       | (static_cast<uint32_t>(static_cast<uint8_t>(q1)) << 8)
-                       | (static_cast<uint32_t>(static_cast<uint8_t>(q2)) << 16)
-                       | (static_cast<uint32_t>(static_cast<uint8_t>(q3)) << 24);
-        }
-
-        uint32_t cv_flags = FLAG_KEYED_HASH
-                          | ((blk == 0u) ? FLAG_CHUNK_START : 0u)
-                          | ((blk == 15u) ? FLAG_CHUNK_END : 0u);
-        uint32_t cv_out[16];
-        blake3_compress(cv, q_words, leaf_idx, 64u, cv_flags, cv_out);
-        #pragma unroll
-        for (uint32_t w = 0; w < 8u; ++w) {
-            cv[w] = cv_out[w];
-        }
-    }
-
-    uint32_t* dst_cv = out_leaf_cvs + leaf_idx * 8ull;
-    #pragma unroll
-    for (uint32_t w = 0; w < 8u; ++w) {
-        dst_cv[w] = cv[w];
-    }
-}
-
-// Generates rank-128 factor U_B (domain_byte=0x02) or V_B (domain_byte=0x03) quantized to int7.
-extern "C" __global__ void prl_jobprep_gen_uv(
-    const uint32_t* __restrict__ k_job_words,
-    uint32_t                     domain_byte,
-    int8_t*         __restrict__ out_buf,
-    uint64_t                     total_leaves
-) {
-    uint64_t leaf_idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (leaf_idx >= total_leaves) {
-        return;
-    }
-
-    uint32_t k_job[8];
-    #pragma unroll
-    for (uint32_t w = 0; w < 8u; ++w) {
-        k_job[w] = k_job_words[w];
-    }
-
-    uint8_t xof_msg[9];
-    xof_msg[0] = static_cast<uint8_t>(domain_byte & 0xFFu);
-    store_le64(xof_msg + 1, leaf_idx);
-    uint32_t xof_block[16];
-    load_block_le(xof_msg, 9u, xof_block);
-
-    int8_t* dst_leaf = out_buf + leaf_idx * 1024ull;
-    constexpr uint32_t XOF_FLAGS = FLAG_KEYED_HASH | FLAG_CHUNK_START | FLAG_CHUNK_END | FLAG_ROOT;
-
-    for (uint32_t blk = 0; blk < 16u; ++blk) {
-        uint32_t xof_out[16];
-        blake3_compress(k_job, xof_block, static_cast<uint64_t>(blk), 9u, XOF_FLAGS, xof_out);
-        int8_t* dst_blk = dst_leaf + (blk << 6);
-        #pragma unroll
-        for (uint32_t w = 0; w < 16u; ++w) {
-            uint32_t raw = xof_out[w];
-            dst_blk[(w << 2) + 0u] = quantize_int7(static_cast<uint8_t>(raw & 0xFFu));
-            dst_blk[(w << 2) + 1u] = quantize_int7(static_cast<uint8_t>((raw >> 8) & 0xFFu));
-            dst_blk[(w << 2) + 2u] = quantize_int7(static_cast<uint8_t>((raw >> 16) & 0xFFu));
-            dst_blk[(w << 2) + 3u] = quantize_int7(static_cast<uint8_t>((raw >> 24) & 0xFFu));
-        }
-    }
-}
-
-// Expands rank-128 factors U_B [k x 128] and V_B [128 x n] into B_T [n x k] (K contiguous)
-// and computes each 1024-byte leaf CV of B_T directly.
-extern "C" __global__ void prl_jobprep_expand_b_and_leaves(
-    const uint32_t* __restrict__ k_job_words,
-    const int8_t*   __restrict__ u_b,
-    const int8_t*   __restrict__ v_b,
-    int8_t*         __restrict__ out_b_t,
-    uint32_t*       __restrict__ out_leaf_cvs,
-    uint32_t                     k,
-    uint32_t                     n
-) {
-    uint64_t total_leaves = (static_cast<uint64_t>(n) * static_cast<uint64_t>(k)) >> 10;
-    uint64_t leaf_idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (leaf_idx >= total_leaves) {
-        return;
-    }
-
-    uint32_t k_job[8];
-    #pragma unroll
-    for (uint32_t w = 0; w < 8u; ++w) {
-        k_job[w] = k_job_words[w];
     }
 
     uint32_t cv[8];
-    #pragma unroll
-    for (uint32_t w = 0; w < 8u; ++w) {
-        cv[w] = k_job[w];
-    }
-
-    uint64_t base_elem = leaf_idx << 10;
-    uint32_t j = static_cast<uint32_t>(base_elem / static_cast<uint64_t>(k));
-    uint32_t t = static_cast<uint32_t>(base_elem - static_cast<uint64_t>(j) * static_cast<uint64_t>(k));
-    int8_t* dst_leaf = out_b_t + base_elem;
-
-    for (uint32_t blk = 0; blk < 16u; ++blk) {
-        uint32_t q_words[16];
-        int8_t* dst_blk = dst_leaf + (blk << 6);
-
-        for (uint32_t w = 0; w < 16u; ++w) {
-            uint32_t packed = 0u;
-            #pragma unroll
-            for (uint32_t b = 0; b < 4u; ++b) {
-                const int8_t* u_row = u_b + static_cast<uint64_t>(t) * 128ull;
-                uint32_t dot_u = 0u;
-                for (uint32_t r = 0; r < 128u; ++r) {
-                    int32_t prod = static_cast<int32_t>(u_row[r])
-                                 * static_cast<int32_t>(v_b[static_cast<uint64_t>(r) * n + j]);
-                    dot_u += static_cast<uint32_t>(prod);
-                }
-                uint32_t mixed = (dot_u * 0x9E3779B9u)
-                               ^ (t * 0x85EBCA6Bu)
-                               ^ (j * 0xC2B2AE35u)
-                               ^ k_job[0];
-                int8_t q = quantize_int7(static_cast<uint8_t>((mixed ^ (mixed >> 16)) & 0x7Fu));
-                dst_blk[(w << 2) + b] = q;
-                packed |= static_cast<uint32_t>(static_cast<uint8_t>(q)) << (b << 3);
-
-                ++t;
-                if (t == k) {
-                    t = 0u;
-                    ++j;
-                }
-            }
-            q_words[w] = packed;
-        }
-
-        uint32_t cv_flags = FLAG_KEYED_HASH
-                          | ((blk == 0u) ? FLAG_CHUNK_START : 0u)
-                          | ((blk == 15u) ? FLAG_CHUNK_END : 0u);
-        uint32_t cv_out[16];
-        blake3_compress(cv, q_words, leaf_idx, 64u, cv_flags, cv_out);
-        #pragma unroll
-        for (uint32_t w = 0; w < 8u; ++w) {
-            cv[w] = cv_out[w];
-        }
-    }
+    blake3_keyed_zero_chunk_cv(s_k_job, leaf_idx, cv);
 
     uint32_t* dst_cv = out_leaf_cvs + leaf_idx * 8ull;
     #pragma unroll
-    for (uint32_t w = 0; w < 8u; ++w) {
+    for (uint32_t w = 0u; w < 8u; ++w) {
         dst_cv[w] = cv[w];
     }
 }
 
 // Folds one level of the binary keyed BLAKE3 Merkle tree.
-// Odd trailing nodes pair with zero_cv. Set is_root != 0 on the final reduction level.
+// Matches `pearl-blake3::MerkleTree`: odd trailing nodes are promoted unchanged (`out[last] = in[last]`).
+// Set `is_root != 0` on the final 2->1 reduction level.
 extern "C" __global__ void prl_jobprep_merkle_level(
     const uint32_t* __restrict__ k_job_words,
     const uint32_t* __restrict__ in_nodes,
     uint32_t*       __restrict__ out_nodes,
     uint64_t                     in_count,
-    const uint32_t* __restrict__ zero_cv,
     uint32_t                     is_root
 ) {
+    __shared__ uint32_t s_k_job[8];
+    if (threadIdx.x < 8u) {
+        s_k_job[threadIdx.x] = k_job_words[threadIdx.x];
+    }
+    __syncthreads();
+
     uint64_t out_count = (in_count + 1ull) >> 1;
     uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= out_count) {
         return;
     }
 
-    uint32_t k_job[8];
-    uint32_t left_cv[8];
-    uint32_t right_cv[8];
     uint64_t left_idx = idx << 1;
     uint64_t right_idx = left_idx + 1ull;
     const uint32_t* left_ptr = in_nodes + left_idx * 8ull;
-    const uint32_t* right_ptr = (right_idx < in_count) ? (in_nodes + right_idx * 8ull) : zero_cv;
 
+    uint32_t left_cv[8];
     #pragma unroll
-    for (uint32_t w = 0; w < 8u; ++w) {
-        k_job[w] = k_job_words[w];
+    for (uint32_t w = 0u; w < 8u; ++w) {
         left_cv[w] = left_ptr[w];
-        right_cv[w] = right_ptr[w];
     }
 
     uint32_t parent_cv[8];
-    blake3_keyed_parent_cv(k_job, left_cv, right_cv, is_root != 0u, parent_cv);
+    if (right_idx < in_count) {
+        uint32_t right_cv[8];
+        const uint32_t* right_ptr = in_nodes + right_idx * 8ull;
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            right_cv[w] = right_ptr[w];
+        }
+        blake3_keyed_parent_cv(s_k_job, left_cv, right_cv, is_root != 0u, parent_cv);
+    } else {
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            parent_cv[w] = left_cv[w];
+        }
+    }
 
     uint32_t* dst = out_nodes + idx * 8ull;
     #pragma unroll
-    for (uint32_t w = 0; w < 8u; ++w) {
+    for (uint32_t w = 0u; w < 8u; ++w) {
         dst[w] = parent_cv[w];
+    }
+}
+
+// Generates `k` sparse difference permutation pairs `[pos_idx, neg_idx]` in `0..rank`,
+// stored as interleaved `u32` pairs `out_perm_pairs[2*c + 0..1]` (`prepend_index = 1`).
+extern "C" __global__ void prl_jobprep_gen_perm(
+    const uint32_t* __restrict__ key_words,
+    uint32_t                     is_b,
+    uint32_t                     k,
+    uint32_t                     rank,
+    uint32_t*       __restrict__ out_perm_pairs
+) {
+    __shared__ uint32_t s_key[8];
+    if (threadIdx.x < 8u) {
+        s_key[threadIdx.x] = key_words[threadIdx.x];
+    }
+    __syncthreads();
+
+    uint32_t num_hashes = (k + 7u) >> 3;
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_hashes) {
+        return;
+    }
+
+    uint32_t digest[8];
+    get_random_hash_words(idx, is_b, s_key, 1u, digest);
+
+    uint32_t rank_mask = rank - 1u;
+    #pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        uint32_t c = (idx << 3) + j;
+        if (c < k) {
+            uint32_t rand_u32 = digest[j];
+            uint32_t first_idx = rand_u32 & rank_mask;
+            uint32_t second_idx = first_idx ^ (1u + mul_hi_u32(rank_mask, rand_u32));
+            out_perm_pairs[(c << 1) + 0u] = first_idx;
+            out_perm_pairs[(c << 1) + 1u] = second_idx;
+        }
+    }
+}
+
+// Expands `num_rows x rank` uniform noise (`prepend_index = 0`) into `num_rows x k` signed
+// `int8_t` matrix via sparse permutation differences (`v[pos] - v[neg]`).
+// Launch: grid=(num_rows, 1, 1), block=(256, 1, 1).
+extern "C" __global__ void prl_jobprep_expand_noise(
+    const uint32_t* __restrict__ key_words,
+    uint32_t                     is_b,
+    const uint32_t* __restrict__ perm_pairs,
+    uint32_t                     num_rows,
+    uint32_t                     k,
+    uint32_t                     rank,
+    int8_t*         __restrict__ out_matrix
+) {
+    uint32_t row_idx = blockIdx.x;
+    if (row_idx >= num_rows || rank > 2048u || (rank & 31u) != 0u) {
+        return;
+    }
+
+    __shared__ uint32_t s_key[8];
+    __shared__ int8_t   s_uniform[2048];
+
+    uint32_t tid = threadIdx.x;
+    if (tid < 8u) {
+        s_key[tid] = key_words[tid];
+    }
+    __syncthreads();
+
+    uint32_t hashes_per_row = rank >> 5;
+    uint32_t start_blk = row_idx * hashes_per_row;
+    for (uint32_t h = tid; h < hashes_per_row; h += blockDim.x) {
+        uint32_t digest[8];
+        get_random_hash_words(start_blk + h, is_b, s_key, 0u, digest);
+        uint32_t base = h << 5;
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            uint32_t raw = digest[w];
+            s_uniform[base + (w << 2) + 0u] = static_cast<int8_t>(static_cast<int32_t>(raw & 0x3Fu) - 32);
+            s_uniform[base + (w << 2) + 1u] = static_cast<int8_t>(static_cast<int32_t>((raw >> 8) & 0x3Fu) - 32);
+            s_uniform[base + (w << 2) + 2u] = static_cast<int8_t>(static_cast<int32_t>((raw >> 16) & 0x3Fu) - 32);
+            s_uniform[base + (w << 2) + 3u] = static_cast<int8_t>(static_cast<int32_t>((raw >> 24) & 0x3Fu) - 32);
+        }
+    }
+    __syncthreads();
+
+    int8_t* dst = out_matrix + static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(k);
+    uint32_t k_words = k >> 2;
+    uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(dst);
+    for (uint32_t w = tid; w < k_words; w += blockDim.x) {
+        uint32_t c_base = w << 2;
+        uint32_t packed = 0u;
+        #pragma unroll
+        for (uint32_t b = 0u; b < 4u; ++b) {
+            uint32_t c = c_base + b;
+            uint32_t pos_idx = perm_pairs[(c << 1) + 0u];
+            uint32_t neg_idx = perm_pairs[(c << 1) + 1u];
+            int8_t diff = static_cast<int8_t>(
+                static_cast<int32_t>(s_uniform[pos_idx]) - static_cast<int32_t>(s_uniform[neg_idx])
+            );
+            packed |= static_cast<uint32_t>(static_cast<uint8_t>(diff)) << (b << 3);
+        }
+        dst_u32[w] = packed;
+    }
+
+    uint32_t tail_start = k_words << 2;
+    for (uint32_t c = tail_start + tid; c < k; c += blockDim.x) {
+        uint32_t pos_idx = perm_pairs[(c << 1) + 0u];
+        uint32_t neg_idx = perm_pairs[(c << 1) + 1u];
+        dst[c] = static_cast<int8_t>(
+            static_cast<int32_t>(s_uniform[pos_idx]) - static_cast<int32_t>(s_uniform[neg_idx])
+        );
     }
 }

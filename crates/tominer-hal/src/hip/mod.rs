@@ -1364,6 +1364,18 @@ impl CompiledLane for HipLane {
         }
     }
 
+    fn macro_tile_dims(&self, tile_h: u32, tile_w: u32) -> (u32, u32) {
+        if tile_h == 16 && tile_w == 16 {
+            if self.gemm_symbol == "prl_gemm_rdna2_dot4_slice" {
+                (128, 128)
+            } else {
+                (64, 64)
+            }
+        } else {
+            (tile_h, tile_w)
+        }
+    }
+
     fn build_execution_graph(
         &self,
         spec: &GraphBuildSpec,

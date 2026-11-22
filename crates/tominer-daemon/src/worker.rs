@@ -25,9 +25,7 @@ use tominer_core::ipc::{
 };
 use tominer_core::logging::{init_logging, LogConfig};
 use tominer_core::pause_mask::{PauseMask, RigPauseTable, BIT_API, BIT_SCHEDULE, BIT_THERMAL};
-use tominer_core::protocol::{
-    ActiveJob, ChallengeTask, MatrixMerkleProof, PearlMiningParams, ProofEncoding,
-};
+use tominer_core::protocol::{ActiveJob, ChallengeTask, PearlMiningParams, ProofEncoding};
 use tominer_core::types::{
     GpuLifecycleState, GpuRuntimeSnapshot, GpuSensors, PauseReason, PciBusId, PoolRuntimeSnapshot,
     RigRuntimeSnapshot, RuntimeStage, WorkerDeviceDescriptor,
@@ -38,10 +36,10 @@ use tominer_hal::{
 };
 use tominer_hwmon::{RigSensorSnapshot, CONTROL_TICK_SECS, SAMPLER_POLL_INTERVAL};
 use tominer_pearl::{
-    compute_header_hash, encode_plain_proof_wire, prepare_gpu_job, run_startup_selftest,
-    AbortFanout, CandidateHit, CandidateSender, FrozenNonceFrame, GpuChallengeRunner,
+    compute_header_hash, encode_plain_proof_wire, prepare_gpu_job_with_version,
+    run_startup_selftest, AbortFanout, CandidateHit, FrozenNonceFrame, GpuChallengeRunner,
     GpuHashrateMeter, ProofWorker, ProofWorkerConfig, ProofWorkerEvent, SelfTestFaultInjection,
-    SliceExecutor, MERKLE_CHUNK_BYTES,
+    SliceExecutor, StalePolicy,
 };
 use tominer_stratum::{
     ChallengeSolver, ChannelChallengeSolver, CpuBlake3ChallengeSolver, PoolManager,
@@ -406,7 +404,8 @@ async fn run_isolated_worker_async(
 
     // Spawn dedicated GPU thread (or control-plane heartbeat) after mandatory self-test.
     let mut gpu_thread: Option<std::thread::JoinHandle<()>> = None;
-    let mut proof_worker: Option<ProofWorker> = None;
+    let proof_worker_shared: Arc<std::sync::RwLock<Option<ProofWorker>>> =
+        Arc::new(std::sync::RwLock::new(None));
 
     if let Some((backend, identity, bundle)) = gpu_target {
         let dev: Box<dyn GpuDevice> = match backend.open_device(&identity) {
@@ -565,16 +564,20 @@ async fn run_isolated_worker_async(
         let pow_ref_rejected_cb = Arc::clone(&pow_ref_rejected);
         let ipc_for_proof = Arc::clone(&ipc_write);
         let trigger_for_proof = trigger_exit.clone();
+        let mut consecutive_mismatches = 0u32;
 
         let pw = match ProofWorker::spawn(
             ProofWorkerConfig {
-                gpu_count: 1,
-                send_stales: cfg.send_stales,
+                stale_policy: StalePolicy {
+                    send_stales: cfg.send_stales,
+                    ..StalePolicy::default()
+                },
                 ..ProofWorkerConfig::default()
             },
             Arc::clone(&current_job_gen),
             move |ev| match ev {
                 ProofWorkerEvent::Verified(share) => {
+                    consecutive_mismatches = 0;
                     match encode_plain_proof_wire(&share.plain_proof, ProofEncoding::Zstd) {
                         Ok(encoded) => {
                             send_ipc_locked(
@@ -595,28 +598,25 @@ async fn run_isolated_worker_async(
                     }
                 }
                 ProofWorkerEvent::StaleDropped { .. } => {}
-                ProofWorkerEvent::ComputeError { .. } => {
+                ProofWorkerEvent::PowRefMismatch { pci_bus_id, .. } => {
                     pow_ref_rejected_cb.fetch_add(1, Ordering::Relaxed);
-                }
-                ProofWorkerEvent::FaultEscalation {
-                    pci_bus_id,
-                    consecutive,
-                    ..
-                } => {
-                    let detail = format!(
-                        "consecutive CPU pow_ref errors ({consecutive}) exceeded threshold"
-                    );
-                    write_fault_report_file(pci_bus_id.as_str(), -1, "pow_ref_gate", &detail);
-                    send_ipc_locked(
-                        &ipc_for_proof,
-                        WorkerToSupervisor::FaultReport {
-                            pci_bus_id: pci_bus_id.as_str().to_string(),
-                            driver_code: -1,
-                            stage: "pow_ref_gate".to_string(),
-                            detail,
-                        },
-                    );
-                    trigger_for_proof(EXIT_GPU_FAULT);
+                    consecutive_mismatches = consecutive_mismatches.saturating_add(1);
+                    if consecutive_mismatches >= 8 {
+                        let detail = format!(
+                            "consecutive CPU pow_ref errors ({consecutive_mismatches}) exceeded threshold"
+                        );
+                        write_fault_report_file(pci_bus_id.as_str(), -1, "pow_ref_gate", &detail);
+                        send_ipc_locked(
+                            &ipc_for_proof,
+                            WorkerToSupervisor::FaultReport {
+                                pci_bus_id: pci_bus_id.as_str().to_string(),
+                                driver_code: -1,
+                                stage: "pow_ref_gate".to_string(),
+                                detail,
+                            },
+                        );
+                        trigger_for_proof(EXIT_GPU_FAULT);
+                    }
                 }
             },
         ) {
@@ -629,8 +629,10 @@ async fn run_isolated_worker_async(
             }
         };
 
-        let proof_tx: CandidateSender = pw.sender().expect("fresh ProofWorker sender");
-        proof_worker = Some(pw);
+        if let Ok(mut g) = proof_worker_shared.write() {
+            *g = Some(pw);
+        }
+        let proof_worker_for_gpu = Arc::clone(&proof_worker_shared);
 
         let pci_bus_id = identity.pci_bdf.to_pci_bus_id();
         let active_lane_name = report.artifact_id;
@@ -718,11 +720,11 @@ async fn run_isolated_worker_async(
                 let mut active_job: Option<Arc<ActiveJob>> = None;
                 let mut active_gpu_job: Option<tominer_pearl::PreparedGpuJob> = None;
                 let mut active_frame: Option<Arc<FrozenNonceFrame>> = None;
-                let mut active_zero_cache: Option<Arc<tominer_pearl::ZeroCvCache>> = None;
                 let mut active_tile_cfg: Option<TileDispatchConfig> = None;
                 let mut nonce_prefix: u64 = 0;
                 let mut nonce_stride: u64 = 1;
                 let mut nonce_counter: u64 = 0;
+                let mut current_nonce: u64 = 0;
                 let mut next_row_start: u32 = 0;
                 let mut slices_completed: u64 = 0;
                 let mut last_slice_ms: u64 = 0;
@@ -777,7 +779,11 @@ async fn run_isolated_worker_async(
                             Some(assigned) => {
                                 let is_new = active_job
                                     .as_ref()
-                                    .map(|j| j.job_generation != assigned.job.job_generation)
+                                    .map(|j| {
+                                        j.job_generation != assigned.job.job_generation
+                                            || j.params != assigned.job.params
+                                            || j.cert_version != assigned.job.cert_version
+                                    })
                                     .unwrap_or(true);
                                 if is_new {
                                     let _ = dev.reset_l2_persistence(active_stream);
@@ -786,12 +792,13 @@ async fn run_isolated_worker_async(
                                     }
                                     job_gen_for_gpu
                                         .store(assigned.job.job_generation, Ordering::Release);
-                                    match prepare_gpu_job(
+                                    match prepare_gpu_job_with_version(
                                         dev.as_ref(),
                                         lane.jobprep_module(),
                                         shadow_stream,
                                         &assigned.job.header_76b,
                                         assigned.job.params,
+                                        assigned.job.cert_version,
                                     ) {
                                         Ok(prep) => {
                                             let geom = PearlGeometry {
@@ -804,11 +811,11 @@ async fn run_isolated_worker_async(
                                             };
                                             let tile_cfg = lane.default_tile_config(&geom);
                                             let persist_bytes =
-                                                tile_cfg.a_band_bytes.min(prep.a_buf.bytes);
+                                                tile_cfg.a_band_bytes.min(prep.noise_a_buf.bytes);
                                             if persist_bytes > 0 {
                                                 let _ = dev.configure_l2_persistence(
                                                     active_stream,
-                                                    prep.a_buf.ptr,
+                                                    prep.noise_a_buf.ptr,
                                                     persist_bytes,
                                                     0.75,
                                                 );
@@ -823,9 +830,6 @@ async fn run_isolated_worker_async(
                                                 root_a: prep.root_a,
                                                 root_b: prep.root_b,
                                             });
-                                            slice_exec.reset_sync_warmup();
-                                            active_zero_cache =
-                                                Some(Arc::new(prep.zero_cv_cache.clone()));
                                             active_frame = Some(frame);
                                             active_gpu_job = Some(prep);
                                             active_tile_cfg = Some(tile_cfg);
@@ -833,6 +837,7 @@ async fn run_isolated_worker_async(
                                             nonce_prefix = assigned.nonce_start;
                                             nonce_stride = assigned.nonce_stride.max(1);
                                             nonce_counter = 0;
+                                            current_nonce = nonce_prefix;
                                             next_row_start = 0;
                                         }
                                         Err(err) => {
@@ -856,6 +861,9 @@ async fn run_isolated_worker_async(
                                             break;
                                         }
                                     }
+                                } else {
+                                    // Same geometry & cert_version (e.g. target update): refresh ActiveJob.
+                                    active_job = Some(Arc::new(assigned.job));
                                 }
                             }
                             None => {
@@ -888,11 +896,10 @@ async fn run_isolated_worker_async(
                         }
                     }
 
-                    let (Some(job), Some(gpu_job), Some(frame), Some(zero_cache), Some(tile_cfg)) = (
+                    let (Some(job), Some(gpu_job), Some(frame), Some(tile_cfg)) = (
                         active_job.as_ref(),
                         active_gpu_job.as_ref(),
                         active_frame.as_ref(),
-                        active_zero_cache.as_ref(),
                         active_tile_cfg,
                     ) else {
                         std::thread::sleep(Duration::from_millis(25));
@@ -900,37 +907,54 @@ async fn run_isolated_worker_async(
                     };
 
                     let p = job.params;
-                    let (slice_rows, nonce_count) =
+                    let search_m = p.search_m();
+                    let (slice_rows, _) =
                         compute_slice_dispatch(&p, &tile_cfg, next_row_start);
-                    let nonce_base = (nonce_prefix & !0xFFFF_FFFF_FFFF)
-                        | ((nonce_prefix.wrapping_add(nonce_counter)) & 0xFFFF_FFFF_FFFF);
-                    nonce_counter = nonce_counter
-                        .wrapping_add((nonce_count as u64).saturating_mul(nonce_stride))
-                        & 0xFFFF_FFFF_FFFF;
+                    if next_row_start == 0 {
+                        current_nonce = (nonce_prefix & !0xFFFF_FFFF_FFFF)
+                            | ((nonce_prefix.wrapping_add(nonce_counter)) & 0xFFFF_FFFF_FFFF);
+                        nonce_counter =
+                            nonce_counter.wrapping_add(nonce_stride) & 0xFFFF_FFFF_FFFF;
+                    }
                     let expected_epoch = cancel_atomic.load(Ordering::Acquire);
 
                     let slice_start = Instant::now();
-                    match slice_exec.execute_slice(
-                        dev.as_ref(),
-                        active_stream,
-                        gpu_job,
-                        &job.target_be,
-                        next_row_start,
-                        slice_rows,
-                        nonce_base,
-                        nonce_count,
-                        job.job_generation,
-                        cancel_pinned.device_ptr,
-                        Some(cancel_atomic),
-                        expected_epoch,
-                    ) {
+                    let slice_res = (|| -> Result<Vec<tominer_hal::HitRecord>, tominer_pearl::SelfTestError> {
+                        if next_row_start == 0 {
+                            gpu_job.prepare_nonce_on_stream(
+                                dev.as_ref(),
+                                lane.jobprep_module(),
+                                active_stream,
+                                current_nonce,
+                                job.cert_version,
+                            )?;
+                        }
+                        slice_exec.launch_slice_async(
+                            dev.as_ref(),
+                            active_stream,
+                            gpu_job,
+                            &job.target_be,
+                            next_row_start,
+                            slice_rows,
+                            current_nonce,
+                            job.job_generation,
+                            cancel_pinned.device_ptr,
+                            expected_epoch,
+                        )?;
+                        dev.stream_synchronize(active_stream)?;
+                        slice_exec.collect_hits_after_sync(dev.as_ref())
+                    })();
+                    match slice_res {
                         Ok(hits) => {
                             let elapsed = slice_start.elapsed();
                             last_slice_ms = elapsed.as_millis() as u64;
                             slices_completed = slices_completed.saturating_add(1);
                             let slice_tiles = ((slice_rows / p.rows_pattern) as u64)
                                 * ((p.n / p.cols_pattern) as u64);
-                            let _ = meter.record_slice(slice_tiles, nonce_count as u64, elapsed);
+                            let macs_per_tile = (p.rows_pattern as u64)
+                                * (p.cols_pattern as u64)
+                                * (p.k as u64);
+                            let _ = meter.record_slice(slice_tiles, macs_per_tile, elapsed);
                             let snap = meter.snapshot();
                             let hs = snap.hashrate_1m_hs.max(snap.hashrate_instant_hs);
 
@@ -952,32 +976,31 @@ async fn run_isolated_worker_async(
                                 );
                             }
 
-                            for &rec in hits {
-                                let a_leaf = ((rec.tile_row as u64) * (p.k as u64))
-                                    / (MERKLE_CHUNK_BYTES as u64);
-                                let b_leaf = ((rec.tile_col as u64) * (p.k as u64))
-                                    / (MERKLE_CHUNK_BYTES as u64);
-                                if let (Ok(a_proof), Ok(b_proof)) = (
-                                    gpu_job.open_a_merkle_proof(dev.as_ref(), a_leaf),
-                                    gpu_job.open_b_merkle_proof(dev.as_ref(), b_leaf),
+                            for &rec in &hits {
+                                if let Ok(plain_proof) = gpu_job.open_plain_proof(
+                                    rec.nonce,
+                                    rec.tile_row,
+                                    rec.tile_col,
                                 ) {
                                     let cand = CandidateHit {
                                         gpu_index: 0,
                                         pci_bus_id: pci_bus_id.clone(),
                                         job: Arc::clone(job),
                                         frame: Arc::clone(frame),
-                                        zero_cv_cache: Arc::clone(zero_cache),
                                         hit_record: rec,
-                                        matrix_proof: MatrixMerkleProof { a_proof, b_proof },
-                                        raw_tail: Vec::new(),
+                                        plain_proof,
                                         reported_hs: hs,
                                     };
-                                    let _ = proof_tx.try_send(cand);
+                                    if let Ok(pw_guard) = proof_worker_for_gpu.read() {
+                                        if let Some(ref pw) = *pw_guard {
+                                            let _ = pw.try_submit_candidate(cand);
+                                        }
+                                    }
                                 }
                             }
 
                             next_row_start += slice_rows;
-                            if next_row_start >= p.m {
+                            if next_row_start >= search_m {
                                 next_row_start = 0;
                             }
                         }
@@ -1101,6 +1124,7 @@ async fn run_isolated_worker_async(
                             header_76b,
                             target_be,
                             clean_jobs,
+                            cert_version,
                             nonce_start,
                             nonce_stride,
                         } => {
@@ -1115,6 +1139,9 @@ async fn run_isolated_worker_async(
                                     header_76b,
                                     target_be,
                                     clean_jobs,
+                                    cert_version,
+                                    height: None,
+                                    diff: None,
                                     params: mining_params,
                                 },
                                 nonce_start,
@@ -1216,7 +1243,7 @@ async fn run_isolated_worker_async(
     if let Some(handle) = gpu_thread {
         let _ = handle.join();
     }
-    if let Some(pw) = proof_worker {
+    if let Some(pw) = proof_worker_shared.write().ok().and_then(|mut g| g.take()) {
         pw.shutdown();
     }
 
@@ -1497,6 +1524,15 @@ async fn run_shared_worker_core(
     sensor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut safety_tick = tokio::time::interval(Duration::from_secs(CONTROL_TICK_SECS));
     safety_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut status_tick = if cfg.status_interval_secs > 0 {
+        let first = Duration::from_secs(cfg.status_interval_secs.min(15));
+        let period = Duration::from_secs(cfg.status_interval_secs);
+        let mut t = tokio::time::interval_at(tokio::time::Instant::now() + first, period);
+        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        Some(t)
+    } else {
+        None
+    };
 
     tracing::info!(
         assigned_pci = ?handshake.assigned_pci,
@@ -1524,6 +1560,14 @@ async fn run_shared_worker_core(
                     let sensor_snap = sampler.snapshot();
                     hwmon_wiring::sync_sensors_into_snapshot(&snapshot, &sensor_snap);
                 }
+            }
+            _ = async {
+                match status_tick.as_mut() {
+                    Some(t) => t.tick().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                log_rig_status_summary(&snapshot.load());
             }
             _ = safety_tick.tick() => {
                 let sensor_snap = sensor_sampler
@@ -1742,6 +1786,52 @@ pub(crate) fn sync_rig_pool_and_counters(
     });
 }
 
+/// Logs a concise periodic status line summarizing hashrate, share counters, pool diff, and sensors.
+pub(crate) fn log_rig_status_summary(snap: &RigRuntimeSnapshot) {
+    let total_ths = snap.hashrate / 1.0e12;
+    let mut per_gpu = String::new();
+    for (idx, g) in snap.gpus.iter().enumerate() {
+        if idx > 0 {
+            per_gpu.push_str(", ");
+        }
+        let g_ths = g.hashrate / 1.0e12;
+        let t_str = g
+            .sensors
+            .temperature_c
+            .map(|t| format!("{t:.0}C"))
+            .unwrap_or_else(|| "-".to_string());
+        let f_str = g
+            .sensors
+            .fan_pct
+            .map(|f| format!("{f}%"))
+            .unwrap_or_else(|| "-".to_string());
+        let p_str = g
+            .sensors
+            .power_w
+            .map(|w| format!("{w:.0}W"))
+            .unwrap_or_else(|| "-".to_string());
+        let _ = std::fmt::Write::write_fmt(
+            &mut per_gpu,
+            format_args!("GPU{}={:.2}TH/s[T={t_str} F={f_str} P={p_str}]", g.id, g_ths),
+        );
+    }
+    let diff_str = snap
+        .pool
+        .difficulty
+        .map(|d| format!("{d:.0}"))
+        .unwrap_or_else(|| "-".to_string());
+    tracing::info!(
+        rate_ths = format_args!("{total_ths:.2}"),
+        accepted = snap.accepted_shares,
+        rejected = snap.invalid_shares,
+        stale = snap.stale_shares,
+        diff = %diff_str,
+        connected = snap.pool.connected,
+        gpus = %per_gpu,
+        "status summary"
+    );
+}
+
 #[cfg(feature = "test-harness")]
 mod test_scenarios {
     use std::fs::{self, OpenOptions};
@@ -1867,23 +1957,29 @@ mod test_scenarios {
     }
 
     fn build_test_plain_proof(header_76b: &[u8; 76], nonce: u64) -> PlainProof {
+        let mut chunk = [0xAA; 1024];
+        chunk[..8].copy_from_slice(&nonce.to_le_bytes());
         let mp = MerkleProof {
-            leaf_index: 0,
-            leaf_data: vec![0xAA; 64],
-            sibling_hashes: vec![[0x11; 32]],
-            tree_depth: 1,
-            root_hash: [0x22; 32],
+            leaf_data: vec![chunk],
+            leaf_indices: vec![0],
+            total_leaves: 4,
+            root: compute_header_hash(header_76b),
+            siblings: vec![[0x11; 32]],
         };
         PlainProof {
-            header_hash: compute_header_hash(header_76b),
-            nonce,
-            matrix_proof: MatrixMerkleProof {
-                a_proof: mp.clone(),
-                b_proof: mp,
+            m: 4097,
+            n: 32768,
+            k: 4096,
+            noise_rank: 128,
+            a: MatrixMerkleProof {
+                proof: mp.clone(),
+                row_indices: vec![0],
             },
-            checker_coords: vec![(0, 0)],
-            raw_tail: Vec::new(),
-            ticket_digest: [0x33; 32],
+            bt: MatrixMerkleProof {
+                proof: mp,
+                row_indices: vec![0],
+            },
+            moe: None,
         }
     }
 
@@ -2325,7 +2421,7 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
     use tominer_core::config::{resolve_config, CliOverrides, EnvConfig};
-    use tominer_core::protocol::{MerkleProof, PlainProof, VerifiedShare};
+    use tominer_core::protocol::{MatrixMerkleProof, MerkleProof, PlainProof, VerifiedShare};
     use tominer_core::types::DeviceVendor;
 
     use crate::gpu_runtime::update_gpu_snapshot;
@@ -2360,27 +2456,33 @@ mod tests {
         header_76b: &[u8; 76],
         nonce: u64,
     ) -> VerifiedShare {
+        let mut chunk = [0xAB; 1024];
+        chunk[..8].copy_from_slice(&nonce.to_le_bytes());
         let mp = MerkleProof {
-            leaf_index: 0,
-            leaf_data: vec![0xAB; 64],
-            sibling_hashes: vec![[0x12; 32]],
-            tree_depth: 1,
-            root_hash: [0x34; 32],
+            leaf_data: vec![chunk],
+            leaf_indices: vec![0],
+            total_leaves: 4,
+            root: compute_header_hash(header_76b),
+            siblings: vec![[0x12; 32]],
         };
         VerifiedShare {
             pci_bus_id: pci.clone(),
             job_id: job_id.to_string(),
             job_generation,
             plain_proof: PlainProof {
-                header_hash: compute_header_hash(header_76b),
-                nonce,
-                matrix_proof: MatrixMerkleProof {
-                    a_proof: mp.clone(),
-                    b_proof: mp,
+                m: 4097,
+                n: 32768,
+                k: 4096,
+                noise_rank: 128,
+                a: MatrixMerkleProof {
+                    proof: mp.clone(),
+                    row_indices: vec![0],
                 },
-                checker_coords: vec![(0, 0)],
-                raw_tail: Vec::new(),
-                ticket_digest: [0x01; 32],
+                bt: MatrixMerkleProof {
+                    proof: mp,
+                    row_indices: vec![0],
+                },
+                moe: None,
             },
             reported_hs: 125_000.0,
         }
