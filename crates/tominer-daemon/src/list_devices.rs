@@ -12,6 +12,8 @@ use tominer_core::exit_codes::{EXIT_ERROR, EXIT_OK};
 use tominer_core::types::{
     ComputeBackendKind, DeviceDescriptor, DeviceListReport, DeviceVendor, PciBusId,
 };
+#[cfg(target_os = "windows")]
+use tominer_hal::Vendor;
 
 const PCI_VENDOR_AMD: u16 = 0x1002;
 const PCI_VENDOR_NVIDIA: u16 = 0x10de;
@@ -29,6 +31,9 @@ struct KfdNodeInfo {
 pub fn discover_devices(disable_amd: bool, disable_nvidia: bool) -> Vec<DeviceDescriptor> {
     if let Ok(inv) = tominer_hal::GpuInventory::discover(disable_nvidia, disable_amd) {
         if !inv.gpus.is_empty() {
+            #[cfg(target_os = "windows")]
+            let nvml_available = !disable_nvidia && tominer_hwmon::NvmlBackend::try_open().is_some();
+
             return inv
                 .gpus
                 .into_iter()
@@ -37,7 +42,12 @@ pub fn discover_devices(disable_amd: bool, disable_nvidia: bool) -> Vec<DeviceDe
                     let telem = has_hwmon_or_drm(
                         &Path::new("/sys/bus/pci/devices").join(g.identity.pci_bdf.to_string()),
                     );
-                    #[cfg(not(target_os = "linux"))]
+                    #[cfg(target_os = "windows")]
+                    let telem = match g.identity.vendor {
+                        Vendor::Nvidia => nvml_available,
+                        Vendor::Amd => false,
+                    };
+                    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
                     let telem = false;
                     g.identity.to_device_descriptor(g.index, telem)
                 })

@@ -1,9 +1,9 @@
-//! Live M1 GPU compute runtime wiring `tominer-hal` + `tominer-pearl` into `tominer-daemon`.
+//! Live multi-vendor M1/M4 GPU compute runtime wiring `tominer-hal` + `tominer-pearl` into `tominer-daemon`.
 //!
-//! Loads SHA-256-verified `.prlkb` kernel bundles, runs mandatory 3-tier startup self-tests
-//! before transitioning `/readyz` to `RuntimeStage::Mining`, retires failing GPUs fail-closed
-//! (`exit 70` if all GPUs retire), runs off-stream `ProofWorker` CPU `pow_ref` verification,
-//! and services `pearl.challenge` requests on GPU.
+//! Loads SHA-256-verified `.prlkb` kernel bundles (NVIDIA CUDA and/or AMD HIP), runs mandatory
+//! 3-tier startup self-tests before transitioning `/readyz` to `RuntimeStage::Mining`, retires
+//! failing GPUs fail-closed (`exit 70` if all GPUs retire), runs off-stream `ProofWorker` CPU
+//! `pow_ref` verification, and services `pearl.challenge` requests on GPU.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -18,9 +18,10 @@ use tominer_core::exit_codes::{EXIT_ALL_GPUS_RETIRED, EXIT_GPU_FAULT};
 use tominer_core::pause_mask::RigPauseTable;
 use tominer_core::protocol::{ActiveJob, MatrixMerkleProof};
 use tominer_core::types::{GpuLifecycleState, RigRuntimeSnapshot, RuntimeStage};
+use tominer_hal::cuda::CudaBackend;
 use tominer_hal::hip::HipBackend;
 use tominer_hal::{
-    ComputeBackend, GpuDevice, GpuIdentity, StreamPriority, VerifiedBundle,
+    ComputeBackend, GpuDevice, GpuIdentity, PearlGeometry, StreamPriority, Vendor, VerifiedBundle,
 };
 use tominer_pearl::{
     compute_header_hash, launch_gemm_slice_and_collect_hits, prepare_gpu_job,
@@ -34,6 +35,13 @@ use tracing::{debug, error, info, warn};
 
 /// Environment variable pointing to a SHA-256-verified `.prlkb` kernel bundle.
 pub const ENV_KERNEL_BUNDLE: &str = "TOMINER_KERNEL_BUNDLE";
+
+/// Paired GPU device identity, vendor HAL backend, and verified kernel bundle.
+pub struct GpuComputeTarget {
+    pub identity: GpuIdentity,
+    pub backend: Arc<dyn ComputeBackend>,
+    pub bundle: Arc<VerifiedBundle>,
+}
 
 /// Running GPU compute engine owned by the worker process.
 pub struct GpuComputeRuntime {
@@ -58,8 +66,8 @@ impl GpuComputeRuntime {
 }
 
 /// Resolves the `.prlkb` kernel bundle path from CLI `--kernel-bundle`, `TOMINER_KERNEL_BUNDLE`,
-/// or well-known default locations (`target/prlkb/tominer-hip.prlkb`, `<exe_dir>/tominer-hip.prlkb`).
-pub fn resolve_kernel_bundle_path(cli_path: Option<&Path>) -> Option<PathBuf> {
+/// or vendor-specific workspace / executable-adjacent bundle locations.
+pub fn resolve_vendor_bundle_path(cli_path: Option<&Path>, vendor: Vendor) -> Option<PathBuf> {
     if let Some(p) = cli_path {
         return Some(p.to_path_buf());
     }
@@ -68,23 +76,169 @@ pub fn resolve_kernel_bundle_path(cli_path: Option<&Path>) -> Option<PathBuf> {
             return Some(PathBuf::from(env_p));
         }
     }
-    let workspace_default = PathBuf::from("target/prlkb/tominer-hip.prlkb");
-    if workspace_default.is_file() {
-        return Some(workspace_default);
+
+    let vendor_filename = match vendor {
+        Vendor::Nvidia => "tominer-cuda.prlkb",
+        Vendor::Amd => "tominer-hip.prlkb",
+    };
+
+    let candidates = [
+        PathBuf::from("target/prlkb").join(vendor_filename),
+        PathBuf::from(vendor_filename),
+        PathBuf::from("target/prlkb/tominer-kernels.prlkb"),
+    ];
+    for c in candidates {
+        if c.is_file() {
+            return Some(c);
+        }
     }
+
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join("tominer-hip.prlkb");
-            if sibling.is_file() {
-                return Some(sibling);
+            for name in [vendor_filename, "tominer-kernels.prlkb"] {
+                let sibling = dir.join(name);
+                if sibling.is_file() {
+                    return Some(sibling);
+                }
             }
         }
     }
     None
 }
 
-/// Starts the live M1 GPU compute runtime if a verified `.prlkb` bundle and AMD HIP GPUs are
-/// available. Returns `Ok(None)` when running in a headless/no-GPU environment without a bundle.
+/// Discovers enabled NVIDIA CUDA and AMD HIP GPUs paired with their SHA-256-verified `.prlkb`
+/// bundles, sorted strictly by ascending PCI bus ID (`pci_bdf`).
+///
+/// Fails closed (`Err(EXIT_ALL_GPUS_RETIRED)`) if a discovered `.prlkb` bundle fails integrity
+/// verification. Returns `Ok(Vec::new())` in headless/no-GPU environments when no GPUs or
+/// matching bundles are present.
+pub fn discover_compute_targets(
+    disable_amd: bool,
+    disable_nvidia: bool,
+    cli_bundle: Option<&Path>,
+    assigned_pci: Option<&str>,
+) -> Result<Vec<GpuComputeTarget>, i32> {
+    let explicit_override = cli_bundle.map(Path::to_path_buf).or_else(|| {
+        std::env::var(ENV_KERNEL_BUNDLE)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    });
+
+    let explicit_bundle: Option<Arc<VerifiedBundle>> = if let Some(ref path) = explicit_override {
+        match VerifiedBundle::from_file(path) {
+            Ok(b) => Some(Arc::new(b)),
+            Err(err) => {
+                error!(path = %path.display(), error = %err, "failed to verify .prlkb kernel bundle");
+                return Err(EXIT_ALL_GPUS_RETIRED);
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut targets: Vec<GpuComputeTarget> = Vec::new();
+
+    if !disable_nvidia {
+        collect_vendor_targets(
+            Vendor::Nvidia,
+            || CudaBackend::load().map(|b| Arc::new(b) as Arc<dyn ComputeBackend>),
+            explicit_bundle.as_ref(),
+            assigned_pci,
+            &mut targets,
+        )?;
+    }
+
+    if !disable_amd {
+        collect_vendor_targets(
+            Vendor::Amd,
+            || HipBackend::load().map(|b| Arc::new(b) as Arc<dyn ComputeBackend>),
+            explicit_bundle.as_ref(),
+            assigned_pci,
+            &mut targets,
+        )?;
+    }
+
+    targets.sort_by_key(|t| t.identity.pci_bdf);
+    Ok(targets)
+}
+
+fn collect_vendor_targets<F>(
+    vendor: Vendor,
+    loader: F,
+    explicit_bundle: Option<&Arc<VerifiedBundle>>,
+    assigned_pci: Option<&str>,
+    out: &mut Vec<GpuComputeTarget>,
+) -> Result<(), i32>
+where
+    F: FnOnce() -> Result<Arc<dyn ComputeBackend>, tominer_hal::HalError>,
+{
+    let backend = match loader() {
+        Ok(b) => b,
+        Err(err) => {
+            debug!(vendor = %vendor, error = %err, "compute backend unavailable");
+            return Ok(());
+        }
+    };
+
+    let mut devs = match backend.enumerate_devices() {
+        Ok(d) => d,
+        Err(err) => {
+            warn!(vendor = %vendor, error = %err, "GPU device enumeration failed");
+            return Ok(());
+        }
+    };
+
+    if let Some(pci) = assigned_pci {
+        devs.retain(|g| g.pci_bdf.to_string() == pci);
+    }
+    if devs.is_empty() {
+        return Ok(());
+    }
+
+    let bundle_opt: Option<Arc<VerifiedBundle>> = if let Some(b) = explicit_bundle {
+        if b.entries().iter().any(|e| e.vendor == vendor) {
+            Some(Arc::clone(b))
+        } else if let Some(path) = resolve_vendor_bundle_path(None, vendor) {
+            Some(load_verified_bundle(&path)?)
+        } else {
+            None
+        }
+    } else if let Some(path) = resolve_vendor_bundle_path(None, vendor) {
+        Some(load_verified_bundle(&path)?)
+    } else {
+        None
+    };
+
+    let Some(bundle) = bundle_opt else {
+        debug!(vendor = %vendor, "no .prlkb kernel bundle found for detected GPUs");
+        return Ok(());
+    };
+
+    for identity in devs {
+        out.push(GpuComputeTarget {
+            identity,
+            backend: Arc::clone(&backend),
+            bundle: Arc::clone(&bundle),
+        });
+    }
+
+    Ok(())
+}
+
+fn load_verified_bundle(path: &Path) -> Result<Arc<VerifiedBundle>, i32> {
+    match VerifiedBundle::from_file(path) {
+        Ok(b) => Ok(Arc::new(b)),
+        Err(err) => {
+            error!(path = %path.display(), error = %err, "failed to verify .prlkb kernel bundle");
+            Err(EXIT_ALL_GPUS_RETIRED)
+        }
+    }
+}
+
+/// Starts the live multi-vendor GPU compute runtime if verified `.prlkb` bundles and GPUs are
+/// available. Returns `None` when running in a headless/no-GPU environment without matching bundles.
 #[allow(clippy::too_many_arguments)]
 pub fn start_gpu_runtime<F>(
     cfg: &ResolvedConfig,
@@ -100,47 +254,21 @@ pub fn start_gpu_runtime<F>(
 where
     F: Fn(i32) + Send + Sync + Clone + 'static,
 {
-    if cfg.disable_gpu_amd {
-        debug!("AMD GPUs disabled by config; skipping HIP compute runtime");
-        return None;
-    }
-
-    let Some(bundle_path) = resolve_kernel_bundle_path(cli_bundle) else {
-        debug!("no .prlkb kernel bundle found; worker running in control-plane mode");
-        return None;
-    };
-
-    let bundle = match VerifiedBundle::from_file(&bundle_path) {
-        Ok(b) => Arc::new(b),
-        Err(err) => {
-            error!(path = %bundle_path.display(), error = %err, "failed to verify .prlkb kernel bundle");
-            trigger_exit(EXIT_ALL_GPUS_RETIRED);
+    let targets = match discover_compute_targets(
+        cfg.disable_gpu_amd,
+        cfg.disable_gpu_nvidia,
+        cli_bundle,
+        assigned_pci,
+    ) {
+        Ok(t) => t,
+        Err(exit_code) => {
+            trigger_exit(exit_code);
             return None;
         }
     };
 
-    let backend = match HipBackend::load() {
-        Ok(b) => Arc::new(b),
-        Err(err) => {
-            debug!(error = %err, "HIP runtime unavailable; skipping GPU compute engine");
-            return None;
-        }
-    };
-
-    let mut identities: Vec<GpuIdentity> = match backend.enumerate_devices() {
-        Ok(devs) => devs,
-        Err(err) => {
-            warn!(error = %err, "HIP device enumeration failed");
-            return None;
-        }
-    };
-
-    identities.sort_by_key(|g| g.pci_bdf);
-    if let Some(pci) = assigned_pci {
-        identities.retain(|g| g.pci_bdf.to_string() == pci);
-    }
-    if identities.is_empty() {
-        debug!("no matching HIP GPUs assigned to this worker");
+    if targets.is_empty() {
+        debug!("no matching GPUs + verified .prlkb bundles available; running control-plane mode");
         return None;
     }
 
@@ -154,7 +282,7 @@ where
 
     let proof_worker = match ProofWorker::spawn(
         ProofWorkerConfig {
-            gpu_count: identities.len(),
+            gpu_count: targets.len(),
             send_stales: cfg.send_stales,
             ..ProofWorkerConfig::default()
         },
@@ -193,14 +321,15 @@ where
     let session_salt = NoncePartition::resolve_session_salt();
     let shared_challenge_rx = Arc::new(Mutex::new(challenge_rx));
 
-    let pci_list: Vec<String> = identities.iter().map(|g| g.pci_bdf.to_string()).collect();
+    let pci_list: Vec<String> = targets
+        .iter()
+        .map(|t| t.identity.pci_bdf.to_string())
+        .collect();
     let fleet = Arc::new(Mutex::new(FleetHealthTracker::new(pci_list)));
 
-    let mut threads = Vec::with_capacity(identities.len());
+    let mut threads = Vec::with_capacity(targets.len());
 
-    for (gpu_idx, id) in identities.into_iter().enumerate() {
-        let backend = Arc::clone(&backend);
-        let bundle = Arc::clone(&bundle);
+    for (gpu_idx, target) in targets.into_iter().enumerate() {
         let snapshot = Arc::clone(&snapshot);
         let pause_table = Arc::clone(&pause_table);
         let abort_fanout = Arc::clone(&abort_fanout);
@@ -225,9 +354,9 @@ where
                 }
                 run_single_gpu_loop(
                     gpu_idx as u32,
-                    id,
-                    backend,
-                    bundle,
+                    target.identity,
+                    target.backend,
+                    target.bundle,
                     session_salt,
                     snapshot,
                     pause_table,
@@ -260,7 +389,7 @@ where
 fn run_single_gpu_loop<F>(
     gpu_idx: u32,
     identity: GpuIdentity,
-    backend: Arc<HipBackend>,
+    backend: Arc<dyn ComputeBackend>,
     bundle: Arc<VerifiedBundle>,
     session_salt: u8,
     snapshot: Arc<ArcSwap<RigRuntimeSnapshot>>,
@@ -345,6 +474,7 @@ fn run_single_gpu_loop<F>(
                 gpu = gpu_idx,
                 pci = %identity.pci_bdf,
                 lane = %report.artifact_id,
+                gemm_symbol = %lane.gemm_symbol(),
                 "GPU passed mandatory 3-tier startup self-test"
             );
         }
@@ -437,6 +567,7 @@ fn run_single_gpu_loop<F>(
                         .map(|j| j.job_generation != job.job_generation)
                         .unwrap_or(true);
                     if is_new {
+                        let _ = dev.reset_l2_persistence(active_stream);
                         if let Some(old) = active_gpu_job.take() {
                             old.free_all(dev.as_ref());
                         }
@@ -449,6 +580,24 @@ fn run_single_gpu_loop<F>(
                             job.params,
                         ) {
                             Ok(prep) => {
+                                let geom = PearlGeometry {
+                                    m: job.params.m,
+                                    n: job.params.n,
+                                    k: job.params.k,
+                                    rank: job.params.rank,
+                                    tile_h: job.params.rows_pattern,
+                                    tile_w: job.params.cols_pattern,
+                                };
+                                let tile_cfg = lane.default_tile_config(&geom);
+                                let persist_bytes = tile_cfg.a_band_bytes.min(prep.a_buf.bytes);
+                                if persist_bytes > 0 {
+                                    let _ = dev.configure_l2_persistence(
+                                        active_stream,
+                                        prep.a_buf.ptr,
+                                        persist_bytes,
+                                        0.75,
+                                    );
+                                }
                                 let frame = Arc::new(FrozenNonceFrame {
                                     job_generation: job.job_generation,
                                     job_id: job.job_id.clone(),
@@ -476,6 +625,7 @@ fn run_single_gpu_loop<F>(
                     }
                 }
                 None => {
+                    let _ = dev.reset_l2_persistence(active_stream);
                     if let Some(old) = active_gpu_job.take() {
                         old.free_all(dev.as_ref());
                     }
@@ -568,6 +718,7 @@ fn run_single_gpu_loop<F>(
     }
 
     abort_fanout.unregister_gpu(gpu_idx);
+    let _ = dev.reset_l2_persistence(active_stream);
     if let Some(old) = active_gpu_job.take() {
         old.free_all(dev.as_ref());
     }

@@ -44,7 +44,7 @@ pub enum Adl2Error {
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use std::ffi::{c_char, c_int, c_void};
+    use std::ffi::{c_int, c_void};
     use libloading::Library;
 
     type FnAdl2MainControlCreate =

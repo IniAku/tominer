@@ -722,10 +722,13 @@ impl Drop for CudaDevice {
             let _ = (self.api.cu_ctx_set_current)(self.ctx);
             let _ = (self.api.cu_ctx_synchronize)();
         }
-        if let Ok(mut mods) = self.loaded_modules.lock() {
-            for m in mods.drain(..) {
-                let _ = self.unload_module(m);
-            }
+        let mods: Vec<ModuleHandle> = self
+            .loaded_modules
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        for m in mods {
+            let _ = self.unload_module(m);
         }
         // SAFETY: Matches `cuDevicePrimaryCtxRetain` called in `CudaDevice::new`.
         unsafe {
@@ -1032,6 +1035,9 @@ impl GpuDevice for CudaDevice {
             return Ok(());
         }
         self.make_current()?;
+        if let Ok(mut g) = self.loaded_modules.lock() {
+            g.retain(|&m| m != module);
+        }
         // SAFETY: `module` is a valid `CUmodule` handle loaded on `self.ctx`.
         cu_check(
             unsafe { (self.api.cu_module_unload)(module.0 as usize as CUmodule) },

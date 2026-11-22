@@ -2,14 +2,19 @@
 //! with Linux `SO_PEERCRED` peer credential extraction.
 
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use tominer_core::types::PciBusId;
 
 use crate::oc::rollback::GpuBaselineSnapshot;
+#[cfg(unix)]
 use crate::oc::{DevicePin, GpuOcSpec, OcApplyResult, OcBackend, OcError};
+#[cfg(not(unix))]
+use crate::oc::{DevicePin, GpuOcSpec, OcApplyResult};
 
 /// Protocol version spoken between `tominer` and `tominer-oc-helper`.
 pub const HELPER_IPC_PROTOCOL_VERSION: u32 = 1;

@@ -8,6 +8,7 @@ mod hotkeys;
 mod hwmon_wiring;
 mod init_config;
 mod list_devices;
+mod self_test;
 mod supervisor;
 mod tips;
 mod tune;
@@ -48,6 +49,7 @@ fn run() -> i32 {
         return match subcmd {
             Commands::InitConfig(args) => init_config::run_init_config(&args),
             Commands::Tune(args) => tune::run_tune(&args),
+            Commands::SelfTest(args) => self_test::run_self_test(&args),
         };
     }
 

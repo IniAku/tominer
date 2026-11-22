@@ -468,21 +468,128 @@ pub fn spawn_worker_process(spec: &WorkerSpawnSpec) -> io::Result<SpawnedWorker>
 
 #[cfg(windows)]
 mod windows_job {
+    use std::ffi::c_void;
     use std::io;
-    use std::os::windows::io::RawHandle;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    use std::process::Child;
+    use std::ptr;
 
     /// Win32 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` flag (`0x2000`).
     pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    const _: () = assert!(size_of::<JobObjectBasicLimitInformation>() == 64);
+    const _: () = assert!(size_of::<JobObjectExtendedLimitInformation>() == 144);
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> RawHandle;
+        fn SetInformationJobObject(
+            h_job: RawHandle,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: RawHandle, h_process: RawHandle) -> i32;
+        fn CloseHandle(h_object: RawHandle) -> i32;
+    }
 
     /// Guard owning a Windows anonymous Job Object configured with `KILL_ON_JOB_CLOSE`.
     pub struct JobObjectGuard {
-        _handle: Option<RawHandle>,
+        handle: RawHandle,
     }
+
+    // SAFETY: `JobObjectGuard` owns a kernel handle closed exclusively in `Drop`.
+    unsafe impl Send for JobObjectGuard {}
 
     impl JobObjectGuard {
         pub fn create_kill_on_close() -> io::Result<Self> {
-            let _ = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            Ok(Self { _handle: None })
+            // SAFETY: Creates an unnamed private Win32 Job Object with default security attributes.
+            let handle = unsafe { CreateJobObjectW(ptr::null_mut(), ptr::null()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+
+            // SAFETY: Zeroed `JobObjectExtendedLimitInformation` with exact Win64 SDK size (`144 B`)
+            // and `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` set.
+            let mut info: JobObjectExtendedLimitInformation = unsafe { zeroed() };
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+            // SAFETY: `handle` is a valid Job Object handle and `info` is validly initialized.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast(),
+                    size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                // SAFETY: Close valid job handle on configuration failure.
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Err(err);
+            }
+
+            Ok(Self { handle })
+        }
+
+        pub fn assign_child(&self, child: &Child) -> io::Result<()> {
+            // SAFETY: `self.handle` is a valid Job Object handle and `child.as_raw_handle()` is
+            // a live process handle owned by `child`.
+            let ok = unsafe { AssignProcessToJobObject(self.handle, child.as_raw_handle()) };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for JobObjectGuard {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                // SAFETY: `self.handle` is uniquely owned by `JobObjectGuard` and closed once here.
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+                self.handle = ptr::null_mut();
+            }
         }
     }
 }
@@ -513,7 +620,12 @@ pub fn spawn_worker_process(spec: &WorkerSpawnSpec) -> io::Result<SpawnedWorker>
     if let Some(ref pci) = spec.assigned_pci {
         cmd.env(ENV_INTERNAL_ISOLATE_GPU, pci);
     }
-    let child = cmd.spawn()?;
+    let mut child = cmd.spawn()?;
+    if let Err(err) = job.assign_child(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err);
+    }
     Ok(SpawnedWorker {
         child,
         _job: job,

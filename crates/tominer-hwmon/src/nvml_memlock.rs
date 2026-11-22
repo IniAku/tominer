@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+#[cfg(target_os = "linux")]
 use std::fs;
 
 use serde::{Deserialize, Serialize};

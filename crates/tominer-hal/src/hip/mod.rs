@@ -497,10 +497,13 @@ impl Drop for HipDevice {
             let _ = (self.api.hip_set_device)(self.ordinal);
             let _ = (self.api.hip_device_synchronize)();
         }
-        if let Ok(mut mods) = self.loaded_modules.lock() {
-            for m in mods.drain(..) {
-                let _ = self.unload_module(m);
-            }
+        let mods: Vec<ModuleHandle> = self
+            .loaded_modules
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        for m in mods {
+            let _ = self.unload_module(m);
         }
     }
 }
@@ -821,6 +824,9 @@ impl GpuDevice for HipDevice {
             return Ok(());
         }
         self.make_current()?;
+        if let Ok(mut g) = self.loaded_modules.lock() {
+            g.retain(|&m| m != module);
+        }
         // SAFETY: `module` is a valid `hipModule_t` returned by `hipModuleLoadData`.
         hip_check(
             unsafe { (self.api.hip_module_unload)(module.0 as usize as HipModule) },

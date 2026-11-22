@@ -32,10 +32,7 @@ use tominer_core::types::{
     GpuLifecycleState, GpuRuntimeSnapshot, GpuSensors, PauseReason, PciBusId, PoolRuntimeSnapshot,
     RigRuntimeSnapshot, RuntimeStage, WorkerDeviceDescriptor,
 };
-use tominer_hal::hip::HipBackend;
-use tominer_hal::{
-    ComputeBackend, GpuDevice, GpuIdentity, QuarantineConfig, StreamPriority, VerifiedBundle,
-};
+use tominer_hal::{GpuDevice, GpuIdentity, QuarantineConfig, StreamPriority, VerifiedBundle};
 use tominer_hwmon::{RigSensorSnapshot, CONTROL_TICK_SECS, SAMPLER_POLL_INTERVAL};
 use tominer_pearl::{
     compute_header_hash, encode_plain_proof_wire, launch_gemm_slice_and_collect_hits,
@@ -49,13 +46,16 @@ use tominer_stratum::{
 };
 
 use crate::cli::DaemonRuntimeOpts;
-use crate::gpu_runtime::{resolve_kernel_bundle_path, start_gpu_runtime};
+use crate::gpu_runtime::{discover_compute_targets, start_gpu_runtime};
 use crate::hotkeys;
 use crate::hwmon_wiring;
 use crate::list_devices::discover_devices;
 use crate::supervisor::{
-    next_ipc_seq, now_unix_ms, now_unix_secs, FaultReportFile, ENV_INTERNAL_FAULT_REPORT_PATH,
-    ENV_INTERNAL_IPC_FD, ENV_INTERNAL_RECONFIG_COUNT, ENV_INTERNAL_RECONFIG_LAST_AGO,
+    now_unix_ms, now_unix_secs, ENV_INTERNAL_RECONFIG_COUNT, ENV_INTERNAL_RECONFIG_LAST_AGO,
+};
+#[cfg(unix)]
+use crate::supervisor::{
+    next_ipc_seq, FaultReportFile, ENV_INTERNAL_FAULT_REPORT_PATH, ENV_INTERNAL_IPC_FD,
 };
 use crate::tips;
 
@@ -161,10 +161,10 @@ pub fn run_worker(cfg: ResolvedConfig, daemon_opts: DaemonRuntimeOpts) -> i32 {
                 tracing::error!("worker failed to send WorkerReady: {err}");
                 return EXIT_ERROR;
             }
-            run_shared_worker_async(cfg, daemon_opts, handshake, ipc_stream).await
+            run_shared_worker_core(cfg, daemon_opts, handshake, Some(ipc_stream)).await
         }
         #[cfg(not(unix))]
-        run_worker_async_no_ipc(cfg, daemon_opts, handshake).await
+        run_shared_worker_core(cfg, daemon_opts, handshake).await
     })
 }
 
@@ -264,6 +264,7 @@ fn send_ipc_locked(ipc_write: &Mutex<UnixStream>, body: WorkerToSupervisor) {
     }
 }
 
+#[cfg(unix)]
 fn apply_pause_mask_bits(mask_store: &PauseMask, bits: u8) {
     for (bit, reason) in [
         (BIT_THERMAL, PauseReason::Thermal),
@@ -278,6 +279,7 @@ fn apply_pause_mask_bits(mask_store: &PauseMask, bits: u8) {
     }
 }
 
+#[cfg(unix)]
 fn write_fault_report_file(pci: &str, driver_code: i64, stage: &str, detail: &str) {
     if let Ok(path) = std::env::var(ENV_INTERNAL_FAULT_REPORT_PATH) {
         let now_secs = std::time::SystemTime::now()
@@ -333,52 +335,29 @@ async fn run_isolated_worker_async(
         }
     };
 
-    // Probe optional GPU compute backend + `.prlkb` bundle for `assigned_pci`.
-    let bundle_opt = if cfg.disable_gpu_amd {
-        None
-    } else if let Some(bundle_path) = resolve_kernel_bundle_path(daemon_opts.kernel_bundle.as_deref())
-    {
-        match VerifiedBundle::from_file(&bundle_path) {
-            Ok(b) => Some(Arc::new(b)),
-            Err(err) => {
-                tracing::error!(path = %bundle_path.display(), error = %err, "failed to verify .prlkb bundle");
+    // Probe optional GPU compute backend (NVIDIA CUDA or AMD HIP) + `.prlkb` bundle for `assigned_pci`.
+    let gpu_target: Option<(Arc<dyn tominer_hal::ComputeBackend>, GpuIdentity, Arc<VerifiedBundle>)> =
+        match discover_compute_targets(
+            cfg.disable_gpu_amd,
+            cfg.disable_gpu_nvidia,
+            daemon_opts.kernel_bundle.as_deref(),
+            Some(&assigned_pci),
+        ) {
+            Ok(mut list) => list
+                .drain(..)
+                .next()
+                .map(|t| (t.backend, t.identity, t.bundle)),
+            Err(_) => {
                 send_ipc_locked(
                     &ipc_write,
                     WorkerToSupervisor::GpuStateChanged {
                         pci_bus_id: assigned_pci,
                         state: GpuLifecycleState::Retired,
-                        error: Some(format!("kernel bundle verification failed: {err}")),
+                        error: Some("kernel bundle verification failed".to_string()),
                     },
                 );
                 return EXIT_ALL_GPUS_RETIRED;
             }
-        }
-    } else {
-        None
-    };
-
-    let hip_target: Option<(Arc<HipBackend>, GpuIdentity, Arc<VerifiedBundle>)> =
-        if let Some(bundle) = bundle_opt {
-            match HipBackend::load() {
-                Ok(backend) => match backend.enumerate_devices() {
-                    Ok(mut devs) => {
-                        devs.sort_by_key(|g| g.pci_bdf);
-                        devs.into_iter()
-                            .find(|g| g.pci_bdf.to_string() == assigned_pci)
-                            .map(|id| (Arc::new(backend), id, bundle))
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "HIP enumeration failed in isolated worker");
-                        None
-                    }
-                },
-                Err(err) => {
-                    tracing::debug!(error = %err, "HIP runtime unavailable in isolated worker");
-                    None
-                }
-            }
-        } else {
-            None
         };
 
     #[derive(Clone)]
@@ -402,7 +381,7 @@ async fn run_isolated_worker_async(
     let mut gpu_thread: Option<std::thread::JoinHandle<()>> = None;
     let mut proof_worker: Option<ProofWorker> = None;
 
-    if let Some((backend, identity, bundle)) = hip_target {
+    if let Some((backend, identity, bundle)) = gpu_target {
         let dev: Box<dyn GpuDevice> = match backend.open_device(&identity) {
             Ok(d) => d,
             Err(err) => {
@@ -1174,12 +1153,11 @@ async fn run_isolated_worker_async(
     exit_code
 }
 
-#[cfg(unix)]
-async fn run_shared_worker_async(
+async fn run_shared_worker_core(
     cfg: ResolvedConfig,
     daemon_opts: DaemonRuntimeOpts,
     handshake: HandshakeInfo,
-    ipc_stream: UnixStream,
+    #[cfg(unix)] ipc_stream: Option<UnixStream>,
 ) -> i32 {
     let (exit_tx, mut exit_rx) = oneshot::channel::<i32>();
     let exit_tx = Arc::new(std::sync::Mutex::new(Some(exit_tx)));
@@ -1371,52 +1349,58 @@ async fn run_shared_worker_async(
     };
 
     // Spawn blocking IPC reader thread to respond to supervisor commands (`RequestShutdown`, `Ping`).
-    let trigger_from_ipc = trigger_exit.clone();
-    let pause_table_ipc = Arc::clone(&pause_table);
-    let _ = ipc_stream.set_read_timeout(Some(Duration::from_millis(200)));
-    let ipc_for_drain = ipc_stream.try_clone().ok();
-    std::thread::spawn(move || {
-        let mut stream = ipc_stream;
-        loop {
-            match read_frame::<_, SupervisorToWorker>(&mut stream) {
-                Ok((_, env)) => match env.body {
-                    SupervisorToWorker::RequestShutdown { .. } => {
+    #[cfg(unix)]
+    let ipc_for_drain = if let Some(ipc_stream) = ipc_stream {
+        let trigger_from_ipc = trigger_exit.clone();
+        let pause_table_ipc = Arc::clone(&pause_table);
+        let _ = ipc_stream.set_read_timeout(Some(Duration::from_millis(200)));
+        let drain_clone = ipc_stream.try_clone().ok();
+        std::thread::spawn(move || {
+            let mut stream = ipc_stream;
+            loop {
+                match read_frame::<_, SupervisorToWorker>(&mut stream) {
+                    Ok((_, env)) => match env.body {
+                        SupervisorToWorker::RequestShutdown { .. } => {
+                            trigger_from_ipc(EXIT_OK);
+                            break;
+                        }
+                        SupervisorToWorker::Ping { nonce } => {
+                            let pong = IpcEnvelope {
+                                seq: next_ipc_seq(),
+                                sent_at_ms: now_unix_ms(),
+                                body: WorkerToSupervisor::Pong { nonce },
+                            };
+                            let _ = write_frame(&mut stream, &pong, 0);
+                        }
+                        SupervisorToWorker::SetPauseMask { pci_bus_id, mask } => {
+                            if let Ok(pci) = PciBusId::parse(&pci_bus_id) {
+                                if let Some(m) = pause_table_ipc.get_by_pci(&pci) {
+                                    apply_pause_mask_bits(m, mask);
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    Err(tominer_core::ipc::IpcError::Io(ref ioe))
+                        if matches!(
+                            ioe.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => {
+                        // Supervisor closed IPC channel -> terminate cleanly.
                         trigger_from_ipc(EXIT_OK);
                         break;
                     }
-                    SupervisorToWorker::Ping { nonce } => {
-                        let pong = IpcEnvelope {
-                            seq: next_ipc_seq(),
-                            sent_at_ms: now_unix_ms(),
-                            body: WorkerToSupervisor::Pong { nonce },
-                        };
-                        let _ = write_frame(&mut stream, &pong, 0);
-                    }
-                    SupervisorToWorker::SetPauseMask { pci_bus_id, mask } => {
-                        if let Ok(pci) = PciBusId::parse(&pci_bus_id) {
-                            if let Some(m) = pause_table_ipc.get_by_pci(&pci) {
-                                apply_pause_mask_bits(m, mask);
-                            }
-                        }
-                    }
-                    _ => {}
-                },
-                Err(tominer_core::ipc::IpcError::Io(ref ioe))
-                    if matches!(
-                        ioe.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    continue;
-                }
-                Err(_) => {
-                    // Supervisor closed IPC channel -> terminate cleanly.
-                    trigger_from_ipc(EXIT_OK);
-                    break;
                 }
             }
-        }
-    });
+        });
+        drain_clone
+    } else {
+        None
+    };
 
     let mut hotkeys_guard = hotkeys::spawn_tty_hotkeys(pool_handle.clone(), cfg.pools.len());
     let mut tips_engine = tips::TipsEngine::from_resolved(&cfg);
@@ -1505,6 +1489,7 @@ async fn run_shared_worker_async(
         let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
     }
 
+    #[cfg(unix)]
     if let Some(mut stream) = ipc_for_drain {
         let env = IpcEnvelope {
             seq: next_ipc_seq(),
@@ -1518,16 +1503,6 @@ async fn run_shared_worker_async(
     }
 
     exit_code
-}
-
-#[cfg(not(unix))]
-async fn run_worker_async_no_ipc(
-    _cfg: ResolvedConfig,
-    _daemon_opts: DaemonRuntimeOpts,
-    _handshake: HandshakeInfo,
-) -> i32 {
-    let _ = tokio::signal::ctrl_c().await;
-    EXIT_OK
 }
 
 #[cfg(feature = "test-harness")]

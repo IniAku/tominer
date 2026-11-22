@@ -42,6 +42,37 @@ pub enum Commands {
 
     /// Run isolated single-GPU efficiency tuning sweep (scheduled for Milestone M3).
     Tune(TuneArgs),
+
+    /// Run hardware detection, NVML/hwmon telemetry read, 3-tier self-test, and optional bounded VRAM/challenge checks.
+    SelfTest(SelfTestArgs),
+}
+
+/// Arguments for `tominer self-test`.
+#[derive(Debug, Clone, Args)]
+pub struct SelfTestArgs {
+    /// Explicit path to a SHA-256-verified `.prlkb` kernel bundle (default: auto-discover).
+    #[arg(long, value_name = "PATH")]
+    pub kernel_bundle: Option<PathBuf>,
+
+    /// Exclude AMD GPUs.
+    #[arg(long)]
+    pub disable_gpu_amd: bool,
+
+    /// Exclude NVIDIA GPUs.
+    #[arg(long)]
+    pub disable_gpu_nvidia: bool,
+
+    /// Run a bounded 4-pass `vram_check` quarantine probe over N MiB (`0` skips).
+    #[arg(long, default_value_t = 0, value_name = "MIB")]
+    pub vram_check_mib: u64,
+
+    /// Execute a GPU `pearl.challenge` (`difficulty = 16`) solve + CPU `blake3` verify.
+    #[arg(long)]
+    pub challenge: bool,
+
+    /// Emit machine-readable JSON summary to stdout.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Arguments for `tominer init-config`.
