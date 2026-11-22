@@ -34,6 +34,9 @@ pub fn discover_devices(disable_amd: bool, disable_nvidia: bool) -> Vec<DeviceDe
             #[cfg(target_os = "windows")]
             let nvml_available =
                 !disable_nvidia && tominer_hwmon::nvml::NvmlBackend::try_open().is_some();
+            #[cfg(target_os = "windows")]
+            let adl2_available = !disable_amd
+                && matches!(tominer_hwmon::adl2::Adl2Backend::try_open(), Ok(Some(_)));
 
             return inv
                 .gpus
@@ -46,7 +49,7 @@ pub fn discover_devices(disable_amd: bool, disable_nvidia: bool) -> Vec<DeviceDe
                     #[cfg(target_os = "windows")]
                     let telem = match g.identity.vendor {
                         Vendor::Nvidia => nvml_available,
-                        Vendor::Amd => false,
+                        Vendor::Amd => adl2_available,
                     };
                     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
                     let telem = false;

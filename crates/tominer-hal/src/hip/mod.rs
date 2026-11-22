@@ -283,6 +283,11 @@ impl ComputeBackend for HipBackend {
                 } else {
                     prop_l2_bytes
                 };
+                // On Windows (where KFD sysfs is absent), `hipDeviceProp_t::multiProcessorCount`
+                // reports WGP (Workgroup Processor) count in WGP mode for RDNA2/3/4 (`gfx10xx`–
+                // `gfx12xx`), where each WGP contains 2 logical CUs. Multiply by 2 to match Linux
+                // KFD logical CU count.
+                let cu_count = normalize_hip_cu_count(arch, cu_count);
                 devices.push(GpuIdentity {
                     vendor: Vendor::Amd,
                     backend_ordinal: ordinal as u32,
@@ -1368,9 +1373,82 @@ impl CompiledLane for HipLane {
     }
 }
 
+/// Normalizes `hipDeviceProp_t::multiProcessorCount` to logical CU count when KFD sysfs is
+/// unavailable (Windows Adrenalin HIP). On RDNA2/3/4 (`gfx10xx`–`gfx12xx`), HIP reports
+/// Workgroup Processor (WGP) count in WGP mode (2 logical CUs per WGP).
+fn normalize_hip_cu_count(arch: GpuArch, raw_mp_count: u32) -> u32 {
+    match arch {
+        GpuArch::AmdGfx { major: 10..=12, .. } => raw_mp_count.saturating_mul(2),
+        _ => raw_mp_count,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_hip_cu_count_scales_rdna_wgp_mode() {
+        // RDNA2 (RX 6700 XT gfx1031): 20 WGPs -> 40 logical CUs
+        assert_eq!(
+            normalize_hip_cu_count(
+                GpuArch::AmdGfx {
+                    major: 10,
+                    minor: 3,
+                    stepping: 1
+                },
+                20
+            ),
+            40
+        );
+        // RDNA3 (gfx1100): 48 WGPs -> 96 logical CUs
+        assert_eq!(
+            normalize_hip_cu_count(
+                GpuArch::AmdGfx {
+                    major: 11,
+                    minor: 0,
+                    stepping: 0
+                },
+                48
+            ),
+            96
+        );
+        // RDNA4 (gfx1201): 32 WGPs -> 64 logical CUs
+        assert_eq!(
+            normalize_hip_cu_count(
+                GpuArch::AmdGfx {
+                    major: 12,
+                    minor: 0,
+                    stepping: 1
+                },
+                32
+            ),
+            64
+        );
+        // Pre-RDNA / CDNA (gfx90a) and unknown arch remain unchanged
+        assert_eq!(
+            normalize_hip_cu_count(
+                GpuArch::AmdGfx {
+                    major: 9,
+                    minor: 0,
+                    stepping: 10
+                },
+                104
+            ),
+            104
+        );
+        assert_eq!(
+            normalize_hip_cu_count(
+                GpuArch::AmdGfx {
+                    major: 0,
+                    minor: 0,
+                    stepping: 0
+                },
+                20
+            ),
+            20
+        );
+    }
 
     #[test]
     fn query_hip_device_props_matches_live_amd_gpu() {

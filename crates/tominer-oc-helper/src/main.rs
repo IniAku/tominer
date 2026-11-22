@@ -1,16 +1,19 @@
 //! CLI entrypoint for the `tominer-oc-helper` privileged OC helper daemon.
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-#[cfg(unix)]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
 use tominer_hwmon::{InProcessOcBackend, InProcessOcConfig, MockOcBackend, OcBackend};
 use tominer_oc_helper::server::OcHelperServer;
-use tominer_oc_helper::{OcHelperConfig, DEFAULT_SOCKET_PATH};
+use tominer_oc_helper::OcHelperConfig;
+
+#[cfg(windows)]
+const DEFAULT_CLI_SOCKET: &str = tominer_hwmon::oc::helper_ipc::DEFAULT_WINDOWS_PIPE_NAME;
+#[cfg(not(windows))]
+const DEFAULT_CLI_SOCKET: &str = tominer_oc_helper::DEFAULT_SOCKET_PATH;
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -22,7 +25,7 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 )]
 struct Cli {
     /// Unix domain socket path to bind (or Named Pipe path on Windows).
-    #[arg(long, default_value = DEFAULT_SOCKET_PATH)]
+    #[arg(long, default_value = DEFAULT_CLI_SOCKET)]
     socket: PathBuf,
 
     /// Allowed peer effective UID (repeatable; defaults to current effective UID when no UID/GID is given).
@@ -62,43 +65,55 @@ fn install_signal_handlers() {
     }
 }
 
+#[cfg(windows)]
+unsafe extern "system" fn handle_console_ctrl(_ctrl_type: u32) -> i32 {
+    SHUTDOWN.store(true, Ordering::Release);
+    1
+}
+
+#[cfg(windows)]
+fn install_signal_handlers() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+
+    // SAFETY: `handle_console_ctrl` is an `extern "system"` callback that only performs an
+    // atomic store to `SHUTDOWN` and returns `TRUE (1)`.
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(handle_console_ctrl), 1);
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
 
-    #[cfg(windows)]
-    {
-        let _ = cli;
-        let _ = &SHUTDOWN;
-        eprintln!("tominer-oc-helper: Windows Named Pipe IPC is not yet implemented.");
-        std::process::exit(1);
-    }
+    install_signal_handlers();
 
-    #[cfg(unix)]
-    {
-        install_signal_handlers();
+    let backend: Arc<dyn OcBackend> = if cli.mock {
+        Arc::new(MockOcBackend::default())
+    } else {
+        Arc::new(InProcessOcBackend::open(InProcessOcConfig::default()))
+    };
 
-        let backend: Arc<dyn OcBackend> = if cli.mock {
-            Arc::new(MockOcBackend::default())
-        } else {
-            Arc::new(InProcessOcBackend::open(InProcessOcConfig::default()))
-        };
+    let config = OcHelperConfig {
+        socket_path: cli.socket,
+        allow_uids: cli.allow_uid,
+        allow_gids: cli.allow_gid,
+        lease_duration: Duration::from_secs(cli.lease_secs.max(1)),
+        state_dir: None,
+    };
 
-        let config = OcHelperConfig {
-            socket_path: cli.socket,
-            allow_uids: cli.allow_uid,
-            allow_gids: cli.allow_gid,
-            lease_duration: Duration::from_secs(cli.lease_secs.max(1)),
-            state_dir: None,
-        };
+    let server = match OcHelperServer::bind(config, backend) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("tominer-oc-helper failed to start: {e}");
+            std::process::exit(1);
+        }
+    };
 
-        let server = match OcHelperServer::bind(config, backend) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("tominer-oc-helper failed to start: {e}");
-                std::process::exit(1);
-            }
-        };
-
-        server.run_until(&SHUTDOWN);
-    }
+    server.run_until(&SHUTDOWN);
 }

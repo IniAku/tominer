@@ -1,19 +1,21 @@
-//! Length-prefixed JSON IPC protocol over Unix domain socket (`tominer` <-> `tominer-oc-helper`)
+//! Length-prefixed JSON IPC protocol over Unix domain socket (Linux/Unix) or Named Pipe
+//! (`\\.\pipe\tominer-oc-helper`, Windows) between `tominer` and `tominer-oc-helper`,
 //! with Linux `SO_PEERCRED` peer credential extraction.
 
 use std::io::{self, Read, Write};
-#[cfg(unix)]
-use std::path::{Path, PathBuf};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+use std::path::PathBuf;
+use std::path::Path;
+#[cfg(any(unix, windows))]
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use tominer_core::types::PciBusId;
 
 use crate::oc::rollback::GpuBaselineSnapshot;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::oc::{DevicePin, GpuOcSpec, OcApplyResult, OcBackend, OcError};
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 use crate::oc::{DevicePin, GpuOcSpec, OcApplyResult};
 
 /// Protocol version spoken between `tominer` and `tominer-oc-helper`.
@@ -24,6 +26,24 @@ pub const MAX_HELPER_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Default lease heartbeat interval (`15 s`) for dead-man baseline rollback.
 pub const HELPER_LEASE_SECS: u64 = 15;
+
+/// Default Windows Named Pipe path for `tominer-oc-helper`.
+pub const DEFAULT_WINDOWS_PIPE_NAME: &str = r"\\.\pipe\tominer-oc-helper";
+
+/// Normalizes a configured helper endpoint path to a Windows Named Pipe path.
+///
+/// Paths already beginning with `\\.\pipe\` (case-insensitive) are preserved verbatim;
+/// empty paths or Unix-style paths (such as `/run/tominer-oc-helper/oc.sock`) map to
+/// [`DEFAULT_WINDOWS_PIPE_NAME`].
+pub fn normalize_windows_pipe_name(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case(r"\\.\pipe\") {
+        trimmed.to_string()
+    } else {
+        DEFAULT_WINDOWS_PIPE_NAME.to_string()
+    }
+}
 
 /// Client-to-helper IPC request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,20 +174,73 @@ pub fn read_helper_frame<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) 
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
 }
 
-/// Synchronous Unix-socket client speaking to `tominer-oc-helper` and implementing [`OcBackend`].
 #[cfg(unix)]
-pub struct OcHelperClient {
-    socket_path: PathBuf,
-    stream: Mutex<std::os::unix::net::UnixStream>,
-}
+type HelperStream = std::os::unix::net::UnixStream;
+
+#[cfg(windows)]
+type HelperStream = std::fs::File;
 
 #[cfg(unix)]
+fn open_helper_stream(path: &Path) -> io::Result<(PathBuf, HelperStream)> {
+    let resolved = path.to_path_buf();
+    let stream = std::os::unix::net::UnixStream::connect(&resolved)?;
+    Ok((resolved, stream))
+}
+
+#[cfg(windows)]
+fn open_helper_stream(path: &Path) -> io::Result<(PathBuf, HelperStream)> {
+    const ERROR_PIPE_BUSY: i32 = 231;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
+    }
+
+    let pipe_name = normalize_windows_pipe_name(path);
+    let open = || {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe_name)
+    };
+
+    let stream = match open() {
+        Ok(f) => f,
+        Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+            let mut wide: Vec<u16> = pipe_name.encode_utf16().collect();
+            wide.push(0);
+            let waited = unsafe {
+                // SAFETY: `wide` is a NUL-terminated UTF-16 pipe name; `WaitNamedPipeW` only reads it.
+                WaitNamedPipeW(wide.as_ptr(), 2_000)
+            };
+            if waited == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            open()?
+        }
+        Err(e) => return Err(e),
+    };
+    Ok((PathBuf::from(pipe_name), stream))
+}
+
+/// Synchronous IPC client speaking to `tominer-oc-helper` over Unix domain socket (Linux/Unix)
+/// or Windows Named Pipe (`\\.\pipe\tominer-oc-helper`) and implementing [`OcBackend`].
+#[cfg(any(unix, windows))]
+pub struct OcHelperClient {
+    socket_path: PathBuf,
+    stream: Mutex<HelperStream>,
+}
+
+#[cfg(any(unix, windows))]
 impl OcHelperClient {
-    /// Connects to `socket_path` and completes the protocol v1 `Handshake`.
+    /// Connects to `socket_path` (or Named Pipe on Windows) and completes the protocol v1 `Handshake`.
     pub fn connect(socket_path: impl AsRef<Path>, devices: Vec<DevicePin>) -> Result<Self, OcError> {
-        let path = socket_path.as_ref().to_path_buf();
-        let mut stream = std::os::unix::net::UnixStream::connect(&path)
-            .map_err(|e| OcError::Io(format!("connect helper '{}': {e}", path.display())))?;
+        let (path, mut stream) = open_helper_stream(socket_path.as_ref()).map_err(|e| {
+            OcError::Io(format!(
+                "connect helper '{}': {e}",
+                socket_path.as_ref().display()
+            ))
+        })?;
 
         let req = OcHelperRequest::Handshake {
             protocol_version: HELPER_IPC_PROTOCOL_VERSION,
@@ -255,7 +328,7 @@ impl OcHelperClient {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl OcBackend for OcHelperClient {
     fn query_device_pin(&self, pci: &PciBusId) -> Result<DevicePin, OcError> {
         let (baseline, _) = self.query_snapshot(pci)?;
@@ -340,10 +413,34 @@ impl OcBackend for OcHelperClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::oc::OcApplyStatus;
+    #[cfg(unix)]
     use std::os::unix::net::UnixListener;
+    #[cfg(unix)]
     use std::thread;
 
+    #[test]
+    fn windows_pipe_name_normalization() {
+        assert_eq!(
+            normalize_windows_pipe_name(Path::new(r"\\.\pipe\tominer-oc-helper")),
+            r"\\.\pipe\tominer-oc-helper"
+        );
+        assert_eq!(
+            normalize_windows_pipe_name(Path::new(r"\\.\PIPE\custom-oc")),
+            r"\\.\PIPE\custom-oc"
+        );
+        assert_eq!(
+            normalize_windows_pipe_name(Path::new("/run/tominer-oc-helper/oc.sock")),
+            DEFAULT_WINDOWS_PIPE_NAME
+        );
+        assert_eq!(
+            normalize_windows_pipe_name(Path::new("")),
+            DEFAULT_WINDOWS_PIPE_NAME
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn unix_socket_handshake_peercred_apply_and_rollback() {
         let dir = tempfile::tempdir().unwrap();

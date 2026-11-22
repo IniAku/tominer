@@ -189,8 +189,183 @@ pub fn verify_nvml_symbol_linux(
     Ok(bounds)
 }
 
-/// Non-Linux stub for symbol bounds verification.
-#[cfg(not(target_os = "linux"))]
+/// Parses `OptionalHeader.SizeOfImage` from an in-memory Windows PE DOS/NT header buffer.
+///
+/// Supports both PE32 (`0x010b`) and PE32+ (`0x020b`) images and returns `None` on malformed
+/// DOS/NT signatures, truncated buffers, or zero `SizeOfImage`.
+pub fn parse_pe_size_of_image(header_bytes: &[u8]) -> Option<usize> {
+    // DOS header is 64 bytes (`e_magic` at 0..2, `e_lfanew` at 60..64).
+    if header_bytes.len() < 64 || &header_bytes[0..2] != b"MZ" {
+        return None;
+    }
+    let e_lfanew = u32::from_le_bytes([
+        header_bytes[60],
+        header_bytes[61],
+        header_bytes[62],
+        header_bytes[63],
+    ]) as usize;
+    if e_lfanew < 64 {
+        return None;
+    }
+
+    // NT headers: 4-byte "PE\0\0" signature + 20-byte IMAGE_FILE_HEADER + OptionalHeader.
+    // `SizeOfImage` resides at offset 56..60 inside both PE32 and PE32+ OptionalHeaders.
+    let opt_off = e_lfanew.checked_add(24)?;
+    let size_of_image_end = opt_off.checked_add(60)?;
+    if size_of_image_end > header_bytes.len() {
+        return None;
+    }
+    if &header_bytes[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
+        return None;
+    }
+
+    let size_of_opt_header =
+        u16::from_le_bytes([header_bytes[e_lfanew + 20], header_bytes[e_lfanew + 21]]) as usize;
+    if size_of_opt_header < 60 {
+        return None;
+    }
+
+    let opt_magic = u16::from_le_bytes([header_bytes[opt_off], header_bytes[opt_off + 1]]);
+    if opt_magic != 0x010b && opt_magic != 0x020b {
+        return None;
+    }
+
+    let size_of_image = u32::from_le_bytes([
+        header_bytes[opt_off + 56],
+        header_bytes[opt_off + 57],
+        header_bytes[opt_off + 58],
+        header_bytes[opt_off + 59],
+    ]) as usize;
+    if size_of_image == 0 {
+        return None;
+    }
+    Some(size_of_image)
+}
+
+/// Validates a symbol address against a module's PE header `SizeOfImage` and expected DLL name.
+pub fn verify_pe_symbol_bounds(
+    module_base: usize,
+    header_bytes: &[u8],
+    lib_path: String,
+    expected_lib_substr: &str,
+    fn_addr: usize,
+) -> Result<NvmlLibraryBounds, MemLockError> {
+    if fn_addr == 0 || module_base == 0 {
+        return Err(MemLockError::DladdrFailed);
+    }
+    if !lib_path
+        .to_ascii_lowercase()
+        .contains(&expected_lib_substr.to_ascii_lowercase())
+    {
+        return Err(MemLockError::FunctionOutsideLibrary {
+            addr: fn_addr,
+            lib: lib_path,
+        });
+    }
+    let Some(size_of_image) = parse_pe_size_of_image(header_bytes) else {
+        return Err(MemLockError::FunctionOutsideLibrary {
+            addr: fn_addr,
+            lib: lib_path,
+        });
+    };
+    let end = module_base.saturating_add(size_of_image);
+    let bounds = NvmlLibraryBounds {
+        lib_path,
+        exec_ranges: vec![(module_base, end)],
+    };
+    verify_fn_in_library_bounds(fn_addr, &bounds)?;
+    Ok(bounds)
+}
+
+/// Verifies on Windows via `GetModuleHandleExW(FROM_ADDRESS | UNCHANGED_REFCOUNT)` +
+/// `GetModuleFileNameW` + PE `SizeOfImage` bounds that `fn_addr` resides inside the expected
+/// `nvml.dll` module image.
+#[cfg(target_os = "windows")]
+pub fn verify_nvml_symbol_windows(
+    fn_addr: usize,
+    expected_lib_substr: &str,
+) -> Result<NvmlLibraryBounds, MemLockError> {
+    const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+    const PE_HEADER_PAGE_BYTES: usize = 4096;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleExW(
+            dw_flags: u32,
+            lp_module_name: *const u16,
+            ph_module: *mut *mut std::ffi::c_void,
+        ) -> i32;
+        fn GetModuleFileNameW(
+            h_module: *mut std::ffi::c_void,
+            lp_filename: *mut u16,
+            n_size: u32,
+        ) -> u32;
+    }
+
+    if fn_addr == 0 {
+        return Err(MemLockError::DladdrFailed);
+    }
+
+    let mut hmodule: *mut std::ffi::c_void = std::ptr::null_mut();
+    let ok = unsafe {
+        // SAFETY: `FROM_ADDRESS | UNCHANGED_REFCOUNT` instructs `GetModuleHandleExW` to treat
+        // `fn_addr` as a code/data address without incrementing module refcount; `hmodule` is
+        // writable stack storage.
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            fn_addr as *const u16,
+            &mut hmodule,
+        )
+    };
+    if ok == 0 || hmodule.is_null() {
+        return Err(MemLockError::DladdrFailed);
+    }
+
+    let mut path_buf = [0u16; 1024];
+    let path_len = unsafe {
+        // SAFETY: `hmodule` is a valid loaded module handle returned by `GetModuleHandleExW`,
+        // and `path_buf` has capacity `path_buf.len()` UTF-16 code units.
+        GetModuleFileNameW(hmodule, path_buf.as_mut_ptr(), path_buf.len() as u32)
+    };
+    if path_len == 0 || (path_len as usize) >= path_buf.len() {
+        return Err(MemLockError::DladdrFailed);
+    }
+    let lib_path = String::from_utf16_lossy(&path_buf[..path_len as usize]);
+
+    let module_base = hmodule as usize;
+    let header_bytes = unsafe {
+        // SAFETY: `hmodule` is the base address of a live loaded PE image in the current process;
+        // Windows guarantees the first 4096-byte header page of any loaded PE module is mapped
+        // and readable.
+        std::slice::from_raw_parts(module_base as *const u8, PE_HEADER_PAGE_BYTES)
+    };
+
+    verify_pe_symbol_bounds(
+        module_base,
+        header_bytes,
+        lib_path,
+        expected_lib_substr,
+        fn_addr,
+    )
+}
+
+/// Windows delegation for `verify_nvml_symbol_linux` callers (`nvml.rs`).
+#[cfg(target_os = "windows")]
+pub fn verify_nvml_symbol_linux(
+    fn_addr: usize,
+    expected_lib_substr: &str,
+) -> Result<NvmlLibraryBounds, MemLockError> {
+    let win_substr = if expected_lib_substr.eq_ignore_ascii_case("libnvidia-ml") {
+        "nvml"
+    } else {
+        expected_lib_substr
+    };
+    verify_nvml_symbol_windows(fn_addr, win_substr)
+}
+
+/// Non-Linux, non-Windows stub for symbol bounds verification.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub fn verify_nvml_symbol_linux(
     fn_addr: usize,
     expected_lib_substr: &str,
@@ -709,5 +884,83 @@ mod tests {
             verify_fn_in_library_bounds(0x7f99_9900_1234, &bounds),
             Err(MemLockError::FunctionOutsideLibrary { .. })
         ));
+    }
+
+    fn build_synthetic_pe_header(opt_magic: u16, size_of_image: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; 512];
+        // DOS header: "MZ" + e_lfanew = 0x80
+        buf[0..2].copy_from_slice(b"MZ");
+        let e_lfanew: usize = 0x80;
+        buf[60..64].copy_from_slice(&(e_lfanew as u32).to_le_bytes());
+        // PE signature "PE\0\0"
+        buf[e_lfanew..e_lfanew + 4].copy_from_slice(b"PE\0\0");
+        // IMAGE_FILE_HEADER.SizeOfOptionalHeader at e_lfanew + 20
+        buf[e_lfanew + 20..e_lfanew + 22].copy_from_slice(&240u16.to_le_bytes());
+        // IMAGE_OPTIONAL_HEADER starts at e_lfanew + 24
+        let opt = e_lfanew + 24;
+        buf[opt..opt + 2].copy_from_slice(&opt_magic.to_le_bytes());
+        buf[opt + 56..opt + 60].copy_from_slice(&size_of_image.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn pe_header_size_of_image_and_bounds_verification() {
+        // Valid PE32+ (64-bit) image
+        let pe64 = build_synthetic_pe_header(0x020b, 0x0018_0000);
+        assert_eq!(parse_pe_size_of_image(&pe64), Some(0x0018_0000));
+
+        // Valid PE32 (32-bit) image
+        let pe32 = build_synthetic_pe_header(0x010b, 0x0009_0000);
+        assert_eq!(parse_pe_size_of_image(&pe32), Some(0x0009_0000));
+
+        // Symbol inside nvml.dll image succeeds (case-insensitive DLL name match)
+        let base = 0x7ff8_1000_0000usize;
+        let bounds = verify_pe_symbol_bounds(
+            base,
+            &pe64,
+            r"C:\Windows\System32\NVML.DLL".into(),
+            "nvml",
+            base + 0x0004_2100,
+        )
+        .unwrap();
+        assert_eq!(bounds.exec_ranges, vec![(base, base + 0x0018_0000)]);
+
+        // Symbol outside SizeOfImage is rejected
+        assert!(matches!(
+            verify_pe_symbol_bounds(
+                base,
+                &pe64,
+                r"C:\Windows\System32\nvml.dll".into(),
+                "nvml",
+                base + 0x0020_0000,
+            ),
+            Err(MemLockError::FunctionOutsideLibrary { .. })
+        ));
+
+        // Wrong DLL name is rejected even if address is in range
+        assert!(matches!(
+            verify_pe_symbol_bounds(
+                base,
+                &pe64,
+                r"C:\Temp\evil_hook.dll".into(),
+                "nvml",
+                base + 0x0004_2100,
+            ),
+            Err(MemLockError::FunctionOutsideLibrary { .. })
+        ));
+
+        // Malformed headers are rejected
+        let mut bad_dos = pe64.clone();
+        bad_dos[0] = b'X';
+        assert_eq!(parse_pe_size_of_image(&bad_dos), None);
+
+        let mut bad_pe = pe64.clone();
+        bad_pe[0x80] = b'X';
+        assert_eq!(parse_pe_size_of_image(&bad_pe), None);
+
+        let zero_img = build_synthetic_pe_header(0x020b, 0);
+        assert_eq!(parse_pe_size_of_image(&zero_img), None);
+
+        assert_eq!(parse_pe_size_of_image(&pe64[..32]), None);
     }
 }
