@@ -597,12 +597,15 @@ void prl_compact_schedule_joint(
 
 // ---------------------------------------------------------------------------
 // Hot `k32` step helper (`48 x IMMA`, `8 x LDSM`, `1 x STS.128`, `7 x LDS.128`, `0` spills!):
-//   - `CUR_A_OFF` / `NXT_A_OFF`: compile-time ping-pong `A_stage` offsets (`0x0000` / `0x1000`).
-//   - `FOLD_MODE`: `0` = pure GEMM (Stages 1/2), `1` = Stage 0 (`acc[4..7]` fold -> `fold0`),
-//                  `2` = Stage 3 (`acc[0..3]` fold -> `fold0, fold1`).
-//   - `DO_JP_UPDATE`: `true` on Stage 1 (deferred SMEM `jp[(sl-1)&15]` RMW hidden behind IMMAs!).
+//   - Compact 1-stage body keeps `ptxas` live ranges clean (`num_regs=244, local_bytes=0`).
+//   - `a_cur_base` / `a_nxt_base` ping-pong between `A_stage[0]` (`+0x0000`) and `A_stage[1]`
+//     (`+0x1000`) via safe addition/swap (never `^ 0x1000u`, because `sm_120` aligns `dyn_smem`
+//     at `0x1000`). Bits `9..11` are strictly `warp_id` (`dyn_smem` is 4 KiB-aligned), so
+//     `a_cur_base ^ (slot << 9)` addresses all 7 peer warps in 1 XOR with 1 live base reg.
+//   - `INLINE_FOLD`: `false` for stages `0..2` (pure GEMM), `true` for stage `3` (overlaps 7/8
+//     of the `acc[0..5][0..7]` `lop3` fold with stage `3`'s IMMAs).
 // ---------------------------------------------------------------------------
-template <uint32_t CUR_A_OFF, uint32_t NXT_A_OFF, uint32_t FOLD_MODE, bool DO_JP_UPDATE>
+template <uint32_t CUR_OFF, uint32_t NXT_OFF, uint32_t FOLD_MODE>
 __device__ __forceinline__ void k32_step_1x8_t(
     int32_t  acc[6][8][4],
     uint32_t my_a[4],
@@ -611,161 +614,137 @@ __device__ __forceinline__ void k32_step_1x8_t(
     uint32_t& addr_qb,
     uint32_t& fold0,
     uint32_t& fold1,
-    uint32_t a_my_base,
+    uint32_t a_cur_base,
+    uint32_t a_nxt_base,
     uint32_t ua_w_base,
     uint32_t ub_w_base,
     uint32_t jp_tid_base,
-    uint2    nxt_sched,
+    uint64_t sched_gcur,
     uint32_t sl
 ) {
 #if defined(__CUDA_ARCH__)
-    // Pin `a_my_base` per stage so LLVM neither hoists `a_my_base ^ (slot<<9)` across the
-    // loop (+7 live regs!) nor moves `LDS.128` above the preceding `__syncthreads()`.
-    asm volatile("" : "+r"(a_my_base) :: "memory");
+    asm volatile("" : "+r"(a_cur_base) :: "memory");
 #endif
     uint32_t bf4[2], bf5[2];
     uint32_t p0, p1, p2, p3;
     uint32_t q0, q1, q2, q3;
 
-    // ── slot = 0 (`am = warp_id`, already register-resident in `my_a[0..3]`, 0 LDS!) ──
-    uint4 af_nxt = lds_u32x4_imm<CUR_A_OFF>(a_my_base ^ 0x200u);
+    // ── slot = 0: FIRE `IMMA[0..1][0]` IMMEDIATELY on cycle 0 after BAR.SYNC! ──
+    mma_m16n8k32_s8_inplace(acc[0][0][0], acc[0][0][1], acc[0][0][2], acc[0][0][3], my_a[0], my_a[1], my_a[2], my_a[3], bf[0][0], bf[0][1]);
+    uint2 nxt_s = ldg_u32x2_pinned_off<0u>(sched_gcur);
     ldsm_16x32_imm<32u>(p0, p1, p2, p3, addr_pb);
     ldsm_16x32_imm<32u>(q0, q1, q2, q3, addr_qb);
-
-    mma_m16n8k32_s8_inplace(acc[0][0][0], acc[0][0][1], acc[0][0][2], acc[0][0][3], my_a[0], my_a[1], my_a[2], my_a[3], bf[0][0], bf[0][1]);
     mma_m16n8k32_s8_inplace(acc[1][0][0], acc[1][0][1], acc[1][0][2], acc[1][0][3], my_a[0], my_a[1], my_a[2], my_a[3], bf[1][0], bf[1][1]);
+    uint4 af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur_base ^ 0x200u);
     mma_m16n8k32_s8_inplace(acc[2][0][0], acc[2][0][1], acc[2][0][2], acc[2][0][3], my_a[0], my_a[1], my_a[2], my_a[3], bf[2][0], bf[2][1]);
     mma_m16n8k32_s8_inplace(acc[3][0][0], acc[3][0][1], acc[3][0][2], acc[3][0][3], my_a[0], my_a[1], my_a[2], my_a[3], bf[3][0], bf[3][1]);
-    if constexpr (FOLD_MODE == 1u) {
-        fold0 = fold_24_lop3_acc<4u>(acc, fold0);
-    }
     finish_diff_16x32(bf4[0], bf5[0], bf4[1], bf5[1], p0, p1, p2, p3, q0, q1, q2, q3);
     mma_m16n8k32_s8_inplace(acc[4][0][0], acc[4][0][1], acc[4][0][2], acc[4][0][3], my_a[0], my_a[1], my_a[2], my_a[3], bf4[0], bf4[1]);
     mma_m16n8k32_s8_inplace(acc[5][0][0], acc[5][0][1], acc[5][0][2], acc[5][0][3], my_a[0], my_a[1], my_a[2], my_a[3], bf5[0], bf5[1]);
 
-    // ── slot = 1 (`am = warp_id ^ 1`): issue 2x LDSM from `U_A` for next stage's `my_a` ──
+    // ── slot = 1: `LDS(slot 2)` + fold<0/4> + `LDSM(nxt_A)` ──
     uint4 af_cur = af_nxt;
-    af_nxt = lds_u32x4_imm<CUR_A_OFF>(a_my_base ^ 0x400u);
-    {
-        uint32_t nxt_pa = ua_w_base + (nxt_sched.x & 0xFFFFu);
-        uint32_t nxt_qa = ua_w_base + (nxt_sched.x >> 16);
-        ldsm_16x32_imm<0u>(p0, p1, p2, p3, nxt_pa);
-        ldsm_16x32_imm<0u>(q0, q1, q2, q3, nxt_qa);
-    }
+    af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur_base ^ 0x400u);
     mma_m16n8k32_s8_inplace(acc[0][1][0], acc[0][1][1], acc[0][1][2], acc[0][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[0][0], bf[0][1]);
     mma_m16n8k32_s8_inplace(acc[1][1][0], acc[1][1][1], acc[1][1][2], acc[1][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[1][0], bf[1][1]);
+    if constexpr (FOLD_MODE == 2u) { fold0 = fold_24_lop3_init<0u>(acc); }
+    else if constexpr (FOLD_MODE == 1u) { fold0 = fold_24_lop3_acc<4u>(acc, fold0); }
     mma_m16n8k32_s8_inplace(acc[2][1][0], acc[2][1][1], acc[2][1][2], acc[2][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[2][0], bf[2][1]);
     mma_m16n8k32_s8_inplace(acc[3][1][0], acc[3][1][1], acc[3][1][2], acc[3][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[3][0], bf[3][1]);
-    if constexpr (FOLD_MODE == 2u) {
-        fold0 = fold_24_lop3_init<0u>(acc);
-    } else if constexpr (FOLD_MODE == 1u) {
-        fold1 = fold_24_lop3_acc<5u>(acc, fold1);
+    {
+        uint32_t nxt_pa = ua_w_base + (nxt_s.x & 0xFFFFu);
+        uint32_t nxt_qa = ua_w_base + (nxt_s.x >> 16);
+        ldsm_16x32_imm<0u>(p0, p1, p2, p3, nxt_pa);
+        ldsm_16x32_imm<0u>(q0, q1, q2, q3, nxt_qa);
     }
     mma_m16n8k32_s8_inplace(acc[4][1][0], acc[4][1][1], acc[4][1][2], acc[4][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
     mma_m16n8k32_s8_inplace(acc[5][1][0], acc[5][1][1], acc[5][1][2], acc[5][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
 
-    // ── slot = 2 (`am = warp_id ^ 2`): finish next stage's `my_a` + `1 x STS.128` ──
+    // ── slot = 2: pure IMMAs hiding `LDSM(nxt_A)` + fold<1/5> ──
     af_cur = af_nxt;
-    af_nxt = lds_u32x4_imm<CUR_A_OFF>(a_my_base ^ 0x600u);
-    finish_diff_16x32(my_a[0], my_a[1], my_a[2], my_a[3], p0, p1, p2, p3, q0, q1, q2, q3);
-    sts_u32x4_imm<NXT_A_OFF>(a_my_base, my_a[0], my_a[1], my_a[2], my_a[3]);
-
+    af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur_base ^ 0x600u);
     mma_m16n8k32_s8_inplace(acc[0][2][0], acc[0][2][1], acc[0][2][2], acc[0][2][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[0][0], bf[0][1]);
     mma_m16n8k32_s8_inplace(acc[1][2][0], acc[1][2][1], acc[1][2][2], acc[1][2][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[1][0], bf[1][1]);
+    if constexpr (FOLD_MODE == 2u) { fold1 = fold_24_lop3_init<1u>(acc); }
+    else if constexpr (FOLD_MODE == 1u) { fold1 = fold_24_lop3_acc<5u>(acc, fold1); }
     mma_m16n8k32_s8_inplace(acc[2][2][0], acc[2][2][1], acc[2][2][2], acc[2][2][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[2][0], bf[2][1]);
     mma_m16n8k32_s8_inplace(acc[3][2][0], acc[3][2][1], acc[3][2][2], acc[3][2][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[3][0], bf[3][1]);
-    if constexpr (FOLD_MODE == 2u) {
-        fold1 = fold_24_lop3_init<1u>(acc);
-    } else if constexpr (FOLD_MODE == 1u) {
-        fold0 = fold_24_lop3_acc<6u>(acc, fold0);
-    }
     mma_m16n8k32_s8_inplace(acc[4][2][0], acc[4][2][1], acc[4][2][2], acc[4][2][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
     mma_m16n8k32_s8_inplace(acc[5][2][0], acc[5][2][1], acc[5][2][2], acc[5][2][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
 
-    // ── slot = 3 (`am = warp_id ^ 3`) ──
+    // ── slot = 3: finish(my_a) + STS(nxt_A) ONLY (zero LOP3 collision!) ──
     af_cur = af_nxt;
-    af_nxt = lds_u32x4_imm<CUR_A_OFF>(a_my_base ^ 0x800u);
+    af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur_base ^ 0x800u);
     mma_m16n8k32_s8_inplace(acc[0][3][0], acc[0][3][1], acc[0][3][2], acc[0][3][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[0][0], bf[0][1]);
+    finish_diff_16x32(my_a[0], my_a[1], my_a[2], my_a[3], p0, p1, p2, p3, q0, q1, q2, q3);
     mma_m16n8k32_s8_inplace(acc[1][3][0], acc[1][3][1], acc[1][3][2], acc[1][3][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[1][0], bf[1][1]);
+    sts_u32x4_imm<NXT_OFF>(a_nxt_base, my_a[0], my_a[1], my_a[2], my_a[3]);
     mma_m16n8k32_s8_inplace(acc[2][3][0], acc[2][3][1], acc[2][3][2], acc[2][3][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[2][0], bf[2][1]);
     mma_m16n8k32_s8_inplace(acc[3][3][0], acc[3][3][1], acc[3][3][2], acc[3][3][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[3][0], bf[3][1]);
-    if constexpr (FOLD_MODE == 2u) {
-        fold0 = fold_24_lop3_acc<2u>(acc, fold0);
-    } else if constexpr (FOLD_MODE == 1u) {
-        fold1 = fold_24_lop3_acc<7u>(acc, fold1);
-    }
     mma_m16n8k32_s8_inplace(acc[4][3][0], acc[4][3][1], acc[4][3][2], acc[4][3][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
     mma_m16n8k32_s8_inplace(acc[5][3][0], acc[5][3][1], acc[5][3][2], acc[5][3][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
 
-    // ── slot = 4 (`am = warp_id ^ 4`): Stage 1 deferred SMEM `jp[(sl-1)&15]` update ──
+    // ── slot = 4: fold<2/6> ONLY (zero LDSM/STS!) ──
     af_cur = af_nxt;
-    af_nxt = lds_u32x4_imm<CUR_A_OFF>(a_my_base ^ 0xA00u);
+    af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur_base ^ 0xA00u);
     mma_m16n8k32_s8_inplace(acc[0][4][0], acc[0][4][1], acc[0][4][2], acc[0][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[0][0], bf[0][1]);
     mma_m16n8k32_s8_inplace(acc[1][4][0], acc[1][4][1], acc[1][4][2], acc[1][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[1][0], bf[1][1]);
-    if constexpr (DO_JP_UPDATE) {
-        if (sl > 0u) {
-            uint32_t jp_addr = jp_tid_base + (((sl - 1u) & 15u) << 10);
-            uint32_t old_jp  = lds_u32_imm<0u>(jp_addr);
-            sts_u32_imm<0u>(jp_addr, rotl32(old_jp, 13u) ^ fold0);
-        }
-    }
+    if constexpr (FOLD_MODE == 2u) { fold0 = fold_24_lop3_acc<2u>(acc, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold0 = fold_24_lop3_acc<6u>(acc, fold0); }
     mma_m16n8k32_s8_inplace(acc[2][4][0], acc[2][4][1], acc[2][4][2], acc[2][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[2][0], bf[2][1]);
     mma_m16n8k32_s8_inplace(acc[3][4][0], acc[3][4][1], acc[3][4][2], acc[3][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[3][0], bf[3][1]);
-    if constexpr (FOLD_MODE == 2u) {
-        fold1 = fold_24_lop3_acc<3u>(acc, fold1);
-    } else if constexpr (FOLD_MODE == 1u) {
-        fold0 ^= fold1;
-#if defined(__CUDA_ARCH__)
-        asm volatile("" : "+r"(fold0));
-#endif
-    }
     mma_m16n8k32_s8_inplace(acc[4][4][0], acc[4][4][1], acc[4][4][2], acc[4][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
     mma_m16n8k32_s8_inplace(acc[5][4][0], acc[5][4][1], acc[5][4][2], acc[5][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
 
-    // ── slot = 5 (`am = warp_id ^ 5`) ──
+    // ── slot = 5: fold<3/7> + Stage 0 `jp[(sl-1)&15]` RMW (BEFORE slot 6 LDSM(nxt_B) -> fold0/1 DIE HERE!) ──
     af_cur = af_nxt;
-    af_nxt = lds_u32x4_imm<CUR_A_OFF>(a_my_base ^ 0xC00u);
+    af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur_base ^ 0xC00u);
     mma_m16n8k32_s8_inplace(acc[0][5][0], acc[0][5][1], acc[0][5][2], acc[0][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[0][0], bf[0][1]);
+    if constexpr (FOLD_MODE == 2u) { fold1 = fold_24_lop3_acc<3u>(acc, fold1); }
+    else if constexpr (FOLD_MODE == 1u) { fold1 = fold_24_lop3_acc<7u>(acc, fold1); }
     mma_m16n8k32_s8_inplace(acc[1][5][0], acc[1][5][1], acc[1][5][2], acc[1][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[1][0], bf[1][1]);
     mma_m16n8k32_s8_inplace(acc[2][5][0], acc[2][5][1], acc[2][5][2], acc[2][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[2][0], bf[2][1]);
+    if constexpr (FOLD_MODE == 1u) {
+        uint32_t xored   = fold0 ^ fold1;
+        uint32_t jp_addr = jp_tid_base + (((sl - 1u) & 15u) << 10);
+        uint32_t old_jp  = lds_u32_imm<0u>(jp_addr);
+        sts_u32_imm<0u>(jp_addr, rotl32(old_jp, 13u) ^ xored);
+    }
     mma_m16n8k32_s8_inplace(acc[3][5][0], acc[3][5][1], acc[3][5][2], acc[3][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[3][0], bf[3][1]);
     mma_m16n8k32_s8_inplace(acc[4][5][0], acc[4][5][1], acc[4][5][2], acc[4][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
     mma_m16n8k32_s8_inplace(acc[5][5][0], acc[5][5][1], acc[5][5][2], acc[5][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
 
-    // ── slot = 6 (`am = warp_id ^ 6`): unpack next stage's `U_B` addresses ──
+    // ── slot = 6: `LDSM(nxt_B, 0)` hidden behind 6 IMMAs (`48` cycles) — fold0/1 ALREADY DEAD! ──
     af_cur = af_nxt;
-    af_nxt = lds_u32x4_imm<CUR_A_OFF>(a_my_base ^ 0xE00u);
-    addr_pb = ub_w_base + (nxt_sched.y & 0xFFFFu);
-    addr_qb = ub_w_base + (nxt_sched.y >> 16);
+    af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur_base ^ 0xE00u);
     mma_m16n8k32_s8_inplace(acc[0][6][0], acc[0][6][1], acc[0][6][2], acc[0][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[0][0], bf[0][1]);
+    addr_pb = ub_w_base + (nxt_s.y & 0xFFFFu);
+    addr_qb = ub_w_base + (nxt_s.y >> 16);
+    ldsm_16x32_imm<0u>(p0, p1, p2, p3, addr_pb);
+    ldsm_16x32_imm<0u>(q0, q1, q2, q3, addr_qb);
     mma_m16n8k32_s8_inplace(acc[1][6][0], acc[1][6][1], acc[1][6][2], acc[1][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[1][0], bf[1][1]);
     mma_m16n8k32_s8_inplace(acc[2][6][0], acc[2][6][1], acc[2][6][2], acc[2][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[2][0], bf[2][1]);
     mma_m16n8k32_s8_inplace(acc[3][6][0], acc[3][6][1], acc[3][6][2], acc[3][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[3][0], bf[3][1]);
     mma_m16n8k32_s8_inplace(acc[4][6][0], acc[4][6][1], acc[4][6][2], acc[4][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
     mma_m16n8k32_s8_inplace(acc[5][6][0], acc[5][6][1], acc[5][6][2], acc[5][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
 
-    // ── slot = 7 (`am = warp_id ^ 7`): in-place direct-in-reg `B` regen for next stage (`bp=0,1`) ──
+    // ── slot = 7: finish(bf[0..1]) + LDSM(16) + finish(bf[2..3]) hidden BEFORE mma[5][7]! ──
     af_cur = af_nxt;
     mma_m16n8k32_s8_inplace(acc[0][7][0], acc[0][7][1], acc[0][7][2], acc[0][7][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[0][0], bf[0][1]);
     mma_m16n8k32_s8_inplace(acc[1][7][0], acc[1][7][1], acc[1][7][2], acc[1][7][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[1][0], bf[1][1]);
-    ldsm_16x32_imm<0u>(p0, p1, p2, p3, addr_pb);
-    ldsm_16x32_imm<0u>(q0, q1, q2, q3, addr_qb);
-
-    mma_m16n8k32_s8_inplace(acc[2][7][0], acc[2][7][1], acc[2][7][2], acc[2][7][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[2][0], bf[2][1]);
-    mma_m16n8k32_s8_inplace(acc[3][7][0], acc[3][7][1], acc[3][7][2], acc[3][7][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[3][0], bf[3][1]);
     finish_diff_16x32(bf[0][0], bf[1][0], bf[0][1], bf[1][1], p0, p1, p2, p3, q0, q1, q2, q3);
     ldsm_16x32_imm<16u>(p0, p1, p2, p3, addr_pb);
     ldsm_16x32_imm<16u>(q0, q1, q2, q3, addr_qb);
-
+    mma_m16n8k32_s8_inplace(acc[2][7][0], acc[2][7][1], acc[2][7][2], acc[2][7][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[2][0], bf[2][1]);
+    mma_m16n8k32_s8_inplace(acc[3][7][0], acc[3][7][1], acc[3][7][2], acc[3][7][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[3][0], bf[3][1]);
     mma_m16n8k32_s8_inplace(acc[4][7][0], acc[4][7][1], acc[4][7][2], acc[4][7][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
-    mma_m16n8k32_s8_inplace(acc[5][7][0], acc[5][7][1], acc[5][7][2], acc[5][7][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
     finish_diff_16x32(bf[2][0], bf[3][0], bf[2][1], bf[3][1], p0, p1, p2, p3, q0, q1, q2, q3);
+    mma_m16n8k32_s8_inplace(acc[5][7][0], acc[5][7][1], acc[5][7][2], acc[5][7][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
 }
 
-// ---------------------------------------------------------------------------
 // Kernel 7: `prl_compact_gemm_jackpot`
 // Persistent-CTA `128 x 384` `1 x 8`-warp Tensor Core NoisyGEMM + Jackpot kernel.
-// Launch: `__launch_bounds__(256, 1)`, dynamic SMEM `90,240 B` (`0x16080`; fits `sm_120`'s 99 KiB cap with 4 KiB align).
+// Launch: `__launch_bounds__(256, 1)`, dynamic SMEM `90,240 B` (`0x16080`).
 // Arg 2 (`pairs_a_raw`) receives `schedule_joint` (`const uint2*`, stride `(k + 32)` `uint2`/nonce).
 // Arg 3 (`pairs_b_raw`) is retained in the 21-arg ABI for compatibility (unused; encoded in arg 2).
 // ---------------------------------------------------------------------------
@@ -836,8 +815,8 @@ void prl_compact_gemm_jackpot(
 
         uint32_t nonce_idx = work_idx / per_nonce_work;
         uint32_t rem       = work_idx - nonce_idx * per_nonce_work;
-        uint32_t m_local   = rem / n_blk_count;
-        uint32_t n_local   = rem - m_local * n_blk_count;
+        uint32_t n_local   = rem / m_blk_count;
+        uint32_t m_local   = rem - n_local * m_blk_count;
         uint32_t m_blk     = m_blk_start + m_local;
         uint32_t n_blk     = n_blk_start + n_local;
 
@@ -920,7 +899,6 @@ void prl_compact_gemm_jackpot(
         cp_async_wait_group<0>();
         __syncthreads();
 
-        // Prologue: regenerate stage 0's `my_a` (into `A_stage[0]`) + `bf[0..3]` + `addr_pb/qb`.
         uint64_t sched_gcur = sched_joint_gaddr
             + ((static_cast<uint64_t>(nonce_idx) * nonce_sched_stride + static_cast<uint64_t>(lane)) << 3);
         uint32_t my_a[4];
@@ -945,75 +923,45 @@ void prl_compact_gemm_jackpot(
             ldsm_16x32_imm<16u>(q0, q1, q2, q3, addr_qb);
             finish_diff_16x32(bf[2][0], bf[3][0], bf[2][1], bf[3][1], p0, p1, p2, p3, q0, q1, q2, q3);
         }
-#if defined(__CUDA_ARCH__)
-        asm volatile("" ::: "memory");
-#endif
+        sched_gcur += 256ull;
         __syncthreads();
 
-        // Main 4-stage (`r=128`) unrolled slice loop (`local_bytes = 0`, 192 IMMAs/slice):
-        //   Stage 0: `A_stage[0] -> [1]`, finishes `sl-1`'s `acc[4..7]` fold into `fold0`.
-        //   Stage 1: `A_stage[1] -> [0]`, deferred SMEM RMW `jp[(sl-1)&15]` (if `sl > 0`).
-        //   Stage 2: `A_stage[0] -> [1]`, pure GEMM.
-        //   Stage 3: `A_stage[1] -> [0]`, starts `sl`'s `acc[0..3]` fold into `fold0, fold1`.
-        sched_gcur += 256ull; // advance by 32 uint2 = 256 B to stage 1
         uint32_t fold0 = 0u;
         uint32_t fold1 = 0u;
-
         #pragma unroll 1
         for (uint32_t sl = 0u; sl < num_slices; ++sl) {
-            if ((sl & 63u) == 0u && sl > 0u && cancel_epoch_ptr != nullptr) {
-                uint32_t cancel_local = 0u;
-                if (tid == 0u) {
-                    cancel_local = (ld_global_cv_u32(cancel_epoch_ptr) != expected_epoch) ? 1u : 0u;
-                }
-                if (syncthreads_or_u32(cancel_local) != 0u) {
-                    return;
-                }
+            // Stage 0: A_stage[0] -> [1], compile-time immediates (0 extra base reg!)
+            k32_step_1x8_t<0x0000u, 0x1000u, 1u>(
+                acc, my_a, bf, addr_pb, addr_qb, fold0, fold1,
+                a_my_base, a_my_base, ua_w_base, ub_w_base, jp_tid_base, sched_gcur, sl
+            );
+            sched_gcur += 256ull;
+            __syncthreads();
+
+            // Stages 1 & 2: pure GEMM (`#pragma unroll 1` 2-iter loop -> 0 spills!)
+            uint32_t cur_a = a_my_base + 0x1000u;
+            uint32_t nxt_a = a_my_base;
+            #pragma unroll 1
+            for (uint32_t st = 0u; st < 2u; ++st) {
+                k32_step_1x8_t<0x0000u, 0x0000u, 0u>(
+                    acc, my_a, bf, addr_pb, addr_qb, fold0, fold1,
+                    cur_a, nxt_a, ua_w_base, ub_w_base, jp_tid_base, sched_gcur, sl
+                );
+                uint32_t tmp_a = cur_a; cur_a = nxt_a; nxt_a = tmp_a;
+                sched_gcur += 256ull;
+                __syncthreads();
             }
 
-            uint2 nxt = ldg_u32x2_pinned_off<0u>(sched_gcur);
-            k32_step_1x8_t<0x0000u, 0x1000u, 1u, false>(
+            // Stage 3: A_stage[1] -> [0], compile-time immediates (0 extra base reg!)
+            k32_step_1x8_t<0x1000u, 0x0000u, 2u>(
                 acc, my_a, bf, addr_pb, addr_qb, fold0, fold1,
-                a_my_base, ua_w_base, ub_w_base, jp_tid_base, nxt, sl
+                a_my_base, a_my_base, ua_w_base, ub_w_base, jp_tid_base, sched_gcur, sl
             );
-#if defined(__CUDA_ARCH__)
-            asm volatile("" ::: "memory");
-#endif
-            __syncthreads();
-
-            nxt = ldg_u32x2_pinned_off<256u>(sched_gcur);
-            k32_step_1x8_t<0x1000u, 0x0000u, 0u, true>(
-                acc, my_a, bf, addr_pb, addr_qb, fold0, fold1,
-                a_my_base, ua_w_base, ub_w_base, jp_tid_base, nxt, sl
-            );
-#if defined(__CUDA_ARCH__)
-            asm volatile("" ::: "memory");
-#endif
-            __syncthreads();
-
-            nxt = ldg_u32x2_pinned_off<512u>(sched_gcur);
-            k32_step_1x8_t<0x0000u, 0x1000u, 0u, false>(
-                acc, my_a, bf, addr_pb, addr_qb, fold0, fold1,
-                a_my_base, ua_w_base, ub_w_base, jp_tid_base, nxt, sl
-            );
-#if defined(__CUDA_ARCH__)
-            asm volatile("" ::: "memory");
-#endif
-            __syncthreads();
-
-            nxt = ldg_u32x2_pinned_off<768u>(sched_gcur);
-            k32_step_1x8_t<0x1000u, 0x0000u, 2u, false>(
-                acc, my_a, bf, addr_pb, addr_qb, fold0, fold1,
-                a_my_base, ua_w_base, ub_w_base, jp_tid_base, nxt, sl
-            );
-            sched_gcur += 1024ull; // 128 uint2 = 1024 B = 1 slice
-#if defined(__CUDA_ARCH__)
-            asm volatile("" ::: "memory");
-#endif
+            sched_gcur += 256ull;
             __syncthreads();
         }
 
-        // Flush final slice's second-half fold (`acc[4..7]`) and SMEM `jp[(num_slices - 1) & 15]`.
+        // Flush final slice's acc[4..7] fold + jp[(num_slices - 1) & 15]
         {
             uint32_t jp_ep = jp_tid_base;
 #if defined(__CUDA_ARCH__)
@@ -1023,12 +971,10 @@ void prl_compact_gemm_jackpot(
             fold1 = fold_24_lop3_acc<5u>(acc, fold1);
             fold0 = fold_24_lop3_acc<6u>(acc, fold0);
             fold1 = fold_24_lop3_acc<7u>(acc, fold1);
-            uint32_t last_xored = fold0 ^ fold1;
             uint32_t last_jp_addr = jp_ep + (((num_slices - 1u) & 15u) << 10);
             uint32_t old_jp = lds_u32_imm<0u>(last_jp_addr);
-            sts_u32_imm<0u>(last_jp_addr, rotl32(old_jp, 13u) ^ last_xored);
+            sts_u32_imm<0u>(last_jp_addr, rotl32(old_jp, 13u) ^ (fold0 ^ fold1));
         }
-
         // Reload epilogue coordinates from SMEM metadata (0 registers kept across inner loop!).
         uint32_t ep_nonce_idx = lds_u32_imm<SMEM_META_OFF + 64u>(smem_base);
         uint32_t ep_m_blk     = lds_u32_imm<SMEM_META_OFF + 68u>(smem_base);

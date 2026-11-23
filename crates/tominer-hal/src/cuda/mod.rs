@@ -745,7 +745,7 @@ impl CudaDevice {
         )
     }
 
-    /// Configures `prl_compact_gemm_jackpot` for exact `98,432 B` (`0x18080`) dynamic SMEM and
+    /// Configures `prl_compact_gemm_jackpot` for exact `90,240 B` (`0x16080`) dynamic SMEM and
     /// `100%` shared-memory carveout (`P0-1`).
     pub fn configure_compact128_function(&self, func: FunctionHandle) -> Result<(), HalError> {
         self.set_function_attribute(
