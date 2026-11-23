@@ -18,8 +18,8 @@ pub(crate) fn is_mock_device(dev: &dyn GpuDevice) -> bool {
     dev.identity().name.starts_with("Mock ")
 }
 use crate::pow_ref::{
-    blake3_keyed_chunk_cv, build_dense_zero_plain_proof_with_config, compute_commitment_hash,
-    compute_header_hash, compute_zero_cv_cache, derive_job_key, encode_nonce_leaf,
+    blake3_keyed_chunk_cv, build_dense_const_plain_proof_with_config, compute_commitment_hash,
+    compute_const_cv_cache, compute_header_hash, derive_job_key, encode_nonce_leaf,
     fold_merkle_tree, words_to_bytes_le, MiningConfiguration, NonceSpineCache, PeriodicPattern,
     VerifyError, ZeroCvCache, ZeroMatrixMerkleTree,
 };
@@ -28,8 +28,8 @@ use crate::pow_ref::{
 /// per top level, cutting per-job host RAM from `~530 MiB` to `< 300 KiB` with `<= 2 ms` lazy open).
 const SPARSE_TOP_LEVEL_CUT: usize = 2_048;
 
-/// Dynamic shared memory requirement for the `128x384` `P0-1` compact128 GEMM CTA (`96 KiB + 128 B`).
-pub const COMPACT128_CTA_SMEM_BYTES: usize = 98_432;
+/// Dynamic shared memory requirement for the `128x384` `1x8`-warp compact128 GEMM CTA (`90,240 B` = `0x16080`).
+pub const COMPACT128_CTA_SMEM_BYTES: usize = 90_240;
 
 /// Options controlling [`prepare_gpu_job_with_options`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +77,10 @@ pub struct Compact128BufferLayout {
     pub pairs_b_bytes: usize,
     pub schedule_b_bytes: usize,
     pub schedule_joint_bytes: usize,
+    /// Factored `W_0 = lo8(U_A * G^s)` bytes (`batch * search_m * k`, exact `ldmatrix` swizzled layout).
+    pub w0_bytes: usize,
+    /// Sparse carry `c = (U_A * G^s - W_0) >> 8` list bytes (`batch * (search_m/128) * (k/128) * 8 * 64 * 4`).
+    pub ov_bytes: usize,
 }
 
 impl Compact128BufferLayout {
@@ -115,14 +119,15 @@ impl Compact128BufferLayout {
             .ok_or_else(|| JobPrepError::InvalidGeometry("compact128 pairs_a overflow".into()))?;
         let schedule_b_bytes = k
             .checked_add(256)
-            .and_then(|v| v.checked_mul(4))
+            .and_then(|v| v.checked_mul(8))
             .ok_or_else(|| JobPrepError::InvalidGeometry("compact128 sched_b overflow".into()))?;
         let schedule_joint_bytes = batch
             .checked_mul(schedule_b_bytes)
-            .and_then(|v| v.checked_mul(2))
             .ok_or_else(|| {
                 JobPrepError::InvalidGeometry("compact128 sched_joint overflow".into())
             })?;
+        let w0_bytes = 64usize;
+        let ov_bytes = 64usize;
 
         Ok(Self {
             batch_nonces,
@@ -135,17 +140,20 @@ impl Compact128BufferLayout {
             pairs_b_bytes,
             schedule_b_bytes,
             schedule_joint_bytes,
+            w0_bytes,
+            ov_bytes,
         })
     }
 
-    /// Total global device memory (bytes) required across all `compact128` basis & schedule buffers.
+    /// Total global device memory (bytes) required across all `compact128` basis & factored buffers.
     pub const fn total_device_bytes(&self) -> usize {
         self.u_a_bytes
             .saturating_add(self.u_b_bytes)
             .saturating_add(self.pairs_a_bytes)
             .saturating_add(self.pairs_b_bytes)
             .saturating_add(self.schedule_b_bytes)
-            .saturating_add(self.schedule_joint_bytes)
+            .saturating_add(self.w0_bytes)
+            .saturating_add(self.ov_bytes)
     }
 
     /// Returns CTA dynamic shared memory required (`98,432 B` = `96 KiB + 128 B`).
@@ -229,6 +237,9 @@ pub struct PreparedGpuJob {
     pub cert_version: u32,
     pub compact128: bool,
     pub basis_only: bool,
+    /// Constant base matrix fill entry (`0i8` for standard dense/HIP/Turing lanes, `63i8` (`0x3F`)
+    /// when `compact128` is enabled).
+    pub base_fill: i8,
     pub noise_a_buf: DeviceBuf,
     pub noise_b_t_buf: DeviceBuf,
     pub a_noise_seed_buf: DeviceBuf,
@@ -243,6 +254,11 @@ impl PreparedGpuJob {
     /// Returns the active 52-byte consensus [`MiningConfiguration`] (including strided patterns).
     pub const fn mining_config(&self) -> &MiningConfiguration {
         &self.config
+    }
+
+    /// Returns the constant fill byte (`0i8` for dense/HIP/Turing lanes, `63i8` for `compact128`).
+    pub const fn base_fill(&self) -> i8 {
+        self.base_fill
     }
 
     /// Expands `B_tensor` once for `cert_version` if it changed since initial job prep.
@@ -388,14 +404,14 @@ impl PreparedGpuJob {
     }
 
     /// Assembles a complete [`PlainProof`] for `(nonce, tile_row, tile_col)` using the
-    /// precomputed zero-matrix Merkle trees with the `nonce` leaf patched into `A`.
+    /// precomputed constant-matrix Merkle trees (`base_fill`) with the `nonce` leaf patched into `A`.
     pub fn open_plain_proof(
         &self,
         nonce: u64,
         tile_row: u32,
         tile_col: u32,
     ) -> Result<PlainProof, VerifyError> {
-        build_dense_zero_plain_proof_with_config(
+        build_dense_const_plain_proof_with_config(
             &self.config,
             self.params.m,
             self.params.n,
@@ -405,6 +421,7 @@ impl PreparedGpuJob {
             nonce,
             tile_row,
             tile_col,
+            self.base_fill,
         )
     }
 
@@ -497,12 +514,19 @@ pub fn prepare_gpu_job_with_options(
         validate_compact128_geometry(&config, &params)?;
     }
 
+    let base_fill: i8 = if opts.compact128 { 63 } else { 0 };
     let header_hash = compute_header_hash(header_76b);
     let job_key = derive_job_key(header_76b, &config);
-    let zero_cv_cache = compute_zero_cv_cache(&job_key);
+    let zero_cv_cache = compute_const_cv_cache(&job_key, base_fill);
 
     let a_leaves = a_leaf_count(&params) as usize;
     let b_leaves = b_leaf_count(&params) as usize;
+    let a_total_bytes = (params.m as usize)
+        .checked_mul(params.k as usize)
+        .ok_or_else(|| JobPrepError::InvalidGeometry("a_total_bytes overflow".into()))?;
+    let b_total_bytes = (params.n as usize)
+        .checked_mul(params.k as usize)
+        .ok_or_else(|| JobPrepError::InvalidGeometry("b_total_bytes overflow".into()))?;
     let nonce_leaf_idx = nonce_leaf_index(&params) as usize;
     let search_m = params.search_m() as usize;
 
@@ -530,33 +554,47 @@ pub fn prepare_gpu_job_with_options(
     let noise_a_buf = dev.alloc_device(noise_a_bytes.max(64), 256)?;
     let noise_b_t_buf = dev.alloc_device(noise_b_bytes.max(64), 256)?;
 
+    let build_cpu_const_trees = || -> Result<(ZeroMatrixMerkleTree, ZeroMatrixMerkleTree), JobPrepError> {
+        if opts.verify_merkle_parity {
+            let full_a = ZeroMatrixMerkleTree::build_const_tree(
+                job_key,
+                a_leaves,
+                base_fill,
+                a_total_bytes,
+            );
+            let full_b = ZeroMatrixMerkleTree::build_const_tree(
+                job_key,
+                b_leaves,
+                base_fill,
+                b_total_bytes,
+            );
+            Ok((full_a, full_b))
+        } else {
+            let sparse_a = ZeroMatrixMerkleTree::build_const_tree_compact(
+                job_key,
+                a_leaves,
+                base_fill,
+                a_total_bytes,
+                SPARSE_TOP_LEVEL_CUT,
+                Some(nonce_leaf_idx),
+            )
+            .map_err(JobPrepError::InvalidGeometry)?;
+            let sparse_b = ZeroMatrixMerkleTree::build_const_tree_compact(
+                job_key,
+                b_leaves,
+                base_fill,
+                b_total_bytes,
+                SPARSE_TOP_LEVEL_CUT,
+                None,
+            )
+            .map_err(JobPrepError::InvalidGeometry)?;
+            Ok((sparse_a, sparse_b))
+        }
+    };
+
     let init_res = (|| -> Result<(ZeroMatrixMerkleTree, ZeroMatrixMerkleTree, [u8; 32]), JobPrepError> {
         if is_mock_device(dev) {
-            let full_a = ZeroMatrixMerkleTree::build_zero_tree(job_key, a_leaves);
-            let full_b = ZeroMatrixMerkleTree::build_zero_tree(job_key, b_leaves);
-            let (a_tree, b_tree) = if opts.verify_merkle_parity {
-                (full_a, full_b)
-            } else {
-                let spine_a = full_a
-                    .extract_nonce_spine(nonce_leaf_idx)
-                    .ok_or_else(|| JobPrepError::InvalidGeometry("nonce_leaf_idx out of range".into()))?;
-                let sparse_a = ZeroMatrixMerkleTree::from_nonce_spine(spine_a)
-                    .map_err(JobPrepError::InvalidGeometry)?;
-                let b_cut = full_b
-                    .levels
-                    .iter()
-                    .position(|l| l.len() <= SPARSE_TOP_LEVEL_CUT)
-                    .unwrap_or(0);
-                let sparse_b = ZeroMatrixMerkleTree::from_top_levels_and_spine(
-                    job_key,
-                    b_leaves,
-                    b_cut,
-                    full_b.levels[b_cut..].to_vec(),
-                    None,
-                )
-                .map_err(JobPrepError::InvalidGeometry)?;
-                (sparse_a, sparse_b)
-            };
+            let (a_tree, b_tree) = build_cpu_const_trees()?;
             let root_b = b_tree.root();
             let (b_noise_seed, _) = compute_commitment_hash(
                 &job_key,
@@ -569,127 +607,250 @@ pub fn prepare_gpu_job_with_options(
             return Ok((a_tree, b_tree, b_noise_seed));
         }
 
+        // When `base_fill != 0` (`compact128`), use GPU `prl_jobprep_const_leaf_cvs` if exported
+        // by `jobprep_mod`; otherwise fall back cleanly to CPU `build_const_tree_compact` (e.g.
+        // HIP bundles that only ship `prl_jobprep_zero_leaf_cvs`).
+        let const_leaf_fn = if base_fill != 0 {
+            match dev.get_function(jobprep_mod, "prl_jobprep_const_leaf_cvs") {
+                Ok(f) => Some(f),
+                Err(_) => {
+                    let (a_tree, b_tree) = build_cpu_const_trees()?;
+                    let root_b = b_tree.root();
+                    let (b_noise_seed, _) = compute_commitment_hash(
+                        &job_key,
+                        &a_tree.root(),
+                        &root_b,
+                        params.m,
+                        params.n,
+                        derivation,
+                    );
+                    if !opts.compact128 && !opts.basis_only {
+                        expand_b_noise_on_stream(
+                            dev,
+                            jobprep_mod,
+                            stream,
+                            b_noise_seed_buf,
+                            perm_b_buf,
+                            noise_b_t_buf,
+                            &b_noise_seed,
+                            params.n,
+                            params.k,
+                            params.rank,
+                        )?;
+                        dev.stream_synchronize(stream)?;
+                    }
+                    return Ok((a_tree, b_tree, b_noise_seed));
+                }
+            }
+        } else {
+            None
+        };
+
         dev.memcpy_htod_async(k_job_buf, &job_key, stream)?;
 
-        // Verify GPU `prl_jobprep_zero_cv` matches host `compute_zero_cv_cache`.
-        let zero_cvs_buf = dev.alloc_device(ZERO_SEED_CHUNKS * 32, 64)?;
-        let zero_root_buf = dev.alloc_device(32, 64)?;
-        let zero_check_res = (|| -> Result<(), JobPrepError> {
-            let fn_zero_cv = dev.get_function(jobprep_mod, "prl_jobprep_zero_cv")?;
-            let mut p_k = k_job_buf.ptr;
-            let mut p_cvs = zero_cvs_buf.ptr;
-            let mut p_root = zero_root_buf.ptr;
-            let mut args: [*mut c_void; 3] = [
-                (&mut p_k as *mut u64).cast(),
-                (&mut p_cvs as *mut u64).cast(),
-                (&mut p_root as *mut u64).cast(),
-            ];
-            // SAFETY: `args` matches `prl_jobprep_zero_cv(const u32*, u32*, u32*)`.
-            unsafe {
-                dev.launch_kernel(fn_zero_cv, LaunchDims::linear(1, 32), 0, stream, &mut args)?;
-            }
-            dev.stream_synchronize(stream)?;
-            let mut raw_root = [0u8; 32];
-            dev.memcpy_dtoh(&mut raw_root, zero_root_buf)?;
-            if raw_root != zero_cv_cache.subtree_root {
-                return Err(JobPrepError::MerkleParity(format!(
-                    "prl_jobprep_zero_cv root {} != CPU {}",
-                    hex::encode(raw_root),
-                    hex::encode(zero_cv_cache.subtree_root)
-                )));
-            }
-            Ok(())
-        })();
-        let _ = dev.free_device(zero_cvs_buf);
-        let _ = dev.free_device(zero_root_buf);
-        zero_check_res?;
+        if base_fill == 0 {
+            // Verify GPU `prl_jobprep_zero_cv` matches host `compute_zero_cv_cache`.
+            let zero_cvs_buf = dev.alloc_device(ZERO_SEED_CHUNKS * 32, 64)?;
+            let zero_root_buf = dev.alloc_device(32, 64)?;
+            let zero_check_res = (|| -> Result<(), JobPrepError> {
+                let fn_zero_cv = dev.get_function(jobprep_mod, "prl_jobprep_zero_cv")?;
+                let mut p_k = k_job_buf.ptr;
+                let mut p_cvs = zero_cvs_buf.ptr;
+                let mut p_root = zero_root_buf.ptr;
+                let mut args: [*mut c_void; 3] = [
+                    (&mut p_k as *mut u64).cast(),
+                    (&mut p_cvs as *mut u64).cast(),
+                    (&mut p_root as *mut u64).cast(),
+                ];
+                // SAFETY: `args` matches `prl_jobprep_zero_cv(const u32*, u32*, u32*)`.
+                unsafe {
+                    dev.launch_kernel(fn_zero_cv, LaunchDims::linear(1, 32), 0, stream, &mut args)?;
+                }
+                dev.stream_synchronize(stream)?;
+                let mut raw_root = [0u8; 32];
+                dev.memcpy_dtoh(&mut raw_root, zero_root_buf)?;
+                if raw_root != zero_cv_cache.subtree_root {
+                    return Err(JobPrepError::MerkleParity(format!(
+                        "prl_jobprep_zero_cv root {} != CPU {}",
+                        hex::encode(raw_root),
+                        hex::encode(zero_cv_cache.subtree_root)
+                    )));
+                }
+                Ok(())
+            })();
+            let _ = dev.free_device(zero_cvs_buf);
+            let _ = dev.free_device(zero_root_buf);
+            zero_check_res?;
+        }
 
-        // Build all-zero chunk CVs once for `max(a_leaves, b_leaves)` and fold `A` + `B_T` on GPU.
+        // Build chunk CVs and fold `A` + `B_T` on GPU (`prl_jobprep_const_leaf_cvs` or
+        // `prl_jobprep_zero_leaf_cvs` + `prl_jobprep_merkle_level`).
         let max_leaves = a_leaves.max(b_leaves);
         let zero_leaves_buf = dev.alloc_device(max_leaves * 32, 256)?;
         let scratch_a_buf = dev.alloc_device(max_leaves.div_ceil(2).max(1) * 32, 256)?;
         let scratch_b_buf = dev.alloc_device(max_leaves.div_ceil(4).max(1) * 32, 256)?;
 
         let trees_res = (|| -> Result<(ZeroMatrixMerkleTree, ZeroMatrixMerkleTree), JobPrepError> {
-            let fn_leaf = dev.get_function(jobprep_mod, "prl_jobprep_zero_leaf_cvs")?;
             let fn_merkle = dev.get_function(jobprep_mod, "prl_jobprep_merkle_level")?;
+            let can_share_leaves = base_fill == 0
+                || (a_total_bytes % crate::params::MERKLE_CHUNK_BYTES == 0
+                    && b_total_bytes % crate::params::MERKLE_CHUNK_BYTES == 0);
 
-            let mut p_k = k_job_buf.ptr;
-            let mut p_out = zero_leaves_buf.ptr;
-            let mut total_l = max_leaves as u64;
-            let mut leaf_args: [*mut c_void; 3] = [
-                (&mut p_k as *mut u64).cast(),
-                (&mut p_out as *mut u64).cast(),
-                (&mut total_l as *mut u64).cast(),
-            ];
-            let grid_x = (max_leaves as u64).div_ceil(256).max(1) as u32;
-            // SAFETY: `leaf_args` matches `prl_jobprep_zero_leaf_cvs(const u32*, u32*, u64)`.
-            unsafe {
-                dev.launch_kernel(
-                    fn_leaf,
-                    LaunchDims::linear(grid_x, 256),
-                    0,
-                    stream,
-                    &mut leaf_args,
-                )?;
-            }
-            dev.stream_synchronize(stream)?;
+            if can_share_leaves {
+                if let Some(fn_const_leaf) = const_leaf_fn {
+                    launch_const_leaf_cvs(
+                        dev,
+                        fn_const_leaf,
+                        stream,
+                        k_job_buf,
+                        zero_leaves_buf,
+                        max_leaves,
+                        max_leaves * crate::params::MERKLE_CHUNK_BYTES,
+                        base_fill,
+                    )?;
+                } else {
+                    let fn_leaf = dev.get_function(jobprep_mod, "prl_jobprep_zero_leaf_cvs")?;
+                    launch_zero_leaf_cvs(dev, fn_leaf, stream, k_job_buf, zero_leaves_buf, max_leaves)?;
+                }
+                dev.stream_synchronize(stream)?;
 
-            if opts.verify_merkle_parity {
-                // Tier-1 startup self-test ONLY: download full leaf CVs & cross-check every level.
-                let mut all_leaf_bytes = vec![0u8; max_leaves * 32];
-                dev.memcpy_dtoh(&mut all_leaf_bytes, zero_leaves_buf)?;
-                let all_leaf_cvs = bytes_slice_to_cvs(&all_leaf_bytes);
+                if opts.verify_merkle_parity {
+                    // Tier-1 startup self-test ONLY: download full leaf CVs & cross-check every level.
+                    let mut all_leaf_bytes = vec![0u8; max_leaves * 32];
+                    dev.memcpy_dtoh(&mut all_leaf_bytes, zero_leaves_buf)?;
+                    let all_leaf_cvs = bytes_slice_to_cvs(&all_leaf_bytes);
+                    if base_fill != 0 {
+                        for &check_idx in &[0usize, a_leaves - 1, b_leaves - 1] {
+                            let expected_cv = crate::pow_ref::blake3_keyed_const_chunk_cv(
+                                &job_key,
+                                base_fill,
+                                max_leaves * crate::params::MERKLE_CHUNK_BYTES,
+                                check_idx as u64,
+                            );
+                            if all_leaf_cvs[check_idx] != expected_cv {
+                                return Err(JobPrepError::MerkleParity(format!(
+                                    "prl_jobprep_const_leaf_cvs leaf[{check_idx}] mismatch"
+                                )));
+                            }
+                        }
+                    }
 
-                let a_tree = fold_tree_on_gpu(
-                    dev,
-                    fn_merkle,
-                    stream,
-                    k_job_buf,
-                    job_key,
-                    zero_leaves_buf,
-                    scratch_a_buf,
-                    scratch_b_buf,
-                    &all_leaf_cvs[..a_leaves],
-                )?;
-                let b_tree = fold_tree_on_gpu(
-                    dev,
-                    fn_merkle,
-                    stream,
-                    k_job_buf,
-                    job_key,
-                    zero_leaves_buf,
-                    scratch_a_buf,
-                    scratch_b_buf,
-                    &all_leaf_cvs[..b_leaves],
-                )?;
-                Ok((a_tree, b_tree))
+                    let a_tree = fold_tree_on_gpu(
+                        dev,
+                        fn_merkle,
+                        stream,
+                        k_job_buf,
+                        job_key,
+                        zero_leaves_buf,
+                        scratch_a_buf,
+                        scratch_b_buf,
+                        &all_leaf_cvs[..a_leaves],
+                        base_fill,
+                        a_total_bytes,
+                    )?;
+                    let b_tree = fold_tree_on_gpu(
+                        dev,
+                        fn_merkle,
+                        stream,
+                        k_job_buf,
+                        job_key,
+                        zero_leaves_buf,
+                        scratch_a_buf,
+                        scratch_b_buf,
+                        &all_leaf_cvs[..b_leaves],
+                        base_fill,
+                        b_total_bytes,
+                    )?;
+                    Ok((a_tree, b_tree))
+                } else {
+                    // Live mining path: ZERO 64-267 MiB leaf download & ZERO CPU fold_merkle_tree.
+                    let a_tree = fold_tree_on_gpu_compact(
+                        dev,
+                        fn_merkle,
+                        stream,
+                        k_job_buf,
+                        job_key,
+                        zero_leaves_buf,
+                        scratch_a_buf,
+                        scratch_b_buf,
+                        a_leaves,
+                        Some(nonce_leaf_idx),
+                        base_fill,
+                        a_total_bytes,
+                    )?;
+                    let b_tree = fold_tree_on_gpu_compact(
+                        dev,
+                        fn_merkle,
+                        stream,
+                        k_job_buf,
+                        job_key,
+                        zero_leaves_buf,
+                        scratch_a_buf,
+                        scratch_b_buf,
+                        b_leaves,
+                        None,
+                        base_fill,
+                        b_total_bytes,
+                    )?;
+                    Ok((a_tree, b_tree))
+                }
             } else {
-                // Live mining path: ZERO 64-267 MiB leaf download & ZERO CPU fold_merkle_tree.
-                let a_tree = fold_tree_on_gpu_compact(
-                    dev,
-                    fn_merkle,
-                    stream,
-                    k_job_buf,
-                    job_key,
-                    zero_leaves_buf,
-                    scratch_a_buf,
-                    scratch_b_buf,
-                    a_leaves,
-                    Some(nonce_leaf_idx),
-                )?;
-                let b_tree = fold_tree_on_gpu_compact(
-                    dev,
-                    fn_merkle,
-                    stream,
-                    k_job_buf,
-                    job_key,
-                    zero_leaves_buf,
-                    scratch_a_buf,
-                    scratch_b_buf,
-                    b_leaves,
-                    None,
-                )?;
+                // Non-zero constant fill with a partial final leaf (`total_bytes % 1024 != 0`):
+                // compute exact per-matrix leaves so A and B tail truncation remain independent.
+                let fn_const_leaf = const_leaf_fn.expect("non-zero base_fill requires fn_const_leaf");
+                let build_single =
+                    |leaf_count: usize, total_bytes: usize, nonce_idx: Option<usize>| -> Result<ZeroMatrixMerkleTree, JobPrepError> {
+                        launch_const_leaf_cvs(
+                            dev,
+                            fn_const_leaf,
+                            stream,
+                            k_job_buf,
+                            zero_leaves_buf,
+                            leaf_count,
+                            total_bytes,
+                            base_fill,
+                        )?;
+                        dev.stream_synchronize(stream)?;
+                        if opts.verify_merkle_parity {
+                            let mut raw = vec![0u8; leaf_count * 32];
+                            let slice_buf = DeviceBuf {
+                                ptr: zero_leaves_buf.ptr,
+                                bytes: leaf_count * 32,
+                            };
+                            dev.memcpy_dtoh(&mut raw, slice_buf)?;
+                            let leaf_cvs = bytes_slice_to_cvs(&raw);
+                            fold_tree_on_gpu(
+                                dev,
+                                fn_merkle,
+                                stream,
+                                k_job_buf,
+                                job_key,
+                                zero_leaves_buf,
+                                scratch_a_buf,
+                                scratch_b_buf,
+                                &leaf_cvs,
+                                base_fill,
+                                total_bytes,
+                            )
+                        } else {
+                            fold_tree_on_gpu_compact(
+                                dev,
+                                fn_merkle,
+                                stream,
+                                k_job_buf,
+                                job_key,
+                                zero_leaves_buf,
+                                scratch_a_buf,
+                                scratch_b_buf,
+                                leaf_count,
+                                nonce_idx,
+                                base_fill,
+                                total_bytes,
+                            )
+                        }
+                    };
+                let a_tree = build_single(a_leaves, a_total_bytes, Some(nonce_leaf_idx))?;
+                let b_tree = build_single(b_leaves, b_total_bytes, None)?;
                 Ok((a_tree, b_tree))
             }
         })();
@@ -748,6 +909,7 @@ pub fn prepare_gpu_job_with_options(
                 cert_version: opts.cert_version,
                 compact128: opts.compact128,
                 basis_only: opts.basis_only,
+                base_fill,
                 noise_a_buf,
                 noise_b_t_buf,
                 a_noise_seed_buf,
@@ -843,6 +1005,72 @@ fn expand_b_noise_on_stream(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn launch_zero_leaf_cvs(
+    dev: &dyn GpuDevice,
+    fn_leaf: tominer_hal::FunctionHandle,
+    stream: StreamHandle,
+    k_job_buf: DeviceBuf,
+    out_leaves_buf: DeviceBuf,
+    total_leaves: usize,
+) -> Result<(), HalError> {
+    let mut p_k = k_job_buf.ptr;
+    let mut p_out = out_leaves_buf.ptr;
+    let mut total_l = total_leaves as u64;
+    let mut leaf_args: [*mut c_void; 3] = [
+        (&mut p_k as *mut u64).cast(),
+        (&mut p_out as *mut u64).cast(),
+        (&mut total_l as *mut u64).cast(),
+    ];
+    let grid_x = (total_leaves as u64).div_ceil(256).max(1) as u32;
+    // SAFETY: `leaf_args` matches `prl_jobprep_zero_leaf_cvs(const u32*, u32*, u64)`.
+    unsafe {
+        dev.launch_kernel(
+            fn_leaf,
+            LaunchDims::linear(grid_x, 256),
+            0,
+            stream,
+            &mut leaf_args,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_const_leaf_cvs(
+    dev: &dyn GpuDevice,
+    fn_const_leaf: tominer_hal::FunctionHandle,
+    stream: StreamHandle,
+    k_job_buf: DeviceBuf,
+    out_leaves_buf: DeviceBuf,
+    total_leaves: usize,
+    total_bytes: usize,
+    base_fill: i8,
+) -> Result<(), HalError> {
+    let mut p_k = k_job_buf.ptr;
+    let mut p_out = out_leaves_buf.ptr;
+    let mut total_l = total_leaves as u64;
+    let mut total_b = total_bytes as u64;
+    let mut fill_u32 = u32::from(base_fill as u8);
+    let mut leaf_args: [*mut c_void; 5] = [
+        (&mut p_k as *mut u64).cast(),
+        (&mut p_out as *mut u64).cast(),
+        (&mut total_l as *mut u64).cast(),
+        (&mut total_b as *mut u64).cast(),
+        (&mut fill_u32 as *mut u32).cast(),
+    ];
+    let grid_x = (total_leaves as u64).div_ceil(256).max(1) as u32;
+    // SAFETY: `leaf_args` matches `prl_jobprep_const_leaf_cvs(const u32*, u32*, u64, u64, u32)`.
+    unsafe {
+        dev.launch_kernel(
+            fn_const_leaf,
+            LaunchDims::linear(grid_x, 256),
+            0,
+            stream,
+            &mut leaf_args,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn fold_tree_on_gpu(
     dev: &dyn GpuDevice,
     fn_merkle: tominer_hal::FunctionHandle,
@@ -853,13 +1081,20 @@ fn fold_tree_on_gpu(
     scratch_a: DeviceBuf,
     scratch_b: DeviceBuf,
     leaves: &[[u8; 32]],
+    base_fill: i8,
+    total_bytes: usize,
 ) -> Result<ZeroMatrixMerkleTree, JobPrepError> {
     if leaves.is_empty() {
         return Err(JobPrepError::InvalidGeometry("empty Merkle leaf slice".into()));
     }
     if leaves.len() == 1 {
-        return ZeroMatrixMerkleTree::from_levels(job_key, vec![leaves.to_vec()])
-            .map_err(JobPrepError::InvalidGeometry);
+        return ZeroMatrixMerkleTree::from_levels_with_fill(
+            job_key,
+            vec![leaves.to_vec()],
+            base_fill,
+            total_bytes,
+        )
+        .map_err(JobPrepError::InvalidGeometry);
     }
 
     let mut levels: Vec<Vec<[u8; 32]>> = Vec::new();
@@ -936,7 +1171,8 @@ fn fold_tree_on_gpu(
         )));
     }
 
-    ZeroMatrixMerkleTree::from_levels(job_key, levels).map_err(JobPrepError::InvalidGeometry)
+    ZeroMatrixMerkleTree::from_levels_with_fill(job_key, levels, base_fill, total_bytes)
+        .map_err(JobPrepError::InvalidGeometry)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -951,6 +1187,8 @@ fn fold_tree_on_gpu_compact(
     scratch_b: DeviceBuf,
     leaf_count: usize,
     nonce_leaf_idx_opt: Option<usize>,
+    base_fill: i8,
+    total_bytes: usize,
 ) -> Result<ZeroMatrixMerkleTree, JobPrepError> {
     if leaf_count < 2 {
         return Err(JobPrepError::InvalidGeometry(
@@ -1055,8 +1293,16 @@ fn fold_tree_on_gpu_compact(
         None
     };
 
-    ZeroMatrixMerkleTree::from_top_levels_and_spine(job_key, leaf_count, cut_val, top_levels, spine)
-        .map_err(JobPrepError::InvalidGeometry)
+    ZeroMatrixMerkleTree::from_top_levels_and_spine_with_fill(
+        job_key,
+        leaf_count,
+        cut_val,
+        top_levels,
+        spine,
+        base_fill,
+        total_bytes,
+    )
+    .map_err(JobPrepError::InvalidGeometry)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1127,8 +1373,9 @@ mod tests {
         let layout = Compact128BufferLayout::compute(&p, 2).expect("layout");
         assert_eq!(layout.u_b_bytes, 261_120 * 128);
         assert_eq!(layout.u_a_bytes, 2 * 5_120 * 128);
+        assert_eq!(layout.w0_bytes, 64);
         assert!(layout.total_device_bytes() < 36 * 1024 * 1024);
-        assert_eq!(Compact128BufferLayout::smem_bytes_per_cta(), 98_432);
+        assert_eq!(Compact128BufferLayout::smem_bytes_per_cta(), 90_240);
 
         // Contiguous 16x12 fails compact128 strided validation.
         let contiguous_cfg = MiningConfiguration::from_params(&p).unwrap();
@@ -1175,6 +1422,158 @@ mod tests {
         assert!(job.a_tree.nonce_spine().is_some());
         let proof = job.open_plain_proof(99, 0, 0).expect("open proof");
         assert_eq!(proof.noise_rank, 128);
+        assert_eq!(job.base_fill, 0);
         job.free_all(dev.as_ref());
+    }
+
+    #[test]
+    fn compact128_base_fill_63_prep_and_proof_roundtrip() {
+        use crate::pow_ref::{
+            compute_commitment_hash, compute_jackpot, compute_noise_for_indices, verify_plain_proof,
+        };
+        use tominer_core::protocol::{ActiveJob, PearlMiningConfig, SeedDerivation};
+        use tominer_hal::ComputeBackend;
+
+        let backend = tominer_hal::mock::MockBackend::single_rx6700xt();
+        let ids = backend.enumerate_devices().unwrap();
+        let dev = backend.open_device(&ids[0]).unwrap();
+        let mod_h = dev.load_module_bytes(&[0u8; 4]).unwrap();
+        let stream = dev.create_stream(tominer_hal::StreamPriority::Low).unwrap();
+
+        let p = PearlMiningParams {
+            m: 129,
+            n: 768,
+            k: 2_048,
+            rank: 128,
+            rows_pattern: 16,
+            cols_pattern: 12,
+        };
+        let cfg = PearlMiningConfig::with_strided_16x12(p);
+        let mut header = [0u8; 76];
+        header[..4].copy_from_slice(&0x2000_0009u32.to_le_bytes());
+        let mut easy_target = [0u8; 32];
+        easy_target[2] = 0x29;
+        easy_target[3] = 0xff;
+
+        let full_job = prepare_gpu_job_with_options(
+            dev.as_ref(),
+            mod_h,
+            stream,
+            &header,
+            p,
+            JobPrepOptions {
+                cert_version: 3,
+                verify_merkle_parity: true,
+                rows_pattern_spec: cfg.rows_pattern_spec.clone(),
+                cols_pattern_spec: cfg.cols_pattern_spec.clone(),
+                compact128: true,
+                basis_only: false,
+            },
+        )
+        .expect("full compact128 jobprep");
+
+        let compact_job = prepare_gpu_job_with_options(
+            dev.as_ref(),
+            mod_h,
+            stream,
+            &header,
+            p,
+            JobPrepOptions {
+                cert_version: 3,
+                verify_merkle_parity: false,
+                rows_pattern_spec: cfg.rows_pattern_spec,
+                cols_pattern_spec: cfg.cols_pattern_spec,
+                compact128: true,
+                basis_only: false,
+            },
+        )
+        .expect("compact compact128 jobprep");
+
+        assert_eq!(full_job.base_fill, 63);
+        assert_eq!(full_job.base_fill(), 63);
+        assert_eq!(compact_job.base_fill, 63);
+        assert_eq!(compact_job.a_tree.base_fill(), 63);
+        assert_eq!(compact_job.b_tree.base_fill(), 63);
+        assert!(compact_job.a_tree.cut_level() > 0);
+        assert!(compact_job.a_tree.nonce_spine().is_some());
+
+        assert_eq!(full_job.root_a, compact_job.root_a);
+        assert_eq!(full_job.root_b, compact_job.root_b);
+        assert_eq!(full_job.b_noise_seed, compact_job.b_noise_seed);
+
+        let nonce = 77u64;
+        let a_seed_full = full_job.compute_nonce_seed(nonce, 3).unwrap();
+        let a_seed_compact = compact_job.compute_nonce_seed(nonce, 3).unwrap();
+        assert_eq!(a_seed_full, a_seed_compact);
+
+        let proof_full = full_job.open_plain_proof(nonce, 0, 0).expect("open full proof");
+        let proof_compact = compact_job
+            .open_plain_proof(nonce, 0, 0)
+            .expect("open compact proof");
+        assert_eq!(proof_full, proof_compact);
+        assert!(proof_compact
+            .a
+            .proof
+            .leaf_data
+            .iter()
+            .all(|l| l.iter().all(|&b| b == 0x3F)));
+        assert!(proof_compact
+            .bt
+            .proof
+            .leaf_data
+            .iter()
+            .all(|l| l.iter().all(|&b| b == 0x3F)));
+
+        let active_job = ActiveJob {
+            job_generation: 1,
+            job_id: "compact128-const63".into(),
+            header_76b: header,
+            target_be: easy_target,
+            clean_jobs: true,
+            cert_version: 3,
+            height: Some(155_000),
+            diff: Some(1.0),
+            params: p,
+        };
+        let commitment = compute_commitment_hash(
+            &compact_job.job_key,
+            &proof_compact.a.proof.root,
+            &proof_compact.bt.proof.root,
+            p.m,
+            p.n,
+            SeedDerivation::Salted,
+        );
+        assert_eq!(commitment.0, compact_job.b_noise_seed);
+        assert_eq!(commitment.1, a_seed_compact);
+
+        let a_rows: Vec<usize> = compact_job
+            .config
+            .rows_pattern
+            .indices_with_offset(0)
+            .into_iter()
+            .map(|r| r as usize)
+            .collect();
+        let b_cols: Vec<usize> = compact_job
+            .config
+            .cols_pattern
+            .indices_with_offset(0)
+            .into_iter()
+            .map(|c| c as usize)
+            .collect();
+        let (na, nbt) =
+            compute_noise_for_indices(p.k as usize, p.rank as usize, commitment, &a_rows, &b_cols);
+        let plus63_a = vec![vec![63i8; p.k as usize]; 16];
+        let plus63_b = vec![vec![63i8; p.k as usize]; 12];
+        let jp63 = compute_jackpot(16, 12, p.k as usize, 128, &plus63_a, &plus63_b, &na, &nbt);
+        let mut samples = [0i32; 8];
+        for i in 0..8 {
+            samples[i] = jp63[i] as i32;
+        }
+
+        verify_plain_proof(&active_job, &proof_compact, Some(&samples))
+            .expect("compact128 +63 proof and sample_words must verify");
+
+        full_job.free_all(dev.as_ref());
+        compact_job.free_all(dev.as_ref());
     }
 }

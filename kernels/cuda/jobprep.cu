@@ -98,6 +98,43 @@ extern "C" __global__ void prl_jobprep_zero_leaf_cvs(
     }
 }
 
+// Computes keyed BLAKE3 chunk chaining values for `total_leaves` constant-fill 1024-byte leaves
+// (`fill_byte` across valid bytes up to `total_bytes`, zero-padded past `total_bytes` on a partial
+// final leaf).
+extern "C" __global__ void prl_jobprep_const_leaf_cvs(
+    const uint32_t* __restrict__ k_job_words,
+    uint32_t*       __restrict__ out_leaf_cvs,
+    uint64_t                     total_leaves,
+    uint64_t                     total_bytes,
+    uint32_t                     fill_byte
+) {
+    __shared__ uint32_t s_k_job[8];
+    if (threadIdx.x < 8u) {
+        s_k_job[threadIdx.x] = k_job_words[threadIdx.x];
+    }
+    __syncthreads();
+
+    uint64_t leaf_idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (leaf_idx >= total_leaves) {
+        return;
+    }
+
+    uint32_t cv[8];
+    blake3_keyed_const_chunk_cv(
+        s_k_job,
+        static_cast<uint8_t>(fill_byte & 0xFFu),
+        total_bytes,
+        leaf_idx,
+        cv
+    );
+
+    uint32_t* dst_cv = out_leaf_cvs + leaf_idx * 8ull;
+    #pragma unroll
+    for (uint32_t w = 0u; w < 8u; ++w) {
+        dst_cv[w] = cv[w];
+    }
+}
+
 // Folds one level of the binary keyed BLAKE3 Merkle tree.
 // Matches `pearl-blake3::MerkleTree`: odd trailing nodes are promoted unchanged (`out[last] = in[last]`).
 // Set `is_root != 0` on the final 2->1 reduction level.

@@ -229,6 +229,78 @@ __device__ __forceinline__ void blake3_keyed_zero_chunk_cv(
     }
 }
 
+// Hashes a 1024-byte constant-fill chunk (`fill_byte` across valid bytes up to `total_bytes`,
+// zero-padded beyond `total_bytes` on a partial final leaf) with KEYED_HASH (no ROOT flag).
+__device__ __forceinline__ void blake3_keyed_const_chunk_cv(
+    const uint32_t key_words[8],
+    uint8_t fill_byte,
+    uint64_t total_bytes,
+    uint64_t chunk_counter,
+    uint32_t out_cv[8]
+) {
+    uint32_t cv[8];
+    #pragma unroll
+    for (uint32_t i = 0; i < 8u; ++i) {
+        cv[i] = key_words[i];
+    }
+
+    uint64_t leaf_start = chunk_counter << 10;
+    uint64_t rem_bytes = (total_bytes > leaf_start) ? (total_bytes - leaf_start) : 0ull;
+    uint32_t valid = (rem_bytes >= 1024ull) ? 1024u : static_cast<uint32_t>(rem_bytes);
+    uint32_t fill_word = 0x01010101u * static_cast<uint32_t>(fill_byte);
+
+    if (valid == 1024u) {
+        uint32_t block[16];
+        #pragma unroll
+        for (uint32_t w = 0; w < 16u; ++w) {
+            block[w] = fill_word;
+        }
+        for (uint32_t blk = 0; blk < 16u; ++blk) {
+            uint32_t flags = FLAG_KEYED_HASH
+                           | ((blk == 0u) ? FLAG_CHUNK_START : 0u)
+                           | ((blk == 15u) ? FLAG_CHUNK_END : 0u);
+            uint32_t out16[16];
+            blake3_compress(cv, block, chunk_counter, 64u, flags, out16);
+            #pragma unroll
+            for (uint32_t i = 0; i < 8u; ++i) {
+                cv[i] = out16[i];
+            }
+        }
+    } else {
+        for (uint32_t blk = 0; blk < 16u; ++blk) {
+            uint32_t block[16];
+            uint32_t blk_start = blk << 6;
+            #pragma unroll
+            for (uint32_t w = 0; w < 16u; ++w) {
+                uint32_t w_start = blk_start + (w << 2);
+                if (w_start + 4u <= valid) {
+                    block[w] = fill_word;
+                } else if (w_start >= valid) {
+                    block[w] = 0u;
+                } else {
+                    uint32_t rem = valid - w_start;
+                    uint32_t mask = (1u << (rem << 3)) - 1u;
+                    block[w] = fill_word & mask;
+                }
+            }
+            uint32_t flags = FLAG_KEYED_HASH
+                           | ((blk == 0u) ? FLAG_CHUNK_START : 0u)
+                           | ((blk == 15u) ? FLAG_CHUNK_END : 0u);
+            uint32_t out16[16];
+            blake3_compress(cv, block, chunk_counter, 64u, flags, out16);
+            #pragma unroll
+            for (uint32_t i = 0; i < 8u; ++i) {
+                cv[i] = out16[i];
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t i = 0; i < 8u; ++i) {
+        out_cv[i] = cv[i];
+    }
+}
+
 // Combines two 32-byte chaining values into a keyed parent CV (or root digest).
 __device__ __forceinline__ void blake3_keyed_parent_cv(
     const uint32_t key_words[8],

@@ -675,6 +675,24 @@ pub fn blake3_keyed_chunk_cv(
     words_to_bytes_le(&cv)
 }
 
+/// Constructs a `1,024 B` constant-fill leaf chunk for `leaf_idx`, filled with `base_fill as u8`
+/// up to `total_bytes` and zero-padded past `total_bytes` on a partial final leaf.
+pub fn const_leaf_bytes(
+    base_fill: i8,
+    total_bytes: usize,
+    leaf_idx: usize,
+) -> [u8; MERKLE_CHUNK_BYTES] {
+    let mut chunk = [0u8; MERKLE_CHUNK_BYTES];
+    if base_fill != 0 {
+        let leaf_start = leaf_idx.saturating_mul(MERKLE_CHUNK_BYTES);
+        let valid = total_bytes
+            .saturating_sub(leaf_start)
+            .min(MERKLE_CHUNK_BYTES);
+        chunk[..valid].fill(base_fill as u8);
+    }
+    chunk
+}
+
 /// Computes the keyed BLAKE3 chunk chaining value for an all-zero `1,024 B` chunk at `chunk_counter`.
 pub fn blake3_keyed_zero_chunk_cv(key: &[u8; 32], chunk_counter: u64) -> [u8; 32] {
     let mut cv = bytes_to_words_le(key);
@@ -687,6 +705,167 @@ pub fn blake3_keyed_zero_chunk_cv(key: &[u8; 32], chunk_counter: u64) -> [u8; 32
         cv.copy_from_slice(&out16[..8]);
     }
     words_to_bytes_le(&cv)
+}
+
+/// Computes the keyed BLAKE3 chunk chaining value for a constant-fill `1,024 B` chunk at
+/// `chunk_counter` (`base_fill as u8` across valid matrix bytes up to `total_bytes`, zero-padded
+/// beyond `total_bytes` on a partial final leaf).
+pub fn blake3_keyed_const_chunk_cv(
+    key: &[u8; 32],
+    base_fill: i8,
+    total_bytes: usize,
+    chunk_counter: u64,
+) -> [u8; 32] {
+    if base_fill == 0 {
+        return blake3_keyed_zero_chunk_cv(key, chunk_counter);
+    }
+    let leaf_start = chunk_counter.saturating_mul(MERKLE_CHUNK_BYTES as u64);
+    let valid = (total_bytes as u64)
+        .saturating_sub(leaf_start)
+        .min(MERKLE_CHUNK_BYTES as u64);
+    if valid == MERKLE_CHUNK_BYTES as u64 {
+        let mut cv = bytes_to_words_le(key);
+        let fill_word = u32::from_le_bytes([base_fill as u8; 4]);
+        let block = [fill_word; 16];
+        for blk in 0..16usize {
+            let flags = FLAG_KEYED_HASH
+                | if blk == 0 { FLAG_CHUNK_START } else { 0 }
+                | if blk == 15 { FLAG_CHUNK_END } else { 0 };
+            let out16 = blake3_compress(&cv, &block, chunk_counter, 64, flags);
+            cv.copy_from_slice(&out16[..8]);
+        }
+        return words_to_bytes_le(&cv);
+    }
+    let chunk = const_leaf_bytes(base_fill, total_bytes, chunk_counter as usize);
+    blake3_keyed_chunk_cv(key, &chunk, chunk_counter)
+}
+
+#[inline(always)]
+fn g_mix_const_x8(
+    state: &mut [[u32; 8]; 16],
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    fill_word: u32,
+) {
+    for l in 0..8 {
+        state[a][l] = state[a][l].wrapping_add(state[b][l]).wrapping_add(fill_word);
+        state[d][l] = (state[d][l] ^ state[a][l]).rotate_right(16);
+        state[c][l] = state[c][l].wrapping_add(state[d][l]);
+        state[b][l] = (state[b][l] ^ state[c][l]).rotate_right(12);
+        state[a][l] = state[a][l].wrapping_add(state[b][l]).wrapping_add(fill_word);
+        state[d][l] = (state[d][l] ^ state[a][l]).rotate_right(8);
+        state[c][l] = state[c][l].wrapping_add(state[d][l]);
+        state[b][l] = (state[b][l] ^ state[c][l]).rotate_right(7);
+    }
+}
+
+/// Computes 8 consecutive full `1,024 B` constant-fill chunk CVs in lockstep for SIMD vectorization.
+/// Because all 16 message words equal `fill_word`, BLAKE3 message permutation is a no-op.
+fn blake3_keyed_const_chunk_cvs_x8(
+    key_words: &[u32; 8],
+    fill_word: u32,
+    start_counter: u64,
+) -> [[u8; 32]; 8] {
+    let mut cv = [
+        [key_words[0]; 8],
+        [key_words[1]; 8],
+        [key_words[2]; 8],
+        [key_words[3]; 8],
+        [key_words[4]; 8],
+        [key_words[5]; 8],
+        [key_words[6]; 8],
+        [key_words[7]; 8],
+    ];
+    let mut t0 = [0u32; 8];
+    let mut t1 = [0u32; 8];
+    for l in 0..8 {
+        let ctr = start_counter + l as u64;
+        t0[l] = ctr as u32;
+        t1[l] = (ctr >> 32) as u32;
+    }
+
+    for blk in 0..16usize {
+        let flags = FLAG_KEYED_HASH
+            | if blk == 0 { FLAG_CHUNK_START } else { 0 }
+            | if blk == 15 { FLAG_CHUNK_END } else { 0 };
+        let mut state = [
+            cv[0],
+            cv[1],
+            cv[2],
+            cv[3],
+            cv[4],
+            cv[5],
+            cv[6],
+            cv[7],
+            [BLAKE3_IV[0]; 8],
+            [BLAKE3_IV[1]; 8],
+            [BLAKE3_IV[2]; 8],
+            [BLAKE3_IV[3]; 8],
+            t0,
+            t1,
+            [64u32; 8],
+            [flags; 8],
+        ];
+        for _ in 0..7 {
+            g_mix_const_x8(&mut state, 0, 4, 8, 12, fill_word);
+            g_mix_const_x8(&mut state, 1, 5, 9, 13, fill_word);
+            g_mix_const_x8(&mut state, 2, 6, 10, 14, fill_word);
+            g_mix_const_x8(&mut state, 3, 7, 11, 15, fill_word);
+            g_mix_const_x8(&mut state, 0, 5, 10, 15, fill_word);
+            g_mix_const_x8(&mut state, 1, 6, 11, 12, fill_word);
+            g_mix_const_x8(&mut state, 2, 7, 8, 13, fill_word);
+            g_mix_const_x8(&mut state, 3, 4, 9, 14, fill_word);
+        }
+        for i in 0..8 {
+            for l in 0..8 {
+                cv[i][l] = state[i][l] ^ state[i + 8][l];
+            }
+        }
+    }
+
+    let mut out = [[0u8; 32]; 8];
+    for l in 0..8 {
+        let words = [
+            cv[0][l], cv[1][l], cv[2][l], cv[3][l],
+            cv[4][l], cv[5][l], cv[6][l], cv[7][l],
+        ];
+        out[l] = words_to_bytes_le(&words);
+    }
+    out
+}
+
+fn compute_const_leaf_range(
+    key: &[u8; 32],
+    base_fill: i8,
+    total_bytes: usize,
+    start_leaf: usize,
+    end_leaf: usize,
+) -> Vec<[u8; 32]> {
+    let count = end_leaf.saturating_sub(start_leaf);
+    let mut out = Vec::with_capacity(count);
+    let key_words = bytes_to_words_le(key);
+    let fill_word = u32::from_le_bytes([base_fill as u8; 4]);
+    let full_leaves = total_bytes / MERKLE_CHUNK_BYTES;
+    let simd_end = end_leaf.min(full_leaves);
+
+    let mut idx = start_leaf;
+    while idx + 8 <= simd_end {
+        let batch = blake3_keyed_const_chunk_cvs_x8(&key_words, fill_word, idx as u64);
+        out.extend_from_slice(&batch);
+        idx += 8;
+    }
+    while idx < end_leaf {
+        out.push(blake3_keyed_const_chunk_cv(
+            key,
+            base_fill,
+            total_bytes,
+            idx as u64,
+        ));
+        idx += 1;
+    }
+    out
 }
 
 /// Combines two 32-byte chaining values into a keyed parent CV (or final root digest).
@@ -768,11 +947,11 @@ pub fn compute_commitment_hash(
     (b_noise_seed, a_noise_seed)
 }
 
-/// Precomputes the `8` leaf CVs and 3-level subtree root of an `8,192 B` zero-seed prefix.
-pub fn compute_zero_cv_cache(k_job: &[u8; 32]) -> ZeroCvCache {
+/// Precomputes the `8` leaf CVs and 3-level subtree root of an `8,192 B` constant-fill prefix.
+pub fn compute_const_cv_cache(k_job: &[u8; 32], base_fill: i8) -> ZeroCvCache {
     let mut leaf_cvs = [[0u8; 32]; ZERO_SEED_CHUNKS];
     for (i, cv) in leaf_cvs.iter_mut().enumerate() {
-        *cv = blake3_keyed_zero_chunk_cv(k_job, i as u64);
+        *cv = blake3_keyed_const_chunk_cv(k_job, base_fill, ZERO_SEED_REGION_BYTES, i as u64);
     }
 
     let mut lvl1 = [[0u8; 32]; 4];
@@ -793,10 +972,21 @@ pub fn compute_zero_cv_cache(k_job: &[u8; 32]) -> ZeroCvCache {
     }
 }
 
+/// Precomputes the `8` leaf CVs and 3-level subtree root of an `8,192 B` zero-seed prefix.
+pub fn compute_zero_cv_cache(k_job: &[u8; 32]) -> ZeroCvCache {
+    compute_const_cv_cache(k_job, 0)
+}
+
+/// Reference check confirming uncached `8,192 B` constant-fill `blake3::keyed_hash` matches
+/// [`compute_const_cv_cache`].
+pub fn uncached_const_seed_root(k_job: &[u8; 32], base_fill: i8) -> [u8; 32] {
+    let filled = [base_fill as u8; ZERO_SEED_REGION_BYTES];
+    *blake3::keyed_hash(k_job, &filled).as_bytes()
+}
+
 /// Reference check confirming uncached `8,192 B` all-zero `blake3::keyed_hash` equals [`compute_zero_cv_cache`].
 pub fn uncached_zero_seed_root(k_job: &[u8; 32]) -> [u8; 32] {
-    let zeros = [0u8; ZERO_SEED_REGION_BYTES];
-    *blake3::keyed_hash(k_job, &zeros).as_bytes()
+    uncached_const_seed_root(k_job, 0)
 }
 
 // ── Exact `pearl-blake3` Merkle Tree & Multi-Leaf Proof Operations ─────────
@@ -925,19 +1115,21 @@ pub fn merkle_level_len(total_leaves: usize, lvl: usize) -> usize {
     ((total_leaves - 1) >> lvl) + 1
 }
 
-/// Computes the exact all-zero `pearl-blake3` subtree node at `(target_lvl, target_idx)` on demand
-/// without materializing the full tree on the host.
+/// Computes the exact constant-fill `pearl-blake3` subtree node at `(target_lvl, target_idx)` on
+/// demand without materializing the full tree on the host.
 ///
 /// Correctly sets `is_root = false` for all subtrees strictly below the full tree's single root
 /// level even when a partial odd-tail block happens to contain 2 leaves.
-pub fn compute_zero_subtree_node(
+pub fn compute_const_subtree_node(
     key: &[u8; 32],
     total_leaves: usize,
+    base_fill: i8,
+    total_bytes: usize,
     target_lvl: usize,
     target_idx: usize,
 ) -> [u8; 32] {
     if target_lvl == 0 {
-        return blake3_keyed_zero_chunk_cv(key, target_idx as u64);
+        return blake3_keyed_const_chunk_cv(key, base_fill, total_bytes, target_idx as u64);
     }
 
     let shift = target_lvl.min(usize::BITS as usize - 1);
@@ -946,14 +1138,17 @@ pub fn compute_zero_subtree_node(
 
     let count = end_leaf.saturating_sub(start_leaf);
     let mut cur: Vec<[u8; 32]> = if count >= 128 {
-        (start_leaf..end_leaf)
+        let num_chunks = count.div_ceil(64);
+        (0..num_chunks)
             .into_par_iter()
-            .map(|idx| blake3_keyed_zero_chunk_cv(key, idx as u64))
+            .flat_map(|c| {
+                let s = start_leaf + c * 64;
+                let e = (s + 64).min(end_leaf);
+                compute_const_leaf_range(key, base_fill, total_bytes, s, e)
+            })
             .collect()
     } else {
-        (start_leaf..end_leaf)
-            .map(|idx| blake3_keyed_zero_chunk_cv(key, idx as u64))
-            .collect()
+        compute_const_leaf_range(key, base_fill, total_bytes, start_leaf, end_leaf)
     };
 
     for step in 0..target_lvl {
@@ -989,7 +1184,26 @@ pub fn compute_zero_subtree_node(
     cur.first().copied().unwrap_or([0u8; 32])
 }
 
-/// Precomputed all-zero matrix Merkle tree allowing sub-microsecond single-leaf nonce patching and proofs.
+/// Computes the exact all-zero `pearl-blake3` subtree node at `(target_lvl, target_idx)` on demand
+/// without materializing the full tree on the host.
+pub fn compute_zero_subtree_node(
+    key: &[u8; 32],
+    total_leaves: usize,
+    target_lvl: usize,
+    target_idx: usize,
+) -> [u8; 32] {
+    compute_const_subtree_node(
+        key,
+        total_leaves,
+        0,
+        total_leaves.saturating_mul(MERKLE_CHUNK_BYTES),
+        target_lvl,
+        target_idx,
+    )
+}
+
+/// Precomputed constant-fill matrix Merkle tree (default `base_fill = 0i8` or `63i8` (`0x3F`) for
+/// `compact128`) allowing sub-microsecond single-leaf nonce patching and proofs.
 ///
 /// Supports both full level storage (`cut_level == 0`) and compact sparse storage (`cut_level > 0`,
 /// keeping only top levels `cut_level..=top` plus an optional O(log N) [`NonceSpineCache`]) with
@@ -1001,25 +1215,53 @@ pub struct ZeroMatrixMerkleTree {
     pub levels: Vec<Vec<[u8; 32]>>,
     cut_level: usize,
     nonce_spine: Option<NonceSpineCache>,
+    base_fill: i8,
+    total_bytes: usize,
 }
 
 impl ZeroMatrixMerkleTree {
-    /// Wraps full GPU-computed or CPU-computed Merkle levels (`cut_level = 0`).
+    /// Wraps full GPU-computed or CPU-computed zero-fill Merkle levels (`cut_level = 0`).
     pub fn from_levels(key: [u8; 32], levels: Vec<Vec<[u8; 32]>>) -> Result<Self, String> {
+        let total_leaves = levels.first().map(|l| l.len()).unwrap_or(0);
+        Self::from_levels_with_fill(
+            key,
+            levels,
+            0,
+            total_leaves.saturating_mul(MERKLE_CHUNK_BYTES),
+        )
+    }
+
+    /// Wraps full GPU-computed or CPU-computed constant-fill Merkle levels (`cut_level = 0`).
+    pub fn from_levels_with_fill(
+        key: [u8; 32],
+        levels: Vec<Vec<[u8; 32]>>,
+        base_fill: i8,
+        total_bytes: usize,
+    ) -> Result<Self, String> {
         if levels.is_empty() || levels[0].len() < 2 {
             return Err("ZeroMatrixMerkleTree requires >= 2 leaves".to_string());
         }
+        if !(-64..=64).contains(&base_fill) {
+            return Err(format!("base_fill={base_fill} out of consensus range [-64, 64]"));
+        }
         let total_leaves = levels[0].len();
+        if total_bytes.div_ceil(MERKLE_CHUNK_BYTES) != total_leaves {
+            return Err(format!(
+                "total_bytes={total_bytes} does not match total_leaves={total_leaves}"
+            ));
+        }
         Ok(Self {
             key,
             total_leaves,
             levels,
             cut_level: 0,
             nonce_spine: None,
+            base_fill,
+            total_bytes,
         })
     }
 
-    /// Wraps compact top-level Merkle hashes (`cut_level..=top`) and an optional O(log N)
+    /// Wraps compact top-level zero-fill Merkle hashes (`cut_level..=top`) and an optional O(log N)
     /// [`NonceSpineCache`], avoiding keeping `total_leaves` (`64–267 MiB`) on host memory.
     pub fn from_top_levels_and_spine(
         key: [u8; 32],
@@ -1028,8 +1270,38 @@ impl ZeroMatrixMerkleTree {
         top_levels: Vec<Vec<[u8; 32]>>,
         nonce_spine: Option<NonceSpineCache>,
     ) -> Result<Self, String> {
+        Self::from_top_levels_and_spine_with_fill(
+            key,
+            total_leaves,
+            cut_level,
+            top_levels,
+            nonce_spine,
+            0,
+            total_leaves.saturating_mul(MERKLE_CHUNK_BYTES),
+        )
+    }
+
+    /// Wraps compact top-level constant-fill Merkle hashes (`cut_level..=top`) and an optional
+    /// O(log N) [`NonceSpineCache`].
+    pub fn from_top_levels_and_spine_with_fill(
+        key: [u8; 32],
+        total_leaves: usize,
+        cut_level: usize,
+        top_levels: Vec<Vec<[u8; 32]>>,
+        nonce_spine: Option<NonceSpineCache>,
+        base_fill: i8,
+        total_bytes: usize,
+    ) -> Result<Self, String> {
         if total_leaves < 2 {
             return Err("ZeroMatrixMerkleTree requires >= 2 leaves".to_string());
+        }
+        if !(-64..=64).contains(&base_fill) {
+            return Err(format!("base_fill={base_fill} out of consensus range [-64, 64]"));
+        }
+        if total_bytes.div_ceil(MERKLE_CHUNK_BYTES) != total_leaves {
+            return Err(format!(
+                "total_bytes={total_bytes} does not match total_leaves={total_leaves}"
+            ));
         }
         if top_levels.is_empty() || top_levels.last().map(|l| l.len()) != Some(1) {
             return Err("top_levels must terminate in single root level".to_string());
@@ -1057,28 +1329,72 @@ impl ZeroMatrixMerkleTree {
             levels: top_levels,
             cut_level,
             nonce_spine,
+            base_fill,
+            total_bytes,
         })
     }
 
     /// Constructs a minimal sparse tree backed solely by an O(log N) [`NonceSpineCache`]
     /// (`<= 768 B` payload + `32 B` root) and lazy CPU subtree computation on share hits.
     pub fn from_nonce_spine(spine: NonceSpineCache) -> Result<Self, String> {
+        let total_bytes = spine.total_leaves.saturating_mul(MERKLE_CHUNK_BYTES);
+        Self::from_nonce_spine_with_fill(spine, 0, total_bytes)
+    }
+
+    /// Constructs a minimal sparse constant-fill tree backed solely by a [`NonceSpineCache`].
+    pub fn from_nonce_spine_with_fill(
+        spine: NonceSpineCache,
+        base_fill: i8,
+        total_bytes: usize,
+    ) -> Result<Self, String> {
         let cut_level = NonceSpineCache::num_transitions(spine.total_leaves);
         let root_vec = vec![vec![spine.unpatched_root]];
-        Self::from_top_levels_and_spine(
+        Self::from_top_levels_and_spine_with_fill(
             spine.key,
             spine.total_leaves,
             cut_level,
             root_vec,
             Some(spine),
+            base_fill,
+            total_bytes,
         )
     }
 
-    /// Reference CPU builder (useful in unit tests and verification).
+    /// Reference CPU builder for all-zero (`0x00`) constant matrices.
     pub fn build_zero_tree(key: [u8; 32], total_leaves: usize) -> Self {
-        let leaf_cvs: Vec<[u8; 32]> = (0..total_leaves as u64)
+        Self::build_const_tree(
+            key,
+            total_leaves,
+            0,
+            total_leaves.saturating_mul(MERKLE_CHUNK_BYTES),
+        )
+    }
+
+    /// Reference CPU builder for arbitrary constant-fill (`base_fill in -64..=64`) matrices,
+    /// truncating the final partial leaf at `total_bytes` with `0u8` padding if needed.
+    pub fn build_const_tree(
+        key: [u8; 32],
+        total_leaves: usize,
+        base_fill: i8,
+        total_bytes: usize,
+    ) -> Self {
+        assert!(
+            (-64..=64).contains(&base_fill),
+            "base_fill={base_fill} out of consensus range [-64, 64]"
+        );
+        assert_eq!(
+            total_bytes.div_ceil(MERKLE_CHUNK_BYTES),
+            total_leaves,
+            "total_bytes={total_bytes} incompatible with total_leaves={total_leaves}"
+        );
+        let num_chunks = total_leaves.div_ceil(64);
+        let leaf_cvs: Vec<[u8; 32]> = (0..num_chunks)
             .into_par_iter()
-            .map(|idx| blake3_keyed_zero_chunk_cv(&key, idx))
+            .flat_map(|c| {
+                let s = c * 64;
+                let e = (s + 64).min(total_leaves);
+                compute_const_leaf_range(&key, base_fill, total_bytes, s, e)
+            })
             .collect();
         let levels = fold_merkle_tree(&key, &leaf_cvs);
         Self {
@@ -1087,7 +1403,174 @@ impl ZeroMatrixMerkleTree {
             levels,
             cut_level: 0,
             nonce_spine: None,
+            base_fill,
+            total_bytes,
         }
+    }
+
+    /// Streaming Rayon builder producing a compact sparse constant-fill tree (`<= cut_limit` nodes
+    /// at `cut_level >= 1` plus optional [`NonceSpineCache`]) without storing all `total_leaves`
+    /// CVs in host RAM.
+    pub fn build_const_tree_compact(
+        key: [u8; 32],
+        total_leaves: usize,
+        base_fill: i8,
+        total_bytes: usize,
+        cut_limit: usize,
+        nonce_leaf_idx_opt: Option<usize>,
+    ) -> Result<Self, String> {
+        if total_leaves < 2 {
+            return Err("ZeroMatrixMerkleTree requires >= 2 leaves".to_string());
+        }
+        if !(-64..=64).contains(&base_fill) {
+            return Err(format!("base_fill={base_fill} out of consensus range [-64, 64]"));
+        }
+        if total_bytes.div_ceil(MERKLE_CHUNK_BYTES) != total_leaves {
+            return Err(format!(
+                "total_bytes={total_bytes} does not match total_leaves={total_leaves}"
+            ));
+        }
+        if let Some(idx) = nonce_leaf_idx_opt {
+            if idx >= total_leaves {
+                return Err(format!(
+                    "nonce_leaf_idx={idx} out of bounds for total_leaves={total_leaves}"
+                ));
+            }
+        }
+
+        if total_leaves == 2 {
+            let leaves = compute_const_leaf_range(&key, base_fill, total_bytes, 0, 2);
+            let root = blake3_keyed_parent_cv(&key, &leaves[0], &leaves[1], true);
+            if let Some(idx) = nonce_leaf_idx_opt {
+                let sib = if idx == 0 { leaves[1] } else { leaves[0] };
+                let spine = NonceSpineCache {
+                    key,
+                    total_leaves: 2,
+                    leaf_idx: idx,
+                    unpatched_root: root,
+                    siblings: vec![Some(sib)],
+                };
+                return Self::from_nonce_spine_with_fill(spine, base_fill, total_bytes);
+            }
+            return Self::from_top_levels_and_spine_with_fill(
+                key,
+                2,
+                1,
+                vec![vec![root]],
+                None,
+                base_fill,
+                total_bytes,
+            );
+        }
+
+        let eff_limit = cut_limit.max(2);
+        let mut cut_level = 1usize;
+        while merkle_level_len(total_leaves, cut_level) > eff_limit {
+            cut_level += 1;
+        }
+        let num_blocks = merkle_level_len(total_leaves, cut_level);
+        let block_size = 1usize << cut_level;
+        let nonce_block_opt = nonce_leaf_idx_opt.map(|idx| idx / block_size);
+
+        struct SubtreeBlockFold {
+            node: [u8; 32],
+            local_siblings: Option<Vec<Option<[u8; 32]>>>,
+        }
+
+        let block_results: Vec<SubtreeBlockFold> = (0..num_blocks)
+            .into_par_iter()
+            .map(|b| {
+                let start = b * block_size;
+                let end = ((b + 1) * block_size).min(total_leaves);
+                let mut cur = compute_const_leaf_range(&key, base_fill, total_bytes, start, end);
+                let mut local_idx_opt = if Some(b) == nonce_block_opt {
+                    Some(nonce_leaf_idx_opt.unwrap() - start)
+                } else {
+                    None
+                };
+                let mut local_siblings = local_idx_opt.map(|_| Vec::with_capacity(cut_level));
+
+                for _step in 0..cut_level {
+                    if let (Some(c_idx), Some(sibs)) = (local_idx_opt, local_siblings.as_mut()) {
+                        let sib = if c_idx % 2 == 1 {
+                            Some(cur[c_idx - 1])
+                        } else if c_idx + 1 < cur.len() {
+                            Some(cur[c_idx + 1])
+                        } else {
+                            None
+                        };
+                        sibs.push(sib);
+                        local_idx_opt = Some(c_idx / 2);
+                    }
+                    if cur.len() > 1 {
+                        let mut next = Vec::with_capacity(cur.len().div_ceil(2));
+                        for pair in cur.chunks(2) {
+                            if pair.len() == 2 {
+                                next.push(blake3_keyed_parent_cv(&key, &pair[0], &pair[1], false));
+                            } else {
+                                next.push(pair[0]);
+                            }
+                        }
+                        cur = next;
+                    }
+                }
+                SubtreeBlockFold {
+                    node: cur[0],
+                    local_siblings,
+                }
+            })
+            .collect();
+
+        let mut cut_nodes = Vec::with_capacity(num_blocks);
+        let mut lower_siblings: Option<Vec<Option<[u8; 32]>>> = None;
+        for blk in block_results {
+            cut_nodes.push(blk.node);
+            if blk.local_siblings.is_some() {
+                lower_siblings = blk.local_siblings;
+            }
+        }
+
+        let top_levels = fold_merkle_tree(&key, &cut_nodes);
+        let unpatched_root = top_levels
+            .last()
+            .and_then(|l| l.first())
+            .copied()
+            .unwrap_or([0u8; 32]);
+
+        let spine = if let Some(orig_leaf_idx) = nonce_leaf_idx_opt {
+            let mut siblings = lower_siblings.unwrap_or_default();
+            let mut c_idx = orig_leaf_idx / block_size;
+            for level_vec in top_levels.iter().take(top_levels.len().saturating_sub(1)) {
+                let sib = if c_idx % 2 == 1 {
+                    Some(level_vec[c_idx - 1])
+                } else if c_idx + 1 < level_vec.len() {
+                    Some(level_vec[c_idx + 1])
+                } else {
+                    None
+                };
+                siblings.push(sib);
+                c_idx /= 2;
+            }
+            Some(NonceSpineCache {
+                key,
+                total_leaves,
+                leaf_idx: orig_leaf_idx,
+                unpatched_root,
+                siblings,
+            })
+        } else {
+            None
+        };
+
+        Self::from_top_levels_and_spine_with_fill(
+            key,
+            total_leaves,
+            cut_level,
+            top_levels,
+            spine,
+            base_fill,
+            total_bytes,
+        )
     }
 
     /// Extracts an O(log N) [`NonceSpineCache`] for `leaf_idx` from this tree.
@@ -1130,7 +1613,17 @@ impl ZeroMatrixMerkleTree {
         self.cut_level
     }
 
-    /// Unpatched all-zero Merkle root.
+    /// Returns the constant fill value (`0i8` for standard zero matrices, `63i8` for `compact128`).
+    pub const fn base_fill(&self) -> i8 {
+        self.base_fill
+    }
+
+    /// Returns the total matrix byte length represented by this tree (`rows * k`).
+    pub const fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Unpatched constant-fill Merkle root.
     pub fn root(&self) -> [u8; 32] {
         self.levels.last().and_then(|l| l.first()).copied().unwrap_or([0u8; 32])
     }
@@ -1143,7 +1636,14 @@ impl ZeroMatrixMerkleTree {
                 }
             }
         }
-        compute_zero_subtree_node(&self.key, self.total_leaves, lvl, idx)
+        compute_const_subtree_node(
+            &self.key,
+            self.total_leaves,
+            self.base_fill,
+            self.total_bytes,
+            lvl,
+            idx,
+        )
     }
 
     fn compute_patched_spine(
@@ -1235,7 +1735,7 @@ impl ZeroMatrixMerkleTree {
                         return *p_data;
                     }
                 }
-                [0u8; MERKLE_CHUNK_BYTES]
+                const_leaf_bytes(self.base_fill, self.total_bytes, idx)
             })
             .collect();
 
@@ -1665,12 +2165,13 @@ pub fn meets_bound_le(hash_jackpot: &[u8; 32], bound_le: &[u32; 8]) -> bool {
     true
 }
 
-// ── Full Pearl Proof Builder (Zero Matrices + Nonce Leaf) & Verifier Gate ───
+// ── Full Pearl Proof Builder (Constant Matrices + Nonce Leaf) & Verifier Gate ───
 
-/// Assembles a dense zero-matrix [`PlainProof`] by patching `nonce` at `nonce_leaf_idx` of `A`
-/// and opening `config.rows_pattern.indices_with_offset(tile_row)` in `A` and
-/// `config.cols_pattern.indices_with_offset(tile_col)` in `B^T`.
-pub fn build_dense_zero_plain_proof_with_config(
+/// Assembles a dense constant-fill (`base_fill in -64..=64`) [`PlainProof`] by patching `nonce` at
+/// `nonce_leaf_idx` of `A` and opening `config.rows_pattern.indices_with_offset(tile_row)` in `A`
+/// and `config.cols_pattern.indices_with_offset(tile_col)` in `B^T`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_dense_const_plain_proof_with_config(
     config: &MiningConfiguration,
     m: u32,
     n: u32,
@@ -1680,12 +2181,58 @@ pub fn build_dense_zero_plain_proof_with_config(
     nonce: u64,
     tile_row: u32,
     tile_col: u32,
+    base_fill: i8,
 ) -> Result<PlainProof, VerifyError> {
     if (config.rank as usize) < PEARL_BASE_RANK {
         return Err(VerifyError::InvalidParams(format!(
             "rank {} violates consensus minimum >= {}",
             config.rank, PEARL_BASE_RANK
         )));
+    }
+    if !(-64..=64).contains(&base_fill) {
+        return Err(VerifyError::InvalidParams(format!(
+            "base_fill {base_fill} out of allowed consensus range [-64, 64]"
+        )));
+    }
+    if a_tree.base_fill() != base_fill {
+        return Err(VerifyError::MerkleMismatch {
+            matrix: "A",
+            detail: format!(
+                "tree base_fill {} != requested {base_fill}",
+                a_tree.base_fill()
+            ),
+        });
+    }
+    if b_tree.base_fill() != base_fill {
+        return Err(VerifyError::MerkleMismatch {
+            matrix: "B",
+            detail: format!(
+                "tree base_fill {} != requested {base_fill}",
+                b_tree.base_fill()
+            ),
+        });
+    }
+    if base_fill != 0 {
+        let expected_a_bytes = (m as usize).saturating_mul(config.common_dim as usize);
+        if a_tree.total_bytes() != expected_a_bytes {
+            return Err(VerifyError::MerkleMismatch {
+                matrix: "A",
+                detail: format!(
+                    "tree total_bytes {} != expected {expected_a_bytes}",
+                    a_tree.total_bytes()
+                ),
+            });
+        }
+        let expected_b_bytes = (n as usize).saturating_mul(config.common_dim as usize);
+        if b_tree.total_bytes() != expected_b_bytes {
+            return Err(VerifyError::MerkleMismatch {
+                matrix: "B",
+                detail: format!(
+                    "tree total_bytes {} != expected {expected_b_bytes}",
+                    b_tree.total_bytes()
+                ),
+            });
+        }
     }
     let h = config.rows_pattern.size();
     let w = config.cols_pattern.size();
@@ -1757,6 +2304,63 @@ pub fn build_dense_zero_plain_proof_with_config(
     })
 }
 
+/// Assembles a dense constant-fill (`base_fill in -64..=64`) [`PlainProof`] using scalar
+/// [`PearlMiningParams`] (defaulting to contiguous `rows_pattern x cols_pattern` tiles).
+#[allow(clippy::too_many_arguments)]
+pub fn build_dense_const_plain_proof(
+    params: &PearlMiningParams,
+    a_tree: &ZeroMatrixMerkleTree,
+    b_tree: &ZeroMatrixMerkleTree,
+    nonce_leaf_idx: usize,
+    nonce: u64,
+    tile_row: u32,
+    tile_col: u32,
+    base_fill: i8,
+) -> Result<PlainProof, VerifyError> {
+    let config = MiningConfiguration::from_params(params)?;
+    build_dense_const_plain_proof_with_config(
+        &config,
+        params.m,
+        params.n,
+        a_tree,
+        b_tree,
+        nonce_leaf_idx,
+        nonce,
+        tile_row,
+        tile_col,
+        base_fill,
+    )
+}
+
+/// Assembles a dense zero-matrix [`PlainProof`] by patching `nonce` at `nonce_leaf_idx` of `A`
+/// and opening `config.rows_pattern.indices_with_offset(tile_row)` in `A` and
+/// `config.cols_pattern.indices_with_offset(tile_col)` in `B^T`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_dense_zero_plain_proof_with_config(
+    config: &MiningConfiguration,
+    m: u32,
+    n: u32,
+    a_tree: &ZeroMatrixMerkleTree,
+    b_tree: &ZeroMatrixMerkleTree,
+    nonce_leaf_idx: usize,
+    nonce: u64,
+    tile_row: u32,
+    tile_col: u32,
+) -> Result<PlainProof, VerifyError> {
+    build_dense_const_plain_proof_with_config(
+        config,
+        m,
+        n,
+        a_tree,
+        b_tree,
+        nonce_leaf_idx,
+        nonce,
+        tile_row,
+        tile_col,
+        0,
+    )
+}
+
 /// Assembles a dense zero-matrix [`PlainProof`] using scalar [`PearlMiningParams`] (defaulting to
 /// contiguous `rows_pattern x cols_pattern` tiles).
 pub fn build_dense_zero_plain_proof(
@@ -1768,17 +2372,15 @@ pub fn build_dense_zero_plain_proof(
     tile_row: u32,
     tile_col: u32,
 ) -> Result<PlainProof, VerifyError> {
-    let config = MiningConfiguration::from_params(params)?;
-    build_dense_zero_plain_proof_with_config(
-        &config,
-        params.m,
-        params.n,
+    build_dense_const_plain_proof(
+        params,
         a_tree,
         b_tree,
         nonce_leaf_idx,
         nonce,
         tile_row,
         tile_col,
+        0,
     )
 }
 
@@ -2389,5 +2991,339 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn const_fill_x8_and_partial_leaf_match_reference_blake3() {
+        let key = [0x3Cu8; 32];
+        let key_words = bytes_to_words_le(&key);
+
+        for fill in [0i8, 63, 64, -64, 17] {
+            let fill_word = u32::from_le_bytes([fill as u8; 4]);
+            let full_chunk = [fill as u8; MERKLE_CHUNK_BYTES];
+
+            for start_ctr in [0u64, u32::MAX as u64 - 3] {
+                let batch = blake3_keyed_const_chunk_cvs_x8(&key_words, fill_word, start_ctr);
+                for (lane, cv) in batch.iter().enumerate() {
+                    let ctr = start_ctr + lane as u64;
+                    let expected = blake3_keyed_chunk_cv(&key, &full_chunk, ctr);
+                    assert_eq!(*cv, expected, "x8 CV mismatch fill={fill} ctr={ctr}");
+                }
+            }
+
+            assert_eq!(
+                compute_const_cv_cache(&key, fill).subtree_root,
+                uncached_const_seed_root(&key, fill),
+                "const cv cache mismatch fill={fill}"
+            );
+        }
+
+        // Partial final leaf and compact streaming tree parity across odd/even leaf counts.
+        for total_leaves in [2usize, 3, 5, 7, 13, 17, 258] {
+            for total_bytes in [
+                total_leaves * MERKLE_CHUNK_BYTES,
+                total_leaves * MERKLE_CHUNK_BYTES - 128,
+                total_leaves * MERKLE_CHUNK_BYTES - 1,
+            ] {
+                let full = ZeroMatrixMerkleTree::build_const_tree(key, total_leaves, 63, total_bytes);
+                let mut raw_matrix = vec![0x3Fu8; total_bytes];
+                raw_matrix.resize(total_leaves * MERKLE_CHUNK_BYTES, 0u8);
+                assert_eq!(
+                    full.root(),
+                    *blake3::keyed_hash(&key, &raw_matrix).as_bytes(),
+                    "full const root mismatch leaves={total_leaves} bytes={total_bytes}"
+                );
+
+                for nonce_leaf in [0usize, total_leaves / 2, total_leaves - 1] {
+                    let compact = ZeroMatrixMerkleTree::build_const_tree_compact(
+                        key,
+                        total_leaves,
+                        63,
+                        total_bytes,
+                        4,
+                        Some(nonce_leaf),
+                    )
+                    .expect("compact const tree");
+                    assert!(compact.cut_level() > 0);
+                    assert_eq!(compact.root(), full.root());
+
+                    let patched_chunk = encode_nonce_leaf(0xDEAD_BEEF_CAFE_0042);
+                    let patched_cv =
+                        blake3_keyed_chunk_cv(&key, &patched_chunk, nonce_leaf as u64);
+                    assert_eq!(
+                        compact.root_with_patched_leaf(nonce_leaf, patched_cv),
+                        full.root_with_patched_leaf(nonce_leaf, patched_cv)
+                    );
+
+                    let open_indices: Vec<usize> = [0usize, total_leaves - 1].into_iter().collect();
+                    let p_full = full.open_multileaf_proof(
+                        &open_indices,
+                        Some((nonce_leaf, patched_cv, patched_chunk)),
+                    );
+                    let p_compact = compact.open_multileaf_proof(
+                        &open_indices,
+                        Some((nonce_leaf, patched_cv, patched_chunk)),
+                    );
+                    assert_eq!(p_full, p_compact);
+                    verify_merkle_proof(&key, &p_compact, "const64").expect("compact proof valid");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn const_fill_64_strided_16x12_verify_plain_proof_and_tamper_detection() {
+        let mut header = [0u8; 76];
+        header[..4].copy_from_slice(&0x2000_0007u32.to_le_bytes());
+        header[72..76].copy_from_slice(&0x1d00_ffffu32.to_le_bytes());
+
+        let mut easy_target = [0u8; 32];
+        easy_target[2] = 0x29;
+        easy_target[3] = 0xff;
+
+        let cfg = PearlMiningConfig::with_strided_16x12(PearlMiningParams {
+            m: 257,
+            n: 768,
+            k: 2048,
+            rank: 128,
+            rows_pattern: 16,
+            cols_pattern: 12,
+        });
+        let mining_cfg = MiningConfiguration::from_mining_config(&cfg).expect("strided 16x12");
+        let job_key = derive_job_key(&header, &mining_cfg);
+        let a_leaves = a_leaf_count(&cfg.params) as usize;
+        let b_leaves = b_leaf_count(&cfg.params) as usize;
+        let a_total_bytes = (cfg.params.m as usize) * (cfg.params.k as usize);
+        let b_total_bytes = (cfg.params.n as usize) * (cfg.params.k as usize);
+        let nonce_leaf = nonce_leaf_index(&cfg.params) as usize;
+
+        let a_tree = ZeroMatrixMerkleTree::build_const_tree(job_key, a_leaves, 64, a_total_bytes);
+        let b_tree = ZeroMatrixMerkleTree::build_const_tree(job_key, b_leaves, 64, b_total_bytes);
+        let compact_a = ZeroMatrixMerkleTree::build_const_tree_compact(
+            job_key,
+            a_leaves,
+            64,
+            a_total_bytes,
+            16,
+            Some(nonce_leaf),
+        )
+        .expect("compact a");
+        let compact_b = ZeroMatrixMerkleTree::build_const_tree_compact(
+            job_key,
+            b_leaves,
+            64,
+            b_total_bytes,
+            16,
+            None,
+        )
+        .expect("compact b");
+
+        let tile_row = 18u32;
+        let tile_col = 386u32;
+        let nonce = 77u64;
+
+        let proof = build_dense_const_plain_proof_with_config(
+            &mining_cfg,
+            cfg.params.m,
+            cfg.params.n,
+            &a_tree,
+            &b_tree,
+            nonce_leaf,
+            nonce,
+            tile_row,
+            tile_col,
+            64,
+        )
+        .expect("build +64 plain proof");
+        let compact_proof = build_dense_const_plain_proof_with_config(
+            &mining_cfg,
+            cfg.params.m,
+            cfg.params.n,
+            &compact_a,
+            &compact_b,
+            nonce_leaf,
+            nonce,
+            tile_row,
+            tile_col,
+            64,
+        )
+        .expect("build compact +64 plain proof");
+        assert_eq!(proof, compact_proof);
+        assert!(proof.a.proof.leaf_data.iter().all(|l| l.iter().all(|&b| b == 0x40)));
+        assert!(proof.bt.proof.leaf_data.iter().all(|l| l.iter().all(|&b| b == 0x40)));
+
+        let job = ActiveJob {
+            job_generation: 1,
+            job_id: "strided-16x12-const64".into(),
+            header_76b: header,
+            target_be: easy_target,
+            clean_jobs: true,
+            cert_version: 3,
+            height: Some(155_000),
+            diff: Some(1.0),
+            params: cfg.params,
+        };
+
+        let digest = verify_plain_proof(&job, &proof, None).expect("+64 proof must verify");
+
+        // Cross-check exact sample_words with s_a = +64, s_b = +64.
+        let commitment = compute_commitment_hash(
+            &job_key,
+            &proof.a.proof.root,
+            &proof.bt.proof.root,
+            cfg.params.m,
+            cfg.params.n,
+            SeedDerivation::Salted,
+        );
+        let a_rows: Vec<usize> = mining_cfg
+            .rows_pattern
+            .indices_with_offset(tile_row)
+            .into_iter()
+            .map(|r| r as usize)
+            .collect();
+        let b_cols: Vec<usize> = mining_cfg
+            .cols_pattern
+            .indices_with_offset(tile_col)
+            .into_iter()
+            .map(|c| c as usize)
+            .collect();
+        let (na, nbt) = compute_noise_for_indices(
+            cfg.params.k as usize,
+            cfg.params.rank as usize,
+            commitment,
+            &a_rows,
+            &b_cols,
+        );
+        let plus64_a = vec![vec![64i8; cfg.params.k as usize]; 16];
+        let plus64_b = vec![vec![64i8; cfg.params.k as usize]; 12];
+        let jp64 = compute_jackpot(
+            16,
+            12,
+            cfg.params.k as usize,
+            128,
+            &plus64_a,
+            &plus64_b,
+            &na,
+            &nbt,
+        );
+        let mut samples64 = [0i32; 8];
+        for i in 0..8 {
+            samples64[i] = jp64[i] as i32;
+        }
+        assert_eq!(
+            verify_plain_proof(&job, &proof, Some(&samples64)).expect("+64 samples must verify"),
+            digest
+        );
+
+        // Zero-base sample_words against +64 proof must fail TranscriptMismatch.
+        let zeros_a = vec![vec![0i8; cfg.params.k as usize]; 16];
+        let zeros_b = vec![vec![0i8; cfg.params.k as usize]; 12];
+        let jp0 = compute_jackpot(
+            16,
+            12,
+            cfg.params.k as usize,
+            128,
+            &zeros_a,
+            &zeros_b,
+            &na,
+            &nbt,
+        );
+        let mut samples0 = [0i32; 8];
+        for i in 0..8 {
+            samples0[i] = jp0[i] as i32;
+        }
+        assert!(matches!(
+            verify_plain_proof(&job, &proof, Some(&samples0)).unwrap_err(),
+            VerifyError::TranscriptMismatch { .. }
+        ));
+
+        // Tampering a single byte in opened A or B leaf fails Merkle verification.
+        let mut bad_a_proof = proof.clone();
+        bad_a_proof.a.proof.leaf_data[0][0] ^= 1;
+        assert!(matches!(
+            verify_plain_proof(&job, &bad_a_proof, None).unwrap_err(),
+            VerifyError::MerkleMismatch { matrix: "A", .. }
+        ));
+
+        let mut bad_b_proof = proof.clone();
+        bad_b_proof.bt.proof.leaf_data[0][512] ^= 1;
+        assert!(matches!(
+            verify_plain_proof(&job, &bad_b_proof, None).unwrap_err(),
+            VerifyError::MerkleMismatch { matrix: "B", .. }
+        ));
+
+        // Mismatching base_fill (0 vs 64) fails cleanly at build time.
+        let a_tree_zero = ZeroMatrixMerkleTree::build_zero_tree(job_key, a_leaves);
+        let b_tree_zero = ZeroMatrixMerkleTree::build_zero_tree(job_key, b_leaves);
+        assert!(matches!(
+            build_dense_const_plain_proof_with_config(
+                &mining_cfg,
+                cfg.params.m,
+                cfg.params.n,
+                &a_tree,
+                &b_tree,
+                nonce_leaf,
+                nonce,
+                tile_row,
+                tile_col,
+                0,
+            )
+            .unwrap_err(),
+            VerifyError::MerkleMismatch { matrix: "A", .. }
+        ));
+        assert!(matches!(
+            build_dense_const_plain_proof_with_config(
+                &mining_cfg,
+                cfg.params.m,
+                cfg.params.n,
+                &a_tree_zero,
+                &b_tree_zero,
+                nonce_leaf,
+                nonce,
+                tile_row,
+                tile_col,
+                64,
+            )
+            .unwrap_err(),
+            VerifyError::MerkleMismatch { matrix: "A", .. }
+        ));
+
+        // Also verify base_fill = +63 (0x3F) locked compact128 consensus value end-to-end.
+        let a_tree_63 = ZeroMatrixMerkleTree::build_const_tree(job_key, a_leaves, 63, a_total_bytes);
+        let b_tree_63 = ZeroMatrixMerkleTree::build_const_tree(job_key, b_leaves, 63, b_total_bytes);
+        let proof_63 = build_dense_const_plain_proof_with_config(
+            &mining_cfg,
+            cfg.params.m,
+            cfg.params.n,
+            &a_tree_63,
+            &b_tree_63,
+            nonce_leaf,
+            nonce,
+            tile_row,
+            tile_col,
+            63,
+        )
+        .expect("build +63 plain proof");
+        assert!(proof_63.a.proof.leaf_data.iter().all(|l| l.iter().all(|&b| b == 0x3F)));
+        assert!(proof_63.bt.proof.leaf_data.iter().all(|l| l.iter().all(|&b| b == 0x3F)));
+        verify_plain_proof(&job, &proof_63, None).expect("+63 proof must verify");
+
+        // Out-of-range base_fill (65) fails InvalidParams.
+        assert!(matches!(
+            build_dense_const_plain_proof_with_config(
+                &mining_cfg,
+                cfg.params.m,
+                cfg.params.n,
+                &a_tree,
+                &b_tree,
+                nonce_leaf,
+                nonce,
+                tile_row,
+                tile_col,
+                65,
+            )
+            .unwrap_err(),
+            VerifyError::InvalidParams(_)
+        ));
     }
 }

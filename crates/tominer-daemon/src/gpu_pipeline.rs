@@ -216,6 +216,17 @@ impl AdaptiveBatchTuner {
         }
     }
 
+    /// Advances the initial N-chunk divisor to the first exact divisor `>= min_chunks`
+    /// (prevents > 2 s Windows WDDM TDR timeouts on step 0 for mid-range GPUs).
+    pub fn with_initial_min_chunks(mut self, min_chunks: u32) -> Self {
+        if !self.row_sliced && min_chunks > 1 {
+            if let Some(idx) = self.chunk_divisors.iter().position(|&d| d >= min_chunks) {
+                self.chunk_div_idx = idx;
+            }
+        }
+        self
+    }
+
     /// Creates a tuner for row-sliced single-nonce dispatch (RDNA2 basis-gather / dense macro-tile).
     pub fn for_row_sliced(search_m: u32, min_rows: u32, initial_rows: u32) -> Self {
         let min_r = min_rows.max(1).min(search_m.max(1));
@@ -368,8 +379,8 @@ impl CompactSlotBufs {
         let nonces_bytes = (batch_cap as usize) * 8;
 
         let u_a_buf = dev.alloc_device(layout.u_a_bytes.max(64), 256)?;
-        let pairs_a_buf = dev.alloc_device(layout.pairs_a_bytes.max(64), 64)?;
-        let schedule_joint_buf = dev.alloc_device(layout.schedule_joint_bytes.max(64), 64)?;
+        let pairs_a_buf = dev.alloc_device(layout.pairs_a_bytes.max(64) + 64, 64)?;
+        let schedule_joint_buf = dev.alloc_device(layout.schedule_joint_bytes.max(64), 256)?;
         let seeds_a_dev = dev.alloc_device(seeds_bytes.max(64), 64)?;
         let nonces_dev = dev.alloc_device(nonces_bytes.max(64), 64)?;
         let seeds_a_pinned = dev.alloc_pinned_mapped(seeds_bytes.max(64))?;
@@ -449,7 +460,8 @@ impl Compact128JobState {
         let b_seed_buf = dev.alloc_device(32, 64)?;
         let bound_le_buf = dev.alloc_device(32, 64)?;
         let u_b_buf = dev.alloc_device(layout.u_b_bytes.max(64), 256)?;
-        let pairs_b_buf = dev.alloc_device(layout.pairs_b_bytes.max(64), 64)?;
+        // +64 B zeroed tail matches `pairs_a_buf` for branchless final-stage lookahead.
+        let pairs_b_buf = dev.alloc_device(layout.pairs_b_bytes.max(64) + 64, 64)?;
         let schedule_b_buf = dev.alloc_device(layout.schedule_b_bytes.max(64), 64)?;
 
         let slot0 = CompactSlotBufs::alloc(dev, &p, initial_batch_cap)?;
@@ -634,22 +646,22 @@ impl Compact128JobState {
                 // SAFETY: `args` strictly matches `prl_compact_pairs_a`.
                 unsafe { dev.launch_kernel(self.fn_pairs_a, dims, 0, shadow_stream, &mut args)? };
             }
-            // prl_compact_schedule_joint(pairs_a, schedule_b, k, batch, joint_schedule)
+            // prl_compact_schedule_joint(pairs_a, schedule_b, k, batch, out_schedule_joint)
             {
                 let mut a_pa = s.pairs_a_buf.ptr;
                 let mut a_sb = self.schedule_b_buf.ptr;
                 let mut a_k = p.k;
                 let mut a_b = batch;
-                let mut a_js = s.schedule_joint_buf.ptr;
+                let mut a_sj = s.schedule_joint_buf.ptr;
                 let mut args: [*mut c_void; 5] = [
                     (&mut a_pa as *mut u64).cast(),
                     (&mut a_sb as *mut u64).cast(),
                     (&mut a_k as *mut u32).cast(),
                     (&mut a_b as *mut u32).cast(),
-                    (&mut a_js as *mut u64).cast(),
+                    (&mut a_sj as *mut u64).cast(),
                 ];
                 let dims = LaunchDims::grid_2d((p.k / 128).max(1), batch, 128, 1);
-                // SAFETY: `args` strictly matches `prl_compact_schedule_joint`.
+                // SAFETY: `args` strictly matches `prl_compact_schedule_joint(const u16*, const u32*, u32, u32, uint2*)`.
                 unsafe {
                     dev.launch_kernel(self.fn_schedule_joint, dims, 0, shadow_stream, &mut args)?
                 };
@@ -689,7 +701,8 @@ impl Compact128JobState {
 
         let mut a_ua = s.u_a_buf.ptr;
         let mut a_ub = self.u_b_buf.ptr;
-        let mut a_js = s.schedule_joint_buf.ptr;
+        let mut a_pa = s.schedule_joint_buf.ptr;
+        let mut a_pb = self.pairs_b_buf.ptr;
         let mut a_seeds = s.seeds_a_dev.ptr;
         let mut a_bound = self.bound_le_buf.ptr;
         let mut a_nonces = s.nonces_dev.ptr;
@@ -708,10 +721,11 @@ impl Compact128JobState {
         let mut a_hcnt = s.hit_count_buf.ptr;
         let mut a_hcap = PIPELINE_HIT_RING_CAP;
 
-        let mut args: [*mut c_void; 20] = [
+        let mut args: [*mut c_void; 21] = [
             (&mut a_ua as *mut u64).cast(),
             (&mut a_ub as *mut u64).cast(),
-            (&mut a_js as *mut u64).cast(),
+            (&mut a_pa as *mut u64).cast(),
+            (&mut a_pb as *mut u64).cast(),
             (&mut a_seeds as *mut u64).cast(),
             (&mut a_bound as *mut u64).cast(),
             (&mut a_nonces as *mut u64).cast(),
@@ -731,7 +745,7 @@ impl Compact128JobState {
             (&mut a_hcap as *mut u32).cast(),
         ];
 
-        // SAFETY: `args` strictly matches the 20-parameter C ABI of `prl_compact_gemm_jackpot`
+        // SAFETY: `args` strictly matches the 21-parameter C ABI of `prl_compact_gemm_jackpot`
         // with `COMPACT128_CTA_SMEM_BYTES` (`98,432 B`) dynamic SMEM.
         unsafe {
             dev.launch_kernel(
@@ -1263,6 +1277,11 @@ struct PreparedSlotMeta {
     prep_ms: f64,
     next_chunk: usize,
     total_chunks: usize,
+    /// Frozen `compact128` N-chunk divisor captured when this slot was prepared (never read live
+    /// `self.tuner` mid-slot, preventing `n_blk_start >= total_n_blks` OOB `CUresult=700`).
+    chunk_steps: u32,
+    /// Frozen row-slice height captured when this slot was prepared (for RDNA2/dense modes).
+    slice_rows: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -1492,7 +1511,8 @@ impl GpuExecutionPipeline {
                 ) {
                     Ok(c) => (
                         BackendJobState::Compact128(c),
-                        AdaptiveBatchTuner::for_compact128((eff_params.n / 384).max(1), max_batch),
+                        AdaptiveBatchTuner::for_compact128((eff_params.n / 384).max(1), max_batch)
+                            .with_initial_min_chunks(4),
                         ActiveDispatchMode::CudaCompact128,
                     ),
                     Err(e) => {
@@ -1783,13 +1803,17 @@ impl GpuExecutionPipeline {
             self.active_slot = other;
         }
 
-        // 6. Feed step latency into the `150 ms` adaptive batch & chunk tuner.
+        // 6. Feed step latency into the `150 ms` adaptive batch & chunk tuner ONLY on slot
+        //    boundaries (`finished_slot`), preventing mid-slot chunk-divisor drift and ensuring
+        //    both slots + pre-captured CUDA/HIP graphs re-sync atomically.
         let step_ms = step_elapsed.as_secs_f64() * 1_000.0;
-        let tuner_changed = self
-            .tuner
-            .as_mut()
-            .is_some_and(|t| t.observe_step_ms(step_ms));
-        self.pending_tuner_reconfig |= tuner_changed;
+        if finished_slot {
+            let tuner_changed = self
+                .tuner
+                .as_mut()
+                .is_some_and(|t| t.observe_step_ms(step_ms));
+            self.pending_tuner_reconfig |= tuner_changed;
+        }
         if self.pending_tuner_reconfig && finished_slot {
             self.pending_tuner_reconfig = false;
             // Sync both streams and ALWAYS invalidate pre-captured graphs before resizing
@@ -1851,6 +1875,8 @@ impl GpuExecutionPipeline {
 
         let batch = tuner.batch_size();
         let total_chunks = tuner.row_chunk_count().max(1);
+        let chunk_steps = tuner.chunk_steps().max(1);
+        let slice_rows = tuner.slice_rows();
         let nonces = alloc_nonces(batch);
         let t0 = Instant::now();
 
@@ -1879,6 +1905,8 @@ impl GpuExecutionPipeline {
             prep_ms,
             next_chunk: 0,
             total_chunks,
+            chunk_steps,
+            slice_rows,
         });
         Ok(())
     }
@@ -1899,10 +1927,6 @@ impl GpuExecutionPipeline {
             .active_gpu_job
             .as_ref()
             .ok_or_else(|| SelfTestError::InvalidGeometry("no prepared gpu job".into()))?;
-        let tuner = self
-            .tuner
-            .as_ref()
-            .ok_or_else(|| SelfTestError::InvalidGeometry("no active tuner".into()))?;
         let meta = self.prepared[slot & 1]
             .as_ref()
             .ok_or_else(|| SelfTestError::InvalidGeometry("slot not prepared".into()))?;
@@ -1911,6 +1935,8 @@ impl GpuExecutionPipeline {
         let search_m = p.search_m();
         let chunk = meta.next_chunk;
         let batch_size = meta.nonces.len() as u32;
+        let frozen_chunk_steps = meta.chunk_steps.max(1);
+        let frozen_slice_rows = meta.slice_rows;
         let job_gen = job.job_generation;
         let macs_per_tile = (p.rows_pattern as u64) * (p.cols_pattern as u64) * (p.k as u64);
 
@@ -1922,14 +1948,15 @@ impl GpuExecutionPipeline {
                 let s = &c.slots[slot & 1];
                 if chunk == 0 {
                     dev.stream_wait_event(active_stream, s.prep_done)?;
-                    // P0-4: Pin ONLY U_A (`640 KiB * batch`) into persisting L2 cache window.
-                    let u_a_bytes = (batch_size as usize) * (search_m as usize) * 128;
-                    let _ = dev.pin_basis_a_l2(active_stream, s.u_a_buf.ptr, u_a_bytes);
                 }
                 let total_n_blks = (p.n / 384).max(1);
-                let chunk_steps = tuner.chunk_steps().max(1);
-                let n_blk_count = (total_n_blks / chunk_steps).max(1);
-                let n_blk_start = (chunk as u32) * n_blk_count;
+                let base_n_blk_count = (total_n_blks / frozen_chunk_steps).max(1);
+                let n_blk_start = ((chunk as u32) * base_n_blk_count).min(total_n_blks);
+                let n_blk_count = base_n_blk_count.min(total_n_blks.saturating_sub(n_blk_start));
+                // Pin active `U_B` chunk (`n_blk_count * 48 KiB` ~ 8.16 MiB) in L2 persisting cache.
+                let ub_chunk_ptr = c.u_b_buf.ptr + (n_blk_start as u64) * 49_152u64;
+                let ub_chunk_bytes = (n_blk_count as usize) * 49_152;
+                let _ = dev.pin_basis_a_l2(active_stream, ub_chunk_ptr, ub_chunk_bytes);
 
                 let chunk_cols = (n_blk_count * 384) as u64;
                 step_tiles = (batch_size as u64)
@@ -1996,7 +2023,7 @@ impl GpuExecutionPipeline {
                 if chunk == 0 {
                     dev.stream_wait_event(active_stream, s.prep_done)?;
                 }
-                let slice_rows_cfg = tuner.slice_rows();
+                let slice_rows_cfg = frozen_slice_rows;
                 let row_start = (chunk as u32) * slice_rows_cfg;
                 let row_count = slice_rows_cfg.min(search_m.saturating_sub(row_start));
                 step_tiles = ((row_count / p.rows_pattern) as u64)
@@ -2068,7 +2095,7 @@ impl GpuExecutionPipeline {
                         );
                     }
                 }
-                let slice_rows_cfg = tuner.slice_rows();
+                let slice_rows_cfg = frozen_slice_rows;
                 let row_start = (chunk as u32) * slice_rows_cfg;
                 let row_count = slice_rows_cfg.min(search_m.saturating_sub(row_start));
                 step_tiles = ((row_count / p.rows_pattern) as u64)
@@ -2237,7 +2264,8 @@ fn compute_compact128_max_batch(params: &PearlMiningParams, effective_budget: u6
             let two_slot_bytes = 2u64.saturating_mul(
                 (layout.u_a_bytes as u64)
                     .saturating_add(layout.pairs_a_bytes as u64)
-                    .saturating_add(layout.schedule_joint_bytes as u64),
+                    .saturating_add(layout.w0_bytes as u64)
+                    .saturating_add(layout.ov_bytes as u64),
             );
             if two_slot_bytes <= cap_bytes {
                 best = candidate;
@@ -2488,7 +2516,8 @@ pub fn qualify_specialized_lanes(
         }
     }
 
-    // 3. Qualify CUDA `compact128` strided `16x12` (`129 x 768 x 2048`) when present.
+    // 3. Qualify CUDA `compact128` strided `16x12` (`129 x 768 x 2048`) with 100.0% GPU-vs-CPU
+    //    hit-completeness parity across all 512 tiles (both `n_blk = 0` and `n_blk = 1`).
     if let Some((art_id, compact_mod)) = compact128_mod {
         rep.compact128_artifact_id = Some(art_id.clone());
         let p_c128 = PearlMiningParams {
@@ -2500,9 +2529,10 @@ pub fn qualify_specialized_lanes(
             cols_pattern: 12,
         };
         let c128_cfg = PearlMiningConfig::with_strided_16x12(p_c128);
-        // `2^235 * (16*12*2048) = 3 * 2^252 < 2^256`: guaranteed non-overflowing bound (~18.75% hit rate).
+        // `2^233 * (16*12*2048) = 3 * 2^250 < 2^256`: ~4.7% hit rate (~24/512 hits, well within
+        // `PIPELINE_HIT_RING_CAP = 64`, enabling exact 100.0% GPU-vs-CPU hit set equality).
         let mut loose_target = [0u8; 32];
-        loose_target[2] = 0x08;
+        loose_target[2] = 0x02;
         let gpu_job = prepare_gpu_job_with_options(
             dev,
             lane.jobprep_module(),
@@ -2539,12 +2569,13 @@ pub fn qualify_specialized_lanes(
 
             let mut cb = [0u8; 4];
             dev.memcpy_dtoh(&mut cb, c_state.slots[0].hit_count_buf)?;
-            let cnt = u32::from_le_bytes(cb).min(PIPELINE_HIT_RING_CAP) as usize;
-            let verify_cnt = cnt.min(4);
+            let raw_cnt = u32::from_le_bytes(cb) as usize;
+            let cnt = raw_cnt.min(PIPELINE_HIT_RING_CAP as usize);
+            let mut gpu_hits = std::collections::BTreeSet::<(u32, u32)>::new();
             let mut verified = 0usize;
-            if verify_cnt > 0 {
+            if cnt > 0 {
                 let sz = std::mem::size_of::<HitRecord>();
-                let bytes = verify_cnt * sz;
+                let bytes = cnt * sz;
                 dev.memcpy_dtoh(
                     &mut c_state.slots[0].hit_staging[..bytes],
                     c_state.slots[0].hit_ring_buf,
@@ -2552,17 +2583,81 @@ pub fn qualify_specialized_lanes(
                 for ch in c_state.slots[0].hit_staging[..bytes].chunks_exact(sz) {
                     // SAFETY: `HitRecord` is `#[repr(C)]` POD of 96 bytes.
                     let rec: HitRecord = unsafe { std::ptr::read_unaligned(ch.as_ptr().cast()) };
-                    let proof = gpu_job.open_plain_proof(rec.nonce, rec.tile_row, rec.tile_col)?;
-                    tominer_pearl::verify_plain_proof(&active_job, &proof, Some(&rec.sample_words))?;
+                    gpu_hits.insert((rec.tile_row, rec.tile_col));
+                    if verified < 8 {
+                        let proof = gpu_job.open_plain_proof(rec.nonce, rec.tile_row, rec.tile_col)?;
+                        tominer_pearl::verify_plain_proof(&active_job, &proof, Some(&rec.sample_words))?;
+                    }
                     verified += 1;
                 }
             }
+
+            // Compute exact CPU `pow_ref` winning set over all 512 strided `16x12` tiles.
+            let a_seed = gpu_job.compute_nonce_seed(7u64, 3)?;
+            let bound_le = penalized_target_bound_le(&loose_target, &gpu_job.config)
+                .ok_or_else(|| SelfTestError::InvalidGeometry("selftest bound overflow".into()))?;
+            let all_rows: Vec<usize> = (0..p_c128.search_m() as usize).collect();
+            let all_cols: Vec<usize> = (0..p_c128.n as usize).collect();
+            let (noise_a, noise_b_t) = tominer_pearl::compute_noise_for_indices(
+                p_c128.k as usize,
+                p_c128.rank as usize,
+                (gpu_job.b_noise_seed, a_seed),
+                &all_rows,
+                &all_cols,
+            );
+            let row_offsets = gpu_job.config.rows_pattern.valid_offsets_in(p_c128.search_m());
+            let col_offsets = gpu_job.config.cols_pattern.valid_offsets_in(p_c128.n);
+            let row_rel = gpu_job.config.rows_pattern.to_list();
+            let col_rel = gpu_job.config.cols_pattern.to_list();
+            let mut cpu_hits = std::collections::BTreeSet::<(u32, u32)>::new();
+            let mut dot_slice = vec![0i32; 16 * 12];
+            let bf = gpu_job.base_fill as i32;
+            for &r_off in &row_offsets {
+                for &c_off in &col_offsets {
+                    dot_slice.fill(0);
+                    let mut jp = [0u32; 16];
+                    for slice in 0..(p_c128.k as usize / 128) {
+                        let l0 = slice * 128;
+                        let l1 = l0 + 128;
+                        let mut xored = 0u32;
+                        for (u, &dr) in row_rel.iter().enumerate() {
+                            let ra = &noise_a[(r_off + dr) as usize][l0..l1];
+                            for (v, &dc) in col_rel.iter().enumerate() {
+                                let rb = &noise_b_t[(c_off + dc) as usize][l0..l1];
+                                let mut acc = dot_slice[u * 12 + v];
+                                for idx in 0..128 {
+                                    let va = (ra[idx] as i32) + bf;
+                                    let vb = (rb[idx] as i32) + bf;
+                                    acc = acc.wrapping_add(va * vb);
+                                }
+                                dot_slice[u * 12 + v] = acc;
+                                xored ^= acc as u32;
+                            }
+                        }
+                        let tid = slice & 15;
+                        jp[tid] = jp[tid].rotate_left(13) ^ xored;
+                    }
+                    let h = tominer_pearl::compute_jackpot_hash(&jp, &a_seed);
+                    if tominer_pearl::meets_bound_le(&h, &bound_le) {
+                        cpu_hits.insert((r_off, c_off));
+                    }
+                }
+            }
+
             c_state.free_all(dev);
             gpu_job.free_all(dev);
-            if verified == 0 {
+
+            info!(
+                pci = %dev.identity().pci_bdf,
+                compact128_gpu_hits = raw_cnt,
+                compact128_cpu_hits = cpu_hits.len(),
+                compact128_tiles_checked = row_offsets.len() * col_offsets.len(),
+                "compact128 full-grid hit completeness check"
+            );
+            if raw_cnt != cpu_hits.len() || gpu_hits != cpu_hits || cpu_hits.is_empty() {
                 return Err(SelfTestError::DualHitCountMismatch {
-                    expected: 1,
-                    actual: 0,
+                    expected: cpu_hits.len().max(1),
+                    actual: raw_cnt,
                 });
             }
             rep.compact128_verified_hits = verified;

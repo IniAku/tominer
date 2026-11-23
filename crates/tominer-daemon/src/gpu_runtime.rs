@@ -688,6 +688,11 @@ fn run_single_gpu_loop<F>(
                 shadow_stream,
                 active_stream,
             ) {
+                error!(
+                    pci = %dev.identity().pci_bdf,
+                    error = %spec_err,
+                    "specialized lane self-test failed"
+                );
                 let _ = dev.destroy_stream(shadow_stream);
                 let _ = dev.destroy_stream(active_stream);
                 retire_self(&format!("specialized lane self-test failed: {spec_err}"));

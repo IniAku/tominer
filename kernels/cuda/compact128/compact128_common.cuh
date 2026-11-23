@@ -1,6 +1,6 @@
-// Clean-room shared constants, bank-swizzle helpers, and SWAR arithmetic
-// for the `compact128` rank-128 basis-resident NoisyGEMM CUDA kernel suite (`P0-1`).
-// Exact bit-for-bit parity with `crates/tominer-pearl/src/pow_ref.rs`.
+// Clean-room shared constants, SMEM layout, `+63`-base SWAR diff, and `ldmatrix` helpers
+// for the `compact128` 1x8-warp rank-128 basis-resident NoisyGEMM CUDA kernel suite.
+// Exact bit-for-bit parity with `crates/tominer-pearl/src/pow_ref.rs` (base_fill = +63).
 #ifndef TOMINER_CUDA_COMPACT128_COMMON_CUH
 #define TOMINER_CUDA_COMPACT128_COMMON_CUH
 
@@ -9,26 +9,55 @@
 #include "common/mma_helpers.cuh"
 #include "common/pearl_math.cuh"
 
+// Enable Blackwell `sm_120a` native 8-bit transpose `ldmatrix.m16n16.x2.trans.shared::cta.b8`
+// (PTX 8.6+, zero `prmt.b32`) only when explicitly built for `sm_120a` (`-DPRL_COMPACT128_SM120=1`).
+#if defined(PRL_COMPACT128_SM120) && (PRL_COMPACT128_SM120 != 0) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#define TOMINER_COMPACT128_USE_LDSM_B8 1
+#else
+#define TOMINER_COMPACT128_USE_LDSM_B8 0
+#endif
+
 namespace tominer {
 namespace compact128 {
 
-// Dynamic shared memory byte map (`98,432 B` = `0x18080`):
-//   [0x00000 .. 0x04000)  16 KiB  Stage 0: A_stage0[128][32B] (4 KiB) + B_stage0[384][32B] (12 KiB)
-//   [0x04000 .. 0x08000)  16 KiB  Stage 1: A_stage1[128][32B] (4 KiB) + B_stage1[384][32B] (12 KiB)
-//   [0x08000 .. 0x08080) 128 B    Per-CTA metadata (seed_a[8], bound_le[8], cancel/scratch)
-//   [0x08080 .. 0x0C080)  16 KiB  Persistent U_A_T[128 rank][32 u32] (biased +32 in [0, 63])
-//   [0x0C080 .. 0x18080)  48 KiB  Persistent U_B_T[128 rank][96 u32] (biased +32 in [0, 63])
-static constexpr uint32_t SMEM_STAGE0_A_OFF   = 0x00000u;
-static constexpr uint32_t SMEM_STAGE0_B_OFF   = 0x01000u;
-static constexpr uint32_t SMEM_STAGE1_A_OFF   = 0x04000u;
-static constexpr uint32_t SMEM_STAGE1_B_OFF   = 0x05000u;
-static constexpr uint32_t SMEM_META_OFF       = 0x08000u;
-static constexpr uint32_t SMEM_UA_OFF         = 0x08080u;
-static constexpr uint32_t SMEM_UB_OFF         = 0x0C080u;
-static constexpr uint32_t SMEM_UB0_OFF        = 0x0C080u;
-static constexpr uint32_t SMEM_UB1_OFF        = 0x10080u;
-static constexpr uint32_t SMEM_UB2_OFF        = 0x14080u;
-static constexpr uint32_t SMEM_TOTAL_BYTES    = 0x18080u; // 98,432 B
+static constexpr uint32_t CTA_M = 128u;
+static constexpr uint32_t CTA_N = 384u;
+static constexpr uint32_t RANK  = 128u;
+
+// Zero-padding private-warp basis strides (`gcd(stride/16, 8) == 1` -> bijective mod-8 banks!):
+//   - U_B: `[8 warps][128 rank][48 B]` (`stride = 48 B = 3*16 B`, `gcd(3, 8) = 1`, exact `48 KiB`)
+//   - U_A: `[8 am][128 rank][16 B]`    (`stride = 16 B = 1*16 B`, `gcd(1, 8) = 1`, exact `16 KiB`)
+static constexpr uint32_t UB_RANK_STRIDE = 48u;
+static constexpr uint32_t UB_WARP_STRIDE = 6144u; // 128 * 48
+static constexpr uint32_t UA_RANK_STRIDE = 16u;
+static constexpr uint32_t UA_WARP_STRIDE = 2048u; // 128 * 16
+
+// Per-nonce zeroed tail entries (`32 x uint2 = 256 B`) in `schedule_joint` for branchless lookahead.
+static constexpr uint32_t SCHED_JOINT_TAIL = 32u;
+
+// Dynamic shared memory byte map (`90,240 B = 0x16080` used <= `98,432 B = 0x18080` CTA budget):
+//   [0x00000 .. 0x0C000)  48.0 KiB  Resident U_B[8 warps][128 rank][48 B] (biased +32 in [0, 63])
+//   [0x0C000 .. 0x10000)  16.0 KiB  Resident U_A[8 am][128 rank][16 B]    (biased +32 in [0, 63])
+//   [0x10000 .. 0x11000)   4.0 KiB  A_stage[0]: [8 am][32 lane][16 B]     (0-way STS/LDS.128!)
+//   [0x11000 .. 0x12000)   4.0 KiB  A_stage[1]: [8 am][32 lane][16 B]     (0-way STS/LDS.128!)
+//   [0x12000 .. 0x16000)  16.0 KiB  jp[16][256]: [jp_idx][tid] u32        (0-way LDS/STS.32, 0 spills!)
+//   [0x16000 .. 0x16080)   128 B    Per-CTA metadata: seed_a[8] (+0x00), bound_le[8] (+0x20)
+static constexpr uint32_t SMEM_UB_OFF      = 0x00000u;
+static constexpr uint32_t SMEM_UA_OFF      = 0x0C000u;
+static constexpr uint32_t SMEM_ASTAGE0_OFF = 0x10000u;
+static constexpr uint32_t SMEM_ASTAGE1_OFF = 0x11000u;
+static constexpr uint32_t SMEM_JP_OFF      = 0x12000u;
+static constexpr uint32_t SMEM_META_OFF    = 0x16000u;
+static constexpr uint32_t SMEM_USED_BYTES  = 0x16080u; // 90,240 B
+static constexpr uint32_t SMEM_TOTAL_BYTES = 0x18080u; // 98,432 B (host COMPACT128_CTA_SMEM_BYTES)
+
+__device__ __forceinline__ uint2 pack_u2(uint32_t x, uint32_t y) {
+    uint2 r; r.x = x; r.y = y; return r;
+}
+
+__device__ __forceinline__ uint4 pack_u4(uint32_t x, uint32_t y, uint32_t z, uint32_t w) {
+    uint4 r; r.x = x; r.y = y; r.z = z; r.w = w; return r;
+}
 
 // Converts a generic shared-memory pointer to its 32-bit shared-space byte address ONCE.
 __device__ __forceinline__ uint32_t smem_ptr_to_u32(const void* ptr) {
@@ -42,13 +71,70 @@ __device__ __forceinline__ uint32_t smem_ptr_to_u32(const void* ptr) {
 #endif
 }
 
-// 32-bit shared-space `ld.shared.u32` with free hardware immediate offset (non-volatile for
-// read-only U_A_T / U_B_T basis tables so ptxas freely interleaves LDS with IMMA & PRMT).
+// 16-byte async global-to-shared copy taking a precomputed 32-bit shared-space address
+// plus a compile-time immediate byte offset (keeps only 1 SMEM base reg live across outer loops).
+template <uint32_t IMM_OFF>
+__device__ __forceinline__ void cp_async_cg_16b_u32_imm(uint32_t smem_addr, const void* gmem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (IMM_OFF == 0u) {
+        asm volatile(
+            "cp.async.cg.shared.global [%0], [%1], 16;\n"
+            :: "r"(smem_addr), "l"(gmem_ptr)
+            : "memory"
+        );
+    } else {
+        asm volatile(
+            "cp.async.cg.shared.global [%0 + %1], [%2], 16;\n"
+            :: "r"(smem_addr), "n"(IMM_OFF), "l"(gmem_ptr)
+            : "memory"
+        );
+    }
+#else
+    (void)smem_addr; (void)gmem_ptr;
+#endif
+}
+
+// Converts a generic global pointer to a 64-bit global-space address ONCE (avoids per-loop cvta).
+__device__ __forceinline__ uint64_t gmem_ptr_to_u64(const void* ptr) {
+#if defined(__CUDA_ARCH__)
+    uint64_t addr64;
+    asm("cvta.to.global.u64 %0, %1;" : "=l"(addr64) : "l"(ptr));
+    return addr64;
+#else
+    return reinterpret_cast<uint64_t>(ptr);
+#endif
+}
+
+// Volatile 64-bit read-only global load (`LDG.E.CONSTANT.64 [gaddr + imm]`) from global-space u64.
+// Volatile prevents LLVM from hoisting future stages' `schedule_joint` loads across
+// `__syncthreads()` in the 4-stage unrolled slice loop, guaranteeing zero register spills.
+template <uint32_t BYTE_OFF>
+__device__ __forceinline__ uint2 ldg_u32x2_pinned_off(uint64_t gaddr) {
+#if defined(__CUDA_ARCH__)
+    uint32_t x, y;
+    if constexpr (BYTE_OFF == 0u) {
+        asm volatile("ld.global.nc.v2.u32 {%0, %1}, [%2];\n"
+                     : "=r"(x), "=r"(y) : "l"(gaddr));
+    } else {
+        asm volatile("ld.global.nc.v2.u32 {%0, %1}, [%2 + %3];\n"
+                     : "=r"(x), "=r"(y) : "l"(gaddr), "n"(BYTE_OFF));
+    }
+    return pack_u2(x, y);
+#else
+    return *reinterpret_cast<const uint2*>(gaddr + BYTE_OFF);
+#endif
+}
+
+// 32-bit shared-space `ld.shared.u32` with free hardware immediate offset.
 template <uint32_t IMM_OFF>
 __device__ __forceinline__ uint32_t lds_u32_imm(uint32_t smem_addr) {
 #if defined(__CUDA_ARCH__)
     uint32_t val;
-    asm("ld.shared.u32 %0, [%1 + %2];" : "=r"(val) : "r"(smem_addr), "n"(IMM_OFF));
+    if constexpr (IMM_OFF == 0u) {
+        asm volatile("ld.shared.u32 %0, [%1];" : "=r"(val) : "r"(smem_addr));
+    } else {
+        asm volatile("ld.shared.u32 %0, [%1 + %2];" : "=r"(val) : "r"(smem_addr), "n"(IMM_OFF));
+    }
     return val;
 #else
     (void)smem_addr;
@@ -56,97 +142,77 @@ __device__ __forceinline__ uint32_t lds_u32_imm(uint32_t smem_addr) {
 #endif
 }
 
-// 32-bit shared-space `ld.shared.u32` (eliminates 64-bit pointer arithmetic & register pressure).
-__device__ __forceinline__ uint32_t lds_u32(uint32_t smem_addr) {
-#if defined(__CUDA_ARCH__)
-    uint32_t val;
-    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(val) : "r"(smem_addr));
-    return val;
-#else
-    (void)smem_addr;
-    return 0u;
-#endif
-}
-
-// 32-bit shared-space `st.shared.u32` with free hardware immediate offset.
+// 32-bit shared-space `st.shared.u32` with free hardware immediate offset (no memory clobber;
+// stage boundaries are fenced explicitly before `__syncthreads()`).
 template <uint32_t IMM_OFF>
 __device__ __forceinline__ void sts_u32_imm(uint32_t smem_addr, uint32_t val) {
 #if defined(__CUDA_ARCH__)
-    asm volatile("st.shared.u32 [%0 + %1], %2;" :: "r"(smem_addr), "n"(IMM_OFF), "r"(val) : "memory");
+    if constexpr (IMM_OFF == 0u) {
+        asm volatile("st.shared.u32 [%0], %1;" :: "r"(smem_addr), "r"(val));
+    } else {
+        asm volatile("st.shared.u32 [%0 + %1], %2;" :: "r"(smem_addr), "n"(IMM_OFF), "r"(val));
+    }
 #else
-    (void)smem_addr;
-    (void)val;
+    (void)smem_addr; (void)val;
 #endif
 }
 
-// 32-bit shared-space `st.shared.u32` (eliminates 64-bit pointer arithmetic & register pressure).
-__device__ __forceinline__ void sts_u32(uint32_t smem_addr, uint32_t val) {
-#if defined(__CUDA_ARCH__)
-    asm volatile("st.shared.u32 [%0], %1;" :: "r"(smem_addr), "r"(val) : "memory");
-#else
-    (void)smem_addr;
-    (void)val;
-#endif
-}
-
-// 32-bit shared-space `ldmatrix.sync.aligned.m8n8.x4.shared.b16` with free immediate offset.
+// 128-bit shared-space `ld.shared.v4.u32` (`LDS.128`) with free hardware immediate offset.
+// Non-volatile (guarded by stage-entry compiler fence after `__syncthreads()`) so ptxas
+// freely pipelines `A_stage` readback with `IMMA` and `LDSM`.
 template <uint32_t IMM_OFF>
-__device__ __forceinline__ void ldmatrix_x4_smem_imm(
+__device__ __forceinline__ uint4 lds_u32x4_imm(uint32_t smem_addr) {
+#if defined(__CUDA_ARCH__)
+    uint32_t x, y, z, w;
+    if constexpr (IMM_OFF == 0u) {
+        asm("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
+            : "=r"(x), "=r"(y), "=r"(z), "=r"(w) : "r"(smem_addr));
+    } else {
+        asm("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4 + %5];"
+            : "=r"(x), "=r"(y), "=r"(z), "=r"(w) : "r"(smem_addr), "n"(IMM_OFF));
+    }
+    return pack_u4(x, y, z, w);
+#else
+    (void)smem_addr;
+    return pack_u4(0u, 0u, 0u, 0u);
+#endif
+}
+
+// 128-bit shared-space `st.shared.v4.u32` (`STS.128`) with free hardware immediate offset.
+template <uint32_t IMM_OFF>
+__device__ __forceinline__ void sts_u32x4_imm(
+    uint32_t smem_addr, uint32_t x, uint32_t y, uint32_t z, uint32_t w
+) {
+#if defined(__CUDA_ARCH__)
+    if constexpr (IMM_OFF == 0u) {
+        asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};"
+                     :: "r"(smem_addr), "r"(x), "r"(y), "r"(z), "r"(w));
+    } else {
+        asm volatile("st.shared.v4.u32 [%0 + %1], {%2, %3, %4, %5};"
+                     :: "r"(smem_addr), "n"(IMM_OFF), "r"(x), "r"(y), "r"(z), "r"(w));
+    }
+#else
+    (void)smem_addr; (void)x; (void)y; (void)z; (void)w;
+#endif
+}
+
+// 32-bit shared-space `ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16` (`sm_75+`).
+template <uint32_t IMM_OFF>
+__device__ __forceinline__ void ldmatrix_x4_trans_smem_imm(
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t smem_addr
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-    asm volatile(
-        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4 + %5];\n"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(smem_addr), "n"(IMM_OFF)
-    );
+    if constexpr (IMM_OFF == 0u) {
+        asm("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+            : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_addr));
+    } else {
+        asm("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4 + %5];\n"
+            : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_addr), "n"(IMM_OFF));
+    }
 #else
     (void)smem_addr;
     r0 = r1 = r2 = r3 = 0u;
 #endif
-}
-
-// 32-bit shared-space `ldmatrix.sync.aligned.m8n8.x4.shared.b16` (zero cvta/cvt overhead).
-__device__ __forceinline__ void ldmatrix_x4_smem_u32(
-    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t smem_addr
-) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-    asm volatile(
-        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(smem_addr)
-    );
-#else
-    (void)smem_addr;
-    r0 = r1 = r2 = r3 = 0u;
-#endif
-}
-
-static constexpr uint32_t CTA_M = 128u;
-static constexpr uint32_t CTA_N = 384u;
-static constexpr uint32_t RANK  = 128u;
-
-// Permutes a logical B-column index `c_local in [0..383]` within each 16-col block so
-// even cols {0,2,...,14} occupy slots 0..7 and odd cols {1,3,...,15} occupy slots 8..15.
-// This aligns swapped `m16n8k32` (`C^T = B * A^T`) accumulators directly onto the canonical
-// `16 x 12` `PeriodicPattern` lattice with zero cross-lane movement.
-__device__ __forceinline__ uint32_t permute_b_col_16(uint32_t c_local) {
-    return (c_local & ~15u) | ((c_local & 1u) << 3) | ((c_local >> 1) & 7u);
-}
-
-// XOR-swizzles a 16-byte vector index `v in {0, 1}` within a 32-byte staging row
-// so all 8 rows of every `ldmatrix.sync.aligned.m8n8.x4.shared.b16` phase and every
-// `st.shared.v4.b32` write hit 32 distinct banks with zero conflicts.
-__device__ __forceinline__ uint32_t swizzle_stage_vec(uint32_t row, uint32_t vec_idx) {
-    return vec_idx ^ ((row >> 2) & 1u);
-}
-
-// XOR-swizzles a 32-bit word index `w in [0..31]` within a 128-byte transposed basis strip
-// (`[128 ranks][32 u32]`) by `(rank & 7) << 2` so 8 concurrent k-groups with distinct `(rank & 7)`
-// hit all 8 disjoint 4-bank strips (`0..3`, `4..7`, ..., `28..31`) with zero conflicts while
-// preserving 16-byte (`uint4`) alignment for coalesced GMEM -> SMEM loads.
-__device__ __forceinline__ uint32_t swizzle_t_word(uint32_t rank, uint32_t w_in_32) {
-    return w_in_32 ^ ((rank & 7u) << 2);
 }
 
 // Converts a raw 32-bit BLAKE3 output word into 4 packed biased-unsigned basis entries in [0, 63]
@@ -155,77 +221,134 @@ __device__ __forceinline__ uint32_t unpack_uniform_u8x4_biased32(uint32_t raw) {
     return raw & 0x3F3F3F3Fu;
 }
 
-// Computes 4 exact two's-complement signed `int8` differences `(vp - vq)` in parallel for 4 packed
-// biased-unsigned bytes `vp, vq in [0, 63]` in 3 SASS ops (`LOP3`, `IADD3`, `LOP3`), with
-// mathematically zero cross-byte borrow/carry (`128 + vp_i - vq_i in [65, 191]`).
-__device__ __forceinline__ uint32_t swar_sub_i8x4_biased(uint32_t vp, uint32_t vq) {
-    return ((vp | 0x80808080u) - vq) ^ 0x80808080u;
+// Computes 4 exact `+63`-biased signed `int8` entries `(63 + u[p] - u[q]) in [0, 126]` in parallel
+// for 4 packed biased-unsigned bytes `vp, vq in [0, 63]` in ONE SASS `IADD3` (`vp - vq + 0x3F3F3F3F`).
+// Because `63 + vp_i - vq_i in [0, 126]` strictly for every byte lane (and `63` fits signed `int7`
+// `[-64, +63]`), there is mathematically zero cross-byte borrow or carry contamination.
+__device__ __forceinline__ uint32_t swar_add63_sub_i8x4(uint32_t vp, uint32_t vq) {
+    return (vp + 0x3F3F3F3Fu) - vq;
 }
 
-// Packs byte `q in [0..3]` of each of 4 `uint32_t` words `(d0, d1, d2, d3)` into one `uint32_t`
-// `[d0[q], d1[q], d2[q], d3[q]]` in 3 `prmt.b32` instructions with zero bit-shifts.
-__device__ __forceinline__ uint32_t pack_byte_q_x4_prmt(
-    uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3, uint32_t sel01
+// Architecture-dispatched 16x32 transposed basis load (`32 lanes x 16 B = 512 B`):
+//   - `sm_120a`: `ldmatrix.sync.aligned.m16n16.x2.trans.shared::cta.b8` (direct MMA byte order!)
+//   - `sm_80/86/89`: `ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16` (deinterleaved in finish_diff)
+template <uint32_t IMM_OFF>
+__device__ __forceinline__ void ldsm_16x32_imm(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t smem_addr
 ) {
-    uint32_t lo = tominer::mma::byte_perm_u32(d0, d1, sel01);
-    uint32_t hi = tominer::mma::byte_perm_u32(d2, d3, sel01);
-    return tominer::mma::byte_perm_u32(lo, hi, 0x5410u);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    tominer::mma::ldmatrix_m16n16_x2_trans_b8_smem_imm<IMM_OFF>(r0, r1, r2, r3, smem_addr);
+#else
+    ldmatrix_x4_trans_smem_imm<IMM_OFF>(r0, r1, r2, r3, smem_addr);
+#endif
 }
 
-// In-register 4x4 byte transpose (0 `shfl.sync`, 8 `prmt.b32`) with baked-in XOR row permutation
-// by `r_sub in [0..3]` so consecutive `STS.32` stores across `r_sub = 0..3` hit all 32 SMEM banks
-// with 0-way bank conflicts:
-//   v[step] = transposed row `(step ^ r_sub)` = `[d0[c], d1[c], d2[c], d3[c]]` where `c = step ^ r_sub`.
-__device__ __forceinline__ void transpose_4x4_xor_prmt(
-    uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3,
-    uint32_t sel_a, uint32_t sel_b, uint32_t sel_lo, uint32_t sel_hi,
-    uint32_t& v0, uint32_t& v1, uint32_t& v2, uint32_t& v3
+// Completes `(63 + U[p] - U[q])` in exact `mma.m16n8k32.row.col.s8` fragment layout:
+//   - For `A` (16x32):        `{a0, a1, a2, a3} = {r0, r1, r2, r3}`
+//   - For `B` (two 8x32):     `bn_even = {r0, r2}`, `bn_odd = {r1, r3}`
+// On `sm_120a`: 4x `IADD3` + 0 `PRMT`.
+// On `sm_80/86/89`: 4x `IADD3` + 4x `PRMT` (`0x6420` / `0x7531`).
+__device__ __forceinline__ void finish_diff_16x32(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
+    uint32_t p0, uint32_t p1, uint32_t p2, uint32_t p3,
+    uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3
 ) {
-    using tominer::mma::byte_perm_u32;
-    uint32_t t0 = byte_perm_u32(d0, d1, sel_a);
-    uint32_t t1 = byte_perm_u32(d2, d3, sel_a);
-    v0 = byte_perm_u32(t0, t1, sel_lo);
-    v1 = byte_perm_u32(t0, t1, sel_hi);
-    uint32_t t2 = byte_perm_u32(d0, d1, sel_b);
-    uint32_t t3 = byte_perm_u32(d2, d3, sel_b);
-    v2 = byte_perm_u32(t2, t3, sel_lo);
-    v3 = byte_perm_u32(t2, t3, sel_hi);
+    uint32_t d0 = swar_add63_sub_i8x4(p0, q0);
+    uint32_t d1 = swar_add63_sub_i8x4(p1, q1);
+    uint32_t d2 = swar_add63_sub_i8x4(p2, q2);
+    uint32_t d3 = swar_add63_sub_i8x4(p3, q3);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    r0 = d0;
+    r1 = d1;
+    r2 = d2;
+    r3 = d3;
+#else
+    r0 = tominer::mma::byte_perm_imm<0x6420u>(d0, d1);
+    r1 = tominer::mma::byte_perm_imm<0x7531u>(d0, d1);
+    r2 = tominer::mma::byte_perm_imm<0x6420u>(d2, d3);
+    r3 = tominer::mma::byte_perm_imm<0x7531u>(d2, d3);
+#endif
 }
 
-// Balanced 96-op `lop3.b32` (A ^ B ^ C) register-private XOR fold of 192 `int32_t` accumulators.
-// Zero warp shuffles, zero shared memory traffic.
-__device__ __forceinline__ uint32_t fold_192_lop3(const int32_t acc[6][8][4]) {
+// Packs 16 basis bytes (`lo[0..7]` for `elem g`, `hi[0..7]` for `elem g+8`) into one `uint4`
+// matching the target architecture's `ldmatrix` byte layout:
+//   - `sm_120a`:     split-half  `[lo0..lo7, hi0..hi7]`
+//   - `sm_80/86/89`: interleaved `[lo0, hi0, lo1, hi1, ..., lo7, hi7]`
+__device__ __forceinline__ uint4 pack_strip16_u4(const uint8_t lo[8], const uint8_t hi[8]) {
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    uint32_t w0 = static_cast<uint32_t>(lo[0])
+                | (static_cast<uint32_t>(lo[1]) << 8)
+                | (static_cast<uint32_t>(lo[2]) << 16)
+                | (static_cast<uint32_t>(lo[3]) << 24);
+    uint32_t w1 = static_cast<uint32_t>(lo[4])
+                | (static_cast<uint32_t>(lo[5]) << 8)
+                | (static_cast<uint32_t>(lo[6]) << 16)
+                | (static_cast<uint32_t>(lo[7]) << 24);
+    uint32_t w2 = static_cast<uint32_t>(hi[0])
+                | (static_cast<uint32_t>(hi[1]) << 8)
+                | (static_cast<uint32_t>(hi[2]) << 16)
+                | (static_cast<uint32_t>(hi[3]) << 24);
+    uint32_t w3 = static_cast<uint32_t>(hi[4])
+                | (static_cast<uint32_t>(hi[5]) << 8)
+                | (static_cast<uint32_t>(hi[6]) << 16)
+                | (static_cast<uint32_t>(hi[7]) << 24);
+    return pack_u4(w0, w1, w2, w3);
+#else
+    uint32_t w0 = static_cast<uint32_t>(lo[0])
+                | (static_cast<uint32_t>(hi[0]) << 8)
+                | (static_cast<uint32_t>(lo[1]) << 16)
+                | (static_cast<uint32_t>(hi[1]) << 24);
+    uint32_t w1 = static_cast<uint32_t>(lo[2])
+                | (static_cast<uint32_t>(hi[2]) << 8)
+                | (static_cast<uint32_t>(lo[3]) << 16)
+                | (static_cast<uint32_t>(hi[3]) << 24);
+    uint32_t w2 = static_cast<uint32_t>(lo[4])
+                | (static_cast<uint32_t>(hi[4]) << 8)
+                | (static_cast<uint32_t>(lo[5]) << 16)
+                | (static_cast<uint32_t>(hi[5]) << 24);
+    uint32_t w3 = static_cast<uint32_t>(lo[6])
+                | (static_cast<uint32_t>(hi[6]) << 8)
+                | (static_cast<uint32_t>(lo[7]) << 16)
+                | (static_cast<uint32_t>(hi[7]) << 24);
+    return pack_u4(w0, w1, w2, w3);
+#endif
+}
+
+// Slim 2-temp 12-op `lop3.b32` (A ^ B ^ C) fold of ONE `am` slot (`acc[0..5][s][0..3]` = 24 words)
+// into a running `init` word (25 -> 1 in exactly 12 `lop3.b32` instructions, zero register pressure).
+template <uint32_t SLOT>
+__device__ __forceinline__ uint32_t fold_24_lop3_acc(const int32_t acc[6][8][4], uint32_t init) {
     using tominer::mma::lop3_xor3;
+    uint32_t f0 = lop3_xor3(init, static_cast<uint32_t>(acc[0][SLOT][0]), static_cast<uint32_t>(acc[0][SLOT][1]));
+    uint32_t f1 = lop3_xor3(static_cast<uint32_t>(acc[0][SLOT][2]), static_cast<uint32_t>(acc[0][SLOT][3]), static_cast<uint32_t>(acc[1][SLOT][0]));
+    f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[1][SLOT][1]), static_cast<uint32_t>(acc[1][SLOT][2]));
+    f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[1][SLOT][3]), static_cast<uint32_t>(acc[2][SLOT][0]));
+    f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[2][SLOT][1]), static_cast<uint32_t>(acc[2][SLOT][2]));
+    f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[2][SLOT][3]), static_cast<uint32_t>(acc[3][SLOT][0]));
+    f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[3][SLOT][1]), static_cast<uint32_t>(acc[3][SLOT][2]));
+    f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[3][SLOT][3]), static_cast<uint32_t>(acc[4][SLOT][0]));
+    f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[4][SLOT][1]), static_cast<uint32_t>(acc[4][SLOT][2]));
+    f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[4][SLOT][3]), static_cast<uint32_t>(acc[5][SLOT][0]));
+    f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[5][SLOT][1]), static_cast<uint32_t>(acc[5][SLOT][2]));
+    return lop3_xor3(f0, f1, static_cast<uint32_t>(acc[5][SLOT][3]));
+}
 
-    uint32_t g[6];
-    uint32_t rem[6];
-    #pragma unroll
-    for (uint32_t bn = 0u; bn < 6u; ++bn) {
-        uint32_t a0 = lop3_xor3(static_cast<uint32_t>(acc[bn][0][0]), static_cast<uint32_t>(acc[bn][0][1]), static_cast<uint32_t>(acc[bn][0][2]));
-        uint32_t a1 = lop3_xor3(static_cast<uint32_t>(acc[bn][0][3]), static_cast<uint32_t>(acc[bn][1][0]), static_cast<uint32_t>(acc[bn][1][1]));
-        uint32_t a2 = lop3_xor3(static_cast<uint32_t>(acc[bn][1][2]), static_cast<uint32_t>(acc[bn][1][3]), static_cast<uint32_t>(acc[bn][2][0]));
-        uint32_t a3 = lop3_xor3(static_cast<uint32_t>(acc[bn][2][1]), static_cast<uint32_t>(acc[bn][2][2]), static_cast<uint32_t>(acc[bn][2][3]));
-        uint32_t a4 = lop3_xor3(static_cast<uint32_t>(acc[bn][3][0]), static_cast<uint32_t>(acc[bn][3][1]), static_cast<uint32_t>(acc[bn][3][2]));
-        uint32_t a5 = lop3_xor3(static_cast<uint32_t>(acc[bn][3][3]), static_cast<uint32_t>(acc[bn][4][0]), static_cast<uint32_t>(acc[bn][4][1]));
-        uint32_t a6 = lop3_xor3(static_cast<uint32_t>(acc[bn][4][2]), static_cast<uint32_t>(acc[bn][4][3]), static_cast<uint32_t>(acc[bn][5][0]));
-        uint32_t a7 = lop3_xor3(static_cast<uint32_t>(acc[bn][5][1]), static_cast<uint32_t>(acc[bn][5][2]), static_cast<uint32_t>(acc[bn][5][3]));
-        uint32_t a8 = lop3_xor3(static_cast<uint32_t>(acc[bn][6][0]), static_cast<uint32_t>(acc[bn][6][1]), static_cast<uint32_t>(acc[bn][6][2]));
-        uint32_t a9 = lop3_xor3(static_cast<uint32_t>(acc[bn][6][3]), static_cast<uint32_t>(acc[bn][7][0]), static_cast<uint32_t>(acc[bn][7][1]));
-
-        uint32_t b0 = lop3_xor3(a0, a1, a2);
-        uint32_t b1 = lop3_xor3(a3, a4, a5);
-        uint32_t b2 = lop3_xor3(a6, a7, a8);
-        uint32_t b3 = lop3_xor3(a9, static_cast<uint32_t>(acc[bn][7][2]), static_cast<uint32_t>(acc[bn][7][3]));
-        g[bn]   = lop3_xor3(b0, b1, b2);
-        rem[bn] = b3;
-    }
-
-    uint32_t t0 = lop3_xor3(g[0], g[1], g[2]);
-    uint32_t t1 = lop3_xor3(g[3], g[4], g[5]);
-    uint32_t t2 = lop3_xor3(rem[0], rem[1], rem[2]);
-    uint32_t t3 = lop3_xor3(rem[3], rem[4], rem[5]);
-    uint32_t t4 = lop3_xor3(t0, t1, t2);
-    return t4 ^ t3;
+// Slim 2-temp 12-op `lop3.b32` initial fold of ONE `am` slot (`acc[0..5][s][0..3]` = 24 words).
+template <uint32_t SLOT>
+__device__ __forceinline__ uint32_t fold_24_lop3_init(const int32_t acc[6][8][4]) {
+    using tominer::mma::lop3_xor3;
+    uint32_t f0 = static_cast<uint32_t>(acc[0][SLOT][0]) ^ static_cast<uint32_t>(acc[0][SLOT][1]);
+    uint32_t f1 = lop3_xor3(static_cast<uint32_t>(acc[0][SLOT][2]), static_cast<uint32_t>(acc[0][SLOT][3]), static_cast<uint32_t>(acc[1][SLOT][0]));
+    f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[1][SLOT][1]), static_cast<uint32_t>(acc[1][SLOT][2]));
+    f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[1][SLOT][3]), static_cast<uint32_t>(acc[2][SLOT][0]));
+    f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[2][SLOT][1]), static_cast<uint32_t>(acc[2][SLOT][2]));
+    f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[2][SLOT][3]), static_cast<uint32_t>(acc[3][SLOT][0]));
+    f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[3][SLOT][1]), static_cast<uint32_t>(acc[3][SLOT][2]));
+    f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[3][SLOT][3]), static_cast<uint32_t>(acc[4][SLOT][0]));
+    f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[4][SLOT][1]), static_cast<uint32_t>(acc[4][SLOT][2]));
+    f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[4][SLOT][3]), static_cast<uint32_t>(acc[5][SLOT][0]));
+    f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[5][SLOT][1]), static_cast<uint32_t>(acc[5][SLOT][2]));
+    return lop3_xor3(f0, f1, static_cast<uint32_t>(acc[5][SLOT][3]));
 }
 
 }  // namespace compact128

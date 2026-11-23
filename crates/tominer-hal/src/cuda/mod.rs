@@ -66,7 +66,9 @@ pub const fn is_non_tensor_turing_pci_device(pci_device_id: u16) -> bool {
 }
 
 /// Resolves the `compact128` rank-128 basis-resident CUDA module (`P0-1`) from a verified `.prlkb`
-/// bundle for `sm_86`, `sm_89`, `sm_120`, or any `sm >= 80` via `cuda-ptx-compute80-compact128-v1`.
+/// bundle for `sm_86`, `sm_89`, `sm_120` (`cuda-sm120-compact128-v1` ->
+/// `cuda-ptx-compute120-compact128-v1` -> `cuda-ptx-compute80-compact128-v1`), or `sm >= 80` via
+/// `cuda-ptx-compute80-compact128-v1`.
 pub fn resolve_cuda_compact128_lane<'a>(
     identity: &GpuIdentity,
     bundle: &'a VerifiedBundle,
@@ -84,6 +86,14 @@ pub fn resolve_cuda_compact128_lane<'a>(
     };
     if let Some(id) = exact_id {
         if let Some((entry, _)) = bundle.find_by_id(id) {
+            if let Ok(payload) = bundle.payload_for(entry) {
+                return Some((entry, payload));
+            }
+        }
+    }
+
+    if sm == 120 {
+        if let Some((entry, _)) = bundle.find_by_id("cuda-ptx-compute120-compact128-v1") {
             if let Ok(payload) = bundle.payload_for(entry) {
                 return Some((entry, payload));
             }
@@ -872,8 +882,9 @@ impl CudaDevice {
         unsafe { CudaPingPongGraphPool::new(Arc::clone(&self.api), self.ctx, num_chunks) }
     }
 
-    /// Loads the `compact128` 6-kernel CUDA module (`cuda-sm{86,89,120}-compact128-v1` or
-    /// `cuda-ptx-compute80-compact128-v1`) from `bundle` if present and supported (`sm >= 80`).
+    /// Loads the `compact128` 6-kernel CUDA module (`cuda-sm{86,89,120}-compact128-v1`,
+    /// `cuda-ptx-compute120-compact128-v1`, or `cuda-ptx-compute80-compact128-v1`) from `bundle`
+    /// if present and supported (`sm >= 80`).
     /// Returns `Ok(Some((artifact_id, module_handle)))` and automatically configures
     /// `prl_compact_gemm_jackpot` with `98,432 B` dynamic SMEM + `100%` SMEM carveout.
     pub fn load_compact128_module(
@@ -1987,6 +1998,17 @@ mod tests {
                 payload: dummy_ptx("sm_80", "prl_compact_gemm_jackpot"),
             },
             BundleBuildInput {
+                artifact_id: "cuda-ptx-compute120-compact128-v1".into(),
+                vendor: Vendor::Nvidia,
+                arch: "compute_120a".into(),
+                role: BundleRole::NoisyGemm,
+                profile: "compact128".into(),
+                format: BundleFormat::PtxText,
+                min_driver: "570.00".into(),
+                symbols: vec!["prl_compact_gemm_jackpot".into()],
+                payload: dummy_ptx("sm_120a", "prl_compact_gemm_jackpot"),
+            },
+            BundleBuildInput {
                 artifact_id: "nvidia-compute_80-gemm-ptx-v1".into(),
                 vendor: Vendor::Nvidia,
                 arch: "compute_80".into(),
@@ -2011,7 +2033,7 @@ mod tests {
         let lane_tc = resolve_cuda_lane(&rtx2060, &bundle, MemoryClockSnapshot::default(), None).unwrap();
         assert_eq!(lane_tc.entry.artifact_id, "nvidia-sm75-gemm-base-v1");
 
-        // sm_89 resolves exact compact128 cubin; sm_86 falls back to compute_80 compact128 PTX.
+        // sm_89 resolves exact compact128 cubin; sm_86 and sm_90 fall back to compute_80 compact128 PTX.
         let rtx4080 = mock_nv_id(89, 0x2704);
         let (c89, _) = resolve_cuda_compact128_lane(&rtx4080, &bundle).unwrap();
         assert_eq!(c89.artifact_id, "cuda-sm89-compact128-v1");
@@ -2020,9 +2042,53 @@ mod tests {
         let (c86, _) = resolve_cuda_compact128_lane(&rtx3060, &bundle).unwrap();
         assert_eq!(c86.artifact_id, "cuda-ptx-compute80-compact128-v1");
 
-        // Standard PTX cascade for sm_86 does NOT get shadowed by compact128 PTX.
+        let h100 = mock_nv_id(90, 0x2330);
+        let (c90, _) = resolve_cuda_compact128_lane(&h100, &bundle).unwrap();
+        assert_eq!(c90.artifact_id, "cuda-ptx-compute80-compact128-v1");
+
+        // sm_120 resolves compute_120a compact128 PTX when sm_120a cubin is absent;
+        // sm_121+ avoids sm_120a-only PTX and falls back cleanly to compute_80 PTX.
+        // Standard PTX cascade for sm_86 and sm_120 does NOT get shadowed by compact128 PTX.
+        let rtx5070 = mock_nv_id(120, 0x2F04);
+        let (c120, _) = resolve_cuda_compact128_lane(&rtx5070, &bundle).unwrap();
+        assert_eq!(c120.artifact_id, "cuda-ptx-compute120-compact128-v1");
+
+        let sm121 = mock_nv_id(121, 0x2F10);
+        let (c121, _) = resolve_cuda_compact128_lane(&sm121, &bundle).unwrap();
+        assert_eq!(c121.artifact_id, "cuda-ptx-compute80-compact128-v1");
+
         let dense_fb = resolve_cuda_lane(&rtx3060, &bundle, MemoryClockSnapshot::default(), None).unwrap();
         assert_eq!(dense_fb.entry.artifact_id, "nvidia-compute_80-gemm-ptx-v1");
+        let dense_120 = resolve_cuda_lane(&rtx5070, &bundle, MemoryClockSnapshot::default(), None).unwrap();
+        assert_eq!(dense_120.entry.artifact_id, "nvidia-compute_80-gemm-ptx-v1");
+
+        // When cuda-sm120-compact128-v1 cubin is present, sm_120 prefers it over compute_120 PTX.
+        let mut with_cubin = inputs.clone();
+        with_cubin.push(BundleBuildInput {
+            artifact_id: "cuda-sm120-compact128-v1".into(),
+            vendor: Vendor::Nvidia,
+            arch: "sm_120a".into(),
+            role: BundleRole::NoisyGemm,
+            profile: "compact128".into(),
+            format: BundleFormat::CubinElf,
+            min_driver: "570.00".into(),
+            symbols: vec!["prl_compact_gemm_jackpot".into()],
+            payload: dummy_cubin(),
+        });
+        let raw_cubin = build_bundle("test-compact128-cubin", HOST_OS_ABI_PORTABLE, 0b11, &with_cubin).unwrap();
+        let bundle_cubin = VerifiedBundle::from_bytes(&raw_cubin).unwrap();
+        let (c120_cubin, _) = resolve_cuda_compact128_lane(&rtx5070, &bundle_cubin).unwrap();
+        assert_eq!(c120_cubin.artifact_id, "cuda-sm120-compact128-v1");
+
+        // When neither sm_120 cubin nor compute_120 PTX is present, sm_120 falls back to compute_80 PTX.
+        let without_120: Vec<_> = inputs
+            .into_iter()
+            .filter(|i| i.artifact_id != "cuda-ptx-compute120-compact128-v1")
+            .collect();
+        let raw_fb = build_bundle("test-compact128-fb", HOST_OS_ABI_PORTABLE, 0b11, &without_120).unwrap();
+        let bundle_fb = VerifiedBundle::from_bytes(&raw_fb).unwrap();
+        let (c120_fb, _) = resolve_cuda_compact128_lane(&rtx5070, &bundle_fb).unwrap();
+        assert_eq!(c120_fb.artifact_id, "cuda-ptx-compute80-compact128-v1");
     }
 
     #[test]

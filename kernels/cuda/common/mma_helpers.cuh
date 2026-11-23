@@ -43,6 +43,18 @@ __device__ __forceinline__ uint32_t byte_perm_u32(uint32_t a, uint32_t b, uint32
 #endif
 }
 
+template <uint32_t SEL>
+__device__ __forceinline__ uint32_t byte_perm_imm(uint32_t a, uint32_t b) {
+#if defined(__CUDA_ARCH__)
+    uint32_t out;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(a), "r"(b), "n"(SEL));
+    return out;
+#else
+    (void)a; (void)b;
+    return 0u;
+#endif
+}
+
 __device__ __forceinline__ int32_t dp4a_s32(int32_t a4, int32_t b4, int32_t acc) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
     int32_t out;
@@ -84,10 +96,37 @@ __device__ __forceinline__ void mma_m8n8k16_s8(
 #endif
 }
 
-// Ampere sm_80+ / Ada sm_89 / Hopper sm_90 / Blackwell sm_100-120
-// 16x8x32 signed INT8 Tensor Core MMA (wrapping s32 accumulation).
-// Pure register-to-register instruction (non-volatile) so ptxas freely interleaves
-// Tensor Core IMMA with ALU/LSU/ldmatrix instructions across pipes.
+// In-place `+r` variant of `mma_m16n8k32_s8` guaranteeing identical register-quad ordering
+// `{d0,d1,d2,d3} === {c0,c1,c2,c3}` so LLVM/ptxas never splits or reverses accumulator quads
+// at the 255-register ceiling.
+__device__ __forceinline__ void mma_m16n8k32_s8_inplace(
+    int32_t& c0,
+    int32_t& c1,
+    int32_t& c2,
+    int32_t& c3,
+    uint32_t a0,
+    uint32_t a1,
+    uint32_t a2,
+    uint32_t a3,
+    uint32_t b0,
+    uint32_t b1
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1)
+    );
+#else
+    (void)c0; (void)c1; (void)c2; (void)c3;
+    (void)a0; (void)a1; (void)a2; (void)a3;
+    (void)b0; (void)b1;
+#endif
+}
+
+// Legacy Ampere/Ada/Hopper/Blackwell 16x8x32 MMA helper taking separate output & input refs.
 __device__ __forceinline__ void mma_m16n8k32_s8(
     int32_t& d0,
     int32_t& d1,
@@ -164,6 +203,40 @@ __device__ __forceinline__ void ldmatrix_x4(
     );
 #else
     (void)smem_ptr;
+    r0 = 0u; r1 = 0u; r2 = 0u; r3 = 0u;
+#endif
+}
+
+// Blackwell (`sm_100a`/`sm_120a`, PTX 8.6+) warp-synchronous 2x (16x16 b8) transposed
+// shared-memory matrix load with free hardware immediate offset.
+// Lanes 0..15 supply 16 row pointers (16 B each) for Matrix 0; lanes 16..31 supply Matrix 1.
+// Outputs `{r0, r1, r2, r3}` directly in `mma.m16n8k32.row.col.s8` register byte order
+// (`r0`: elem g, k=0..15; `r1`: elem g+8, k=0..15; `r2`: elem g, k=16..31; `r3`: elem g+8, k=16..31)
+// with zero `prmt.b32` instructions.
+template <uint32_t IMM_OFF>
+__device__ __forceinline__ void ldmatrix_m16n16_x2_trans_b8_smem_imm(
+    uint32_t& r0,
+    uint32_t& r1,
+    uint32_t& r2,
+    uint32_t& r3,
+    uint32_t smem_addr
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    if constexpr (IMM_OFF == 0u) {
+        asm(
+            "ldmatrix.sync.aligned.m16n16.x2.trans.shared::cta.b8 {%0, %1, %2, %3}, [%4];\n"
+            : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+            : "r"(smem_addr)
+        );
+    } else {
+        asm(
+            "ldmatrix.sync.aligned.m16n16.x2.trans.shared::cta.b8 {%0, %1, %2, %3}, [%4 + %5];\n"
+            : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+            : "r"(smem_addr), "n"(IMM_OFF)
+        );
+    }
+#else
+    (void)smem_addr;
     r0 = 0u; r1 = 0u; r2 = 0u; r3 = 0u;
 #endif
 }

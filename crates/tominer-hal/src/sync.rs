@@ -12,7 +12,7 @@ use crate::traits::EventSync;
 const CALIBRATION_SAMPLES: usize = 16;
 const CALIBRATION_TARGET_US: u64 = 200;
 const MIN_WAKE_MARGIN_US: u64 = 150;
-const MAX_WAKE_MARGIN_US: u64 = 1_500;
+const MAX_WAKE_MARGIN_US: u64 = 20_000;
 const WARMUP_SLICES: u32 = 4;
 const EWMA_ALPHA: f64 = 0.15;
 const EWMA_KEEP: f64 = 1.0 - EWMA_ALPHA;
@@ -46,7 +46,99 @@ pub fn calibrate_os_wakeup_margin() -> Duration {
     Duration::from_micros(margin_us.clamp(MIN_WAKE_MARGIN_US, MAX_WAKE_MARGIN_US))
 }
 
-/// High-resolution monotonic sleep (`clock_nanosleep` on Linux, `std::thread::sleep` fallback).
+#[cfg(windows)]
+mod win_timer {
+    use std::ffi::c_void;
+    use std::time::Duration;
+
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    extern "system" {
+        fn CreateWaitableTimerExW(
+            lp_timer_attributes: *mut c_void,
+            lp_timer_name: *const u16,
+            dw_flags: u32,
+            dw_desired_access: u32,
+        ) -> *mut c_void;
+        fn SetWaitableTimer(
+            h_timer: *mut c_void,
+            lp_due_time: *const i64,
+            l_period: i32,
+            pfn_completion_routine: *mut c_void,
+            lp_arg_to_completion_routine: *mut c_void,
+            f_resume: i32,
+        ) -> i32;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    struct WinHighResTimer(*mut c_void);
+
+    impl WinHighResTimer {
+        fn new() -> Option<Self> {
+            // SAFETY: Win32 `CreateWaitableTimerExW` with null attributes/name creates an anonymous
+            // high-resolution waitable timer handle owned by this thread-local wrapper.
+            let h = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            if h.is_null() {
+                None
+            } else {
+                Some(Self(h))
+            }
+        }
+
+        fn sleep(&self, dur: Duration) -> bool {
+            let ticks_100ns = (dur.as_nanos() / 100).max(1);
+            let due_time = -(ticks_100ns.min(i64::MAX as u128) as i64);
+            // SAFETY: `self.0` is a valid non-null timer handle and `due_time` is a valid stack i64.
+            unsafe {
+                if SetWaitableTimer(
+                    self.0,
+                    &due_time,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                ) == 0
+                {
+                    return false;
+                }
+                let _ = WaitForSingleObject(self.0, INFINITE);
+                true
+            }
+        }
+    }
+
+    impl Drop for WinHighResTimer {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is exclusively owned by this `WinHighResTimer` and closed once.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static TL_TIMER: Option<WinHighResTimer> = WinHighResTimer::new();
+    }
+
+    pub fn sleep_high_res(dur: Duration) -> bool {
+        TL_TIMER.with(|t| t.as_ref().is_some_and(|timer| timer.sleep(dur)))
+    }
+}
+
+/// High-resolution monotonic sleep (`clock_nanosleep` on Linux, `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`
+/// on Windows 10/11, `std::thread::sleep` fallback).
 fn sleep_high_res(dur: Duration) {
     if dur.is_zero() {
         return;
@@ -81,6 +173,12 @@ fn sleep_high_res(dur: Duration) {
                     std::ptr::null_mut(),
                 )
             };
+            return;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if win_timer::sleep_high_res(dur) {
             return;
         }
     }
