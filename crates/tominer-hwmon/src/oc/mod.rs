@@ -208,12 +208,30 @@ pub struct InProcessOcConfig {
     pub drm_sysfs_root: Option<PathBuf>,
 }
 
+/// Enforces the Linux NVIDIA `405 MHz` memory clock policy (`B11`): downgrades `810 MHz` to
+/// `405 MHz` with a warning unless `force_mclock_810` is set.
+pub fn sanitize_linux_nvidia_mem_clock(
+    requested_mhz: u32,
+    force_mclock_810: bool,
+) -> (u32, Option<String>) {
+    #[cfg(target_os = "linux")]
+    if requested_mhz == 810 && !force_mclock_810 {
+        let msg = "Linux NVIDIA RTX 810 MHz memory clock lock hurts core boost; downgrading to 405 MHz (pass --force-mclock-810 to override)".to_string();
+        tracing::warn!("{msg}");
+        return (405, Some(msg));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = force_mclock_810;
+    (requested_mhz, None)
+}
+
 /// Opt-in in-process OC backend using `amdgpu` sysfs, NVML, ADL2, and NVAPI.
 ///
 /// Insufficient privileges (`EACCES`, `NVML_ERROR_NO_PERMISSION`) degrade gracefully to
 /// [`OcApplyStatus::SkippedUnprivileged`] without crashing mining.
 pub struct InProcessOcBackend {
     cfg: InProcessOcConfig,
+    force_mclock_810: bool,
     amd_devices: HashMap<PciBusId, AmdSysfsDevice>,
     nvml: Option<NvmlBackend>,
     adl2: Option<Adl2Backend>,
@@ -222,6 +240,11 @@ pub struct InProcessOcBackend {
 
 impl InProcessOcBackend {
     pub fn open(cfg: InProcessOcConfig) -> Self {
+        Self::open_with_options(cfg, false)
+    }
+
+    /// Opens [`InProcessOcBackend`] with explicit `force_mclock_810` policy flag.
+    pub fn open_with_options(cfg: InProcessOcConfig, force_mclock_810: bool) -> Self {
         let amd_list = match &cfg.drm_sysfs_root {
             Some(root) => discover_amd_devices_at(root),
             None => discover_amd_devices(),
@@ -235,11 +258,17 @@ impl InProcessOcBackend {
         let nvapi = NvApiBackend::try_open().ok().flatten();
         Self {
             cfg,
+            force_mclock_810,
             amd_devices,
             nvml,
             adl2,
             nvapi,
         }
+    }
+
+    /// Updates `force_mclock_810` policy dynamically.
+    pub fn set_force_mclock_810(&mut self, force: bool) {
+        self.force_mclock_810 = force;
     }
 }
 
@@ -447,7 +476,12 @@ impl OcBackend for InProcessOcBackend {
                     );
                 }
             }
-            if let Some(lmem) = spec.lmem_mhz {
+            if let Some(raw_lmem) = spec.lmem_mhz {
+                let (lmem, warn_msg) =
+                    sanitize_linux_nvidia_mem_clock(raw_lmem, self.force_mclock_810);
+                if let Some(msg) = warn_msg {
+                    result.warnings.push(msg);
+                }
                 match nvml.set_memory_locked_clocks_public(&pin.pci_bus_id, lmem) {
                     Ok(obs) => {
                         result.actual_mem_mhz = Some(obs);

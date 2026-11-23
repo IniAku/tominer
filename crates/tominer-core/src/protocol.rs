@@ -96,7 +96,22 @@ pub enum ProtocolError {
 
     #[error("invalid difficulty {difficulty}: must be finite and > 0")]
     InvalidDifficulty { difficulty: String },
+
+    #[error("unsupported Pearl cert_version {cert_version}: maximum supported version is {max_supported} (consensus guard)")]
+    UnsupportedCertVersion {
+        cert_version: u32,
+        max_supported: u32,
+    },
 }
+
+/// Maximum Pearl consensus `cert_version` supported by this build.
+///
+/// Unknown future versions (`> 3`) must be rejected cleanly so stale miners do not burn power on
+/// incompatible hard-fork rules.
+pub const MAX_SUPPORTED_CERT_VERSION: u32 = 3;
+
+/// Minimum Pearl NoisyGEMM noise rank required by consensus.
+pub const MIN_PEARL_RANK: u32 = 128;
 
 /// Parsed and validated Pearl Stratum pool endpoint URI.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -379,6 +394,29 @@ impl PearlMiningParams {
         }
     }
 
+    /// Canonical hardware-aligned strided `16x12` profile (`16385 x 65536 x 8192`, `rank=128`).
+    pub const fn gen_16x12() -> Self {
+        Self {
+            m: 16_385,
+            n: 65_536,
+            k: 8_192,
+            rank: MIN_PEARL_RANK,
+            rows_pattern: 16,
+            cols_pattern: 12,
+        }
+    }
+
+    /// Returns `true` when this geometry matches the `16x12` tile family.
+    pub const fn is_16x12(&self) -> bool {
+        self.rows_pattern == 16 && self.cols_pattern == 12
+    }
+
+    /// Converts these scalar parameters into a [`PearlMiningConfig`] defaulting to contiguous
+    /// patterns (use [`PearlMiningConfig::with_strided_16x12`] for explicit strided `16x12`).
+    pub fn into_mining_config(self) -> PearlMiningConfig {
+        PearlMiningConfig::from_params(self)
+    }
+
     /// Number of searchable rows `0..search_m()`, keeping row `m - 1` strictly disjoint
     /// as the per-nonce header/nonce row.
     pub const fn search_m(&self) -> u32 {
@@ -416,9 +454,20 @@ impl PearlMiningParams {
                 reason: format!("k={} must be in 2048..=65536 and divisible by 128", self.k),
             });
         }
-        if self.rank != 128 {
+        if self.rank < MIN_PEARL_RANK {
             return Err(ProtocolError::InvalidMiningParams {
-                reason: format!("rank={} is unsupported (must be 128)", self.rank),
+                reason: format!(
+                    "rank={} violates consensus minimum rank >= {}",
+                    self.rank, MIN_PEARL_RANK
+                ),
+            });
+        }
+        if self.rank != MIN_PEARL_RANK {
+            return Err(ProtocolError::InvalidMiningParams {
+                reason: format!(
+                    "rank={} is unsupported (must be {})",
+                    self.rank, MIN_PEARL_RANK
+                ),
             });
         }
         if self.rows_pattern == 0
@@ -472,12 +521,211 @@ impl Default for PearlMiningParams {
     }
 }
 
+/// Wire-serializable periodic pattern descriptor matching `pearl-pow-ref`'s `(stride, count)`
+/// multi-level tile layout.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PeriodicPatternSpec {
+    pub strides: Vec<(u32, u32)>,
+}
+
+impl PeriodicPatternSpec {
+    /// Builds a contiguous pattern `[0, 1, ..., count - 1]` from a scalar dimension.
+    pub fn contiguous(count: u32) -> Self {
+        Self {
+            strides: vec![(1, count)],
+        }
+    }
+
+    /// Canonical hardware-aligned strided 16-row pattern: `[(1, 2), (8, 2), (32, 4)]`
+    /// -> `[0, 1, 8, 9, 32, 33, 40, 41, 64, 65, 72, 73, 96, 97, 104, 105]`.
+    pub fn strided_16_rows() -> Self {
+        Self {
+            strides: vec![(1, 2), (8, 2), (32, 4)],
+        }
+    }
+
+    /// Canonical hardware-aligned strided 12-col pattern: `[(1, 2), (64, 6), (384, 1)]`
+    /// -> `[0, 1, 64, 65, 128, 129, 192, 193, 256, 257, 320, 321]`.
+    pub fn strided_12_cols() -> Self {
+        Self {
+            strides: vec![(1, 2), (64, 6), (384, 1)],
+        }
+    }
+
+    /// Number of indices emitted by this pattern (`0` if empty or overflowing).
+    pub fn len(&self) -> usize {
+        if self.strides.is_empty() {
+            return 0;
+        }
+        self.strides
+            .iter()
+            .try_fold(1usize, |acc, &(_, count)| acc.checked_mul(count as usize))
+            .unwrap_or(0)
+    }
+
+    /// Returns `true` if the pattern emits zero indices.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Expands the base indices for offset `0`.
+    pub fn indices(&self) -> Vec<u32> {
+        let mut out = vec![0u32];
+        for &(stride, count) in &self.strides {
+            if count == 0 {
+                return Vec::new();
+            }
+            let prev_len = out.len();
+            let mut next = Vec::with_capacity(prev_len.saturating_mul(count as usize));
+            for j in 0..count {
+                let delta = j.saturating_mul(stride);
+                for &base in &out {
+                    next.push(base.saturating_add(delta));
+                }
+            }
+            out = next;
+        }
+        out
+    }
+
+    /// Validates that every `(stride, count)` step is non-zero and all generated indices are
+    /// strictly ascending and unique.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if self.strides.is_empty() {
+            return Err(ProtocolError::InvalidMiningParams {
+                reason: "periodic pattern strides must not be empty".into(),
+            });
+        }
+        for &(stride, count) in &self.strides {
+            if stride == 0 || count == 0 {
+                return Err(ProtocolError::InvalidMiningParams {
+                    reason: format!(
+                        "periodic pattern step ({stride}, {count}) must have non-zero stride and count"
+                    ),
+                });
+            }
+        }
+        let idxs = self.indices();
+        if idxs.is_empty() {
+            return Err(ProtocolError::InvalidMiningParams {
+                reason: "periodic pattern produced zero indices".into(),
+            });
+        }
+        for win in idxs.windows(2) {
+            if win[1] <= win[0] {
+                return Err(ProtocolError::InvalidMiningParams {
+                    reason: format!(
+                        "periodic pattern indices must be strictly ascending: {:?} before {:?}",
+                        win[0], win[1]
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Extended Pearl mining configuration carrying scalar consensus [`PearlMiningParams`] plus
+/// optional explicit strided [`PeriodicPatternSpec`] overrides.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PearlMiningConfig {
+    #[serde(flatten)]
+    pub params: PearlMiningParams,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows_pattern_spec: Option<PeriodicPatternSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols_pattern_spec: Option<PeriodicPatternSpec>,
+}
+
+impl PearlMiningConfig {
+    /// Creates a [`PearlMiningConfig`] from scalar parameters, defaulting to contiguous
+    /// patterns when no explicit `rows_pattern_spec` / `cols_pattern_spec` is provided.
+    pub fn from_params(params: PearlMiningParams) -> Self {
+        Self {
+            params,
+            rows_pattern_spec: None,
+            cols_pattern_spec: None,
+        }
+    }
+
+    /// Creates a [`PearlMiningConfig`] with canonical strided `16x12` periodic pattern specs.
+    pub fn with_strided_16x12(params: PearlMiningParams) -> Self {
+        Self {
+            params,
+            rows_pattern_spec: Some(PeriodicPatternSpec::strided_16_rows()),
+            cols_pattern_spec: Some(PeriodicPatternSpec::strided_12_cols()),
+        }
+    }
+
+    /// Canonical strided `16x12` config (`16385 x 65536 x 8192`, `rank=128`).
+    pub fn gen_16x12() -> Self {
+        Self::with_strided_16x12(PearlMiningParams::gen_16x12())
+    }
+
+    /// Creates a [`PearlMiningConfig`] with explicit pattern overrides.
+    pub fn with_patterns(
+        params: PearlMiningParams,
+        rows_pattern_spec: Option<PeriodicPatternSpec>,
+        cols_pattern_spec: Option<PeriodicPatternSpec>,
+    ) -> Self {
+        Self {
+            params,
+            rows_pattern_spec,
+            cols_pattern_spec,
+        }
+    }
+
+    /// Effective row pattern (explicit override if set, else contiguous `params.rows_pattern`).
+    pub fn effective_rows_pattern(&self) -> PeriodicPatternSpec {
+        self.rows_pattern_spec
+            .clone()
+            .unwrap_or_else(|| PeriodicPatternSpec::contiguous(self.params.rows_pattern))
+    }
+
+    /// Effective column pattern (explicit override if set, else contiguous `params.cols_pattern`).
+    pub fn effective_cols_pattern(&self) -> PeriodicPatternSpec {
+        self.cols_pattern_spec
+            .clone()
+            .unwrap_or_else(|| PeriodicPatternSpec::contiguous(self.params.cols_pattern))
+    }
+
+    /// Validates both scalar consensus params and any explicit periodic pattern specs.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        self.params.validate()?;
+        if let Some(ref rows) = self.rows_pattern_spec {
+            rows.validate()?;
+            if rows.len() != self.params.rows_pattern as usize {
+                return Err(ProtocolError::InvalidMiningParams {
+                    reason: format!(
+                        "rows_pattern_spec emits {} indices, expected rows_pattern={}",
+                        rows.len(),
+                        self.params.rows_pattern
+                    ),
+                });
+            }
+        }
+        if let Some(ref cols) = self.cols_pattern_spec {
+            cols.validate()?;
+            if cols.len() != self.params.cols_pattern as usize {
+                return Err(ProtocolError::InvalidMiningParams {
+                    reason: format!(
+                        "cols_pattern_spec emits {} indices, expected cols_pattern={}",
+                        cols.len(),
+                        self.params.cols_pattern
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 /// How noise seeds are derived from the A/B Merkle roots based on Pearl `cert_version`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SeedDerivation {
     /// Pre-V3 chain (`cert_version < 3`): raw Merkle roots feed into the seed chain.
     Legacy,
-    /// V3+ chain (`cert_version >= 3`): Merkle roots are domain-salted with matrix dimensions.
+    /// V3 chain (`cert_version == 3`): Merkle roots are domain-salted with matrix dimensions.
     Salted,
 }
 
@@ -489,6 +737,17 @@ impl SeedDerivation {
         } else {
             Self::Legacy
         }
+    }
+
+    /// Validates `cert_version <= MAX_SUPPORTED_CERT_VERSION` before mapping to a seed rule.
+    pub fn try_from_cert_version(cert_version: u32) -> Result<Self, ProtocolError> {
+        if cert_version > MAX_SUPPORTED_CERT_VERSION {
+            return Err(ProtocolError::UnsupportedCertVersion {
+                cert_version,
+                max_supported: MAX_SUPPORTED_CERT_VERSION,
+            });
+        }
+        Ok(Self::from_cert_version(cert_version))
     }
 }
 
@@ -1067,5 +1326,58 @@ mod tests {
         assert!(difficulty_to_target_be(-1.0).is_err());
         assert!(difficulty_to_target_be(f64::NAN).is_err());
         assert!(nbits_to_target_be(0x1d80ffff).is_err());
+    }
+
+    #[test]
+    fn strided_16x12_pattern_spec_and_cert_version_guards() {
+        let rows = PeriodicPatternSpec::strided_16_rows();
+        assert_eq!(
+            rows.indices(),
+            vec![0, 1, 8, 9, 32, 33, 40, 41, 64, 65, 72, 73, 96, 97, 104, 105]
+        );
+        assert_eq!(rows.len(), 16);
+        assert!(rows.validate().is_ok());
+
+        let cols = PeriodicPatternSpec::strided_12_cols();
+        assert_eq!(
+            cols.indices(),
+            vec![0, 1, 64, 65, 128, 129, 192, 193, 256, 257, 320, 321]
+        );
+        assert_eq!(cols.len(), 12);
+        assert!(cols.validate().is_ok());
+
+        let cfg = PearlMiningConfig::gen_16x12();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.rows_pattern_spec, Some(rows));
+        assert_eq!(cfg.cols_pattern_spec, Some(cols));
+
+        // Scalar params default to contiguous specs when pattern specs are omitted.
+        let scalar_cfg = PearlMiningParams::gen_16x12().into_mining_config();
+        assert_eq!(scalar_cfg.rows_pattern_spec, None);
+        assert_eq!(scalar_cfg.cols_pattern_spec, None);
+        assert_eq!(
+            scalar_cfg.effective_rows_pattern().indices(),
+            (0..16).collect::<Vec<u32>>()
+        );
+
+        let mut bad_rank = PearlMiningParams::gen_16x12();
+        bad_rank.rank = 64;
+        assert!(bad_rank.validate().is_err());
+
+        assert_eq!(
+            SeedDerivation::try_from_cert_version(2).unwrap(),
+            SeedDerivation::Legacy
+        );
+        assert_eq!(
+            SeedDerivation::try_from_cert_version(3).unwrap(),
+            SeedDerivation::Salted
+        );
+        assert!(matches!(
+            SeedDerivation::try_from_cert_version(4),
+            Err(ProtocolError::UnsupportedCertVersion {
+                cert_version: 4,
+                max_supported: 3
+            })
+        ));
     }
 }

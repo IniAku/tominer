@@ -161,6 +161,8 @@ pub type FnHipGraphInstantiate = unsafe extern "C" fn(
 ) -> HipError;
 pub type FnHipGraphLaunch =
     unsafe extern "C" fn(graph_exec: HipGraphExec, stream: HipStream) -> HipError;
+pub type FnHipGraphUpload =
+    unsafe extern "C" fn(graph_exec: HipGraphExec, stream: HipStream) -> HipError;
 pub type FnHipGraphExecDestroy = unsafe extern "C" fn(graph_exec: HipGraphExec) -> HipError;
 pub type FnHipGraphDestroy = unsafe extern "C" fn(graph: HipGraph) -> HipError;
 pub type FnHipStreamBeginCapture =

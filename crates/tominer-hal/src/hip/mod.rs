@@ -14,14 +14,14 @@ use std::sync::{Arc, Mutex};
 
 use tracing::{info, warn};
 
-use crate::bundle::{BundleRole, VerifiedBundle};
+use crate::bundle::{BundleEntry, BundleRole, VerifiedBundle};
 use crate::device::{
     DeviceBuf, EventHandle, FunctionHandle, GpuArch, GpuIdentity, GraphBuildSpec, LaneProfile,
     LaunchDims, MemoryClockSnapshot, ModuleHandle, PciBdf, PearlGeometry, PinnedBuf, StreamHandle,
     StreamPriority, SyncPolicy, TileDispatchConfig, Vendor,
 };
 use crate::error::HalError;
-use crate::hip::graph::HipExecutionGraph;
+use crate::hip::graph::{HipChunkedPingPongGraphs, HipExecutionGraph, HipPingPongGraphs};
 use crate::hip::kfd_topology::{check_kfd_access, discover_kfd_gpus, KfdGpuNode};
 use crate::hip::loader::HipApi;
 use crate::hip::sys::{
@@ -37,7 +37,10 @@ use crate::hip::sys::{
 use crate::quarantine::{QuarantineOps, VramQuarantineManager};
 use crate::router::{resolve_role_entry, select_gemm_route};
 use crate::sync::{AdaptiveEventSync, EventBackendOps};
-use crate::traits::{CompiledLane, ComputeBackend, ExecutionGraph, GpuDevice, VramQuarantine};
+use crate::traits::{
+    CompiledLane, ComputeBackend, EventSync, ExecutionGraph, GpuDevice, PingPongGraphs,
+    VramQuarantine,
+};
 
 /// AMD HIP + `/dev/kfd` compute backend.
 pub struct HipBackend {
@@ -602,6 +605,11 @@ impl HipDevice {
             },
             policy,
         ))
+    }
+
+    /// Allocates a 2-slot double-buffered ping-pong HIP Graph manager bound to this device.
+    pub fn create_ping_pong_graphs(&self) -> Result<HipPingPongGraphs, HalError> {
+        HipPingPongGraphs::new(Arc::clone(&self.api), self.ordinal)
     }
 
     fn load_module_tracked(&self, code_obj: &[u8]) -> Result<ModuleHandle, HalError> {
@@ -1203,7 +1211,7 @@ impl GpuDevice for HipDevice {
                 match self.load_module_tracked(verified) {
                     Ok(m) => (
                         entry.artifact_id.clone(),
-                        entry.primary_gemm_symbol("prl_gemm_rdna2_dot4_slice"),
+                        resolve_primary_hip_gemm_symbol(entry),
                         m,
                         route.profile,
                         route.requires_extended_selftest,
@@ -1235,7 +1243,7 @@ impl GpuDevice for HipDevice {
                             );
                             (
                                 fb_entry.artifact_id.clone(),
-                                fb_entry.primary_gemm_symbol("prl_gemm_rdna2_dot4_slice"),
+                                resolve_primary_hip_gemm_symbol(fb_entry),
                                 m,
                                 LaneProfile::GenericIsaFallback,
                                 true,
@@ -1263,7 +1271,7 @@ impl GpuDevice for HipDevice {
                 );
                 (
                     fb_entry.artifact_id.clone(),
-                    fb_entry.primary_gemm_symbol("prl_gemm_rdna2_dot4_slice"),
+                    resolve_primary_hip_gemm_symbol(fb_entry),
                     m,
                     LaneProfile::GenericIsaFallback,
                     true,
@@ -1293,13 +1301,29 @@ impl GpuDevice for HipDevice {
             gemm_mod
         };
 
+        let supports_basis_gather = matches!(
+            self.identity.arch,
+            GpuArch::AmdGfx {
+                major: 10,
+                minor: 3,
+                ..
+            }
+        ) && self
+            .get_function(gemm_mod, HIP_SYMBOL_RDNA2_BASIS_SLICE)
+            .is_ok()
+            && self
+                .get_function(jobprep_mod, HIP_SYMBOL_GEN_BASIS_B)
+                .is_ok();
+
         Ok(Box::new(HipLane {
             api: Arc::clone(&self.api),
             ordinal: self.ordinal,
+            arch: self.identity.arch,
             artifact_id,
             gemm_symbol,
             profile,
             requires_extended_selftest: extended_selftest,
+            supports_basis_gather,
             jobprep_mod,
             gemm_mod,
             challenge_mod,
@@ -1309,19 +1333,467 @@ impl GpuDevice for HipDevice {
     fn vram_quarantine(&self) -> &dyn VramQuarantine {
         &self.quarantine
     }
+
+    fn create_event_sync(&self, policy: SyncPolicy) -> Result<Box<dyn EventSync>, HalError> {
+        Ok(Box::new(HipDevice::create_event_sync(self, policy)?))
+    }
+
+    fn create_ping_pong_graphs(
+        &self,
+        num_chunks: usize,
+    ) -> Result<Option<Box<dyn PingPongGraphs>>, HalError> {
+        if !self.api.supports_graphs() {
+            return Ok(None);
+        }
+        let pool = HipChunkedPingPongGraphs::new(
+            Arc::clone(&self.api),
+            self.ordinal,
+            num_chunks.max(1),
+        )?;
+        Ok(Some(Box::new(pool)))
+    }
+}
+
+/// Canonical HIP kernel symbol names exported by `jobprep.hip`, `gemm_rdna2_dot4.hip`,
+/// and `gemm_rdna34_wmma.hip`.
+pub const HIP_SYMBOL_RDNA2_DENSE_SLICE: &str = "prl_gemm_rdna2_dot4_slice";
+pub const HIP_SYMBOL_RDNA2_BASIS_SLICE: &str = "prl_gemm_rdna2_dot4_basis_slice";
+pub const HIP_SYMBOL_RDNA34_WMMA_SLICE: &str = "prl_gemm_rdna34_wmma_slice";
+pub const HIP_SYMBOL_RDNA4_LEAN_SLICE: &str = "prl_gemm_rdna4_wmma_lean_slice";
+pub const HIP_SYMBOL_RDNA4_WAVE64_SLICE: &str = "prl_gemm_rdna4_wmma_wave64_slice";
+pub const HIP_SYMBOL_GEN_BASIS_B: &str = "prl_hip_gen_basis_b";
+pub const HIP_SYMBOL_GEN_PAIRS: &str = "prl_hip_gen_pairs";
+pub const HIP_SYMBOL_SEEDS_PACK_A: &str = "prl_hip_seeds_pack_a";
+pub const HIP_SYMBOL_PACK_B_KMAJOR: &str = "prl_hip_pack_b_kmajor";
+
+/// Selects the primary 19-arg dense NoisyGEMM entry point from a verified `.prlkb` entry,
+/// ensuring multi-symbol HSACOs (basis-gather / RDNA4 variants) never displace the 19-arg ABI.
+fn resolve_primary_hip_gemm_symbol(entry: &BundleEntry) -> String {
+    for preferred in [HIP_SYMBOL_RDNA2_DENSE_SLICE, HIP_SYMBOL_RDNA34_WMMA_SLICE] {
+        if entry.symbols.iter().any(|s| s == preferred) {
+            return preferred.to_string();
+        }
+    }
+    entry.primary_gemm_symbol(HIP_SYMBOL_RDNA2_DENSE_SLICE)
+}
+
+/// RDNA4 (`gfx1200`/`gfx1201`) WMMA kernel dispatch variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HipRdna4Variant {
+    /// Default Wave32 `128x256` (`128x192` for `16x12`), `256` threads/WG, `36 KiB` LDS.
+    Standard,
+    /// Variant A: Wave32 `64x128`, `128` threads/WG, lean `<= 4 KiB` LDS, K-major pre-packed `B`.
+    Lean,
+    /// Variant B: Wave64 `128x256` (`128x192` for `16x12`), `512` threads/WG, `54 KiB` LDS, GFX12 split barriers.
+    Wave64,
+}
+
+impl HipRdna4Variant {
+    pub const fn symbol_name(self) -> &'static str {
+        match self {
+            Self::Standard => HIP_SYMBOL_RDNA34_WMMA_SLICE,
+            Self::Lean => HIP_SYMBOL_RDNA4_LEAN_SLICE,
+            Self::Wave64 => HIP_SYMBOL_RDNA4_WAVE64_SLICE,
+        }
+    }
+
+    pub const fn block_threads(self) -> u32 {
+        match self {
+            Self::Standard => 256,
+            Self::Lean => 128,
+            Self::Wave64 => 512,
+        }
+    }
+
+    pub const fn macro_tile_dims(self, tile_h: u32, tile_w: u32) -> (u32, u32) {
+        match self {
+            Self::Standard | Self::Wave64 => match (tile_h, tile_w) {
+                (16, 16) | (8, 16) | (8, 32) => (128, 256),
+                (16, 12) => (128, 192),
+                _ => (tile_h, tile_w),
+            },
+            Self::Lean => match (tile_h, tile_w) {
+                (16, 16) | (8, 16) | (8, 32) => (64, 128),
+                _ => (tile_h, tile_w),
+            },
+        }
+    }
+}
+
+/// Argument bundle for launching `prl_gemm_rdna2_dot4_basis_slice` (21-arg rank-128 basis-gather).
+#[derive(Debug, Clone, Copy)]
+pub struct HipBasisSliceArgs {
+    /// Device pointer to rank-128 `U_A` (`search_m * 128`), or dense `noise_a` (`search_m * k`) when `pairs_a == 0`.
+    pub basis_a_ptr: u64,
+    /// Device pointer to `k` packed `uint16_t` pairs for A, or `0` to stream dense `noise_a`.
+    pub pairs_a_ptr: u64,
+    /// Device pointer to rank-128 `U_B` (`n * 128`).
+    pub basis_b_ptr: u64,
+    /// Device pointer to `k` packed `uint16_t` pairs for B.
+    pub pairs_b_ptr: u64,
+    pub a_noise_seed_ptr: u64,
+    pub bound_le_ptr: u64,
+    pub search_m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub rank: u32,
+    pub tile_h: u32,
+    pub tile_w: u32,
+    pub row_start: u32,
+    pub row_count: u32,
+    pub nonce: u64,
+    pub job_gen: u64,
+    pub cancel_epoch_ptr: u64,
+    pub expected_epoch: u32,
+    pub hit_ring_ptr: u64,
+    pub hit_count_ptr: u64,
+    pub hit_ring_cap: u32,
+}
+
+/// Argument bundle for launching 19-arg dense HIP NoisyGEMM kernels (including RDNA4 variants).
+#[derive(Debug, Clone, Copy)]
+pub struct HipDenseSliceArgs {
+    pub noise_a_ptr: u64,
+    pub noise_b_ptr: u64,
+    pub a_noise_seed_ptr: u64,
+    pub bound_le_ptr: u64,
+    pub search_m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub rank: u32,
+    pub tile_h: u32,
+    pub tile_w: u32,
+    pub row_start: u32,
+    pub row_count: u32,
+    pub nonce: u64,
+    pub job_gen: u64,
+    pub cancel_epoch_ptr: u64,
+    pub expected_epoch: u32,
+    pub hit_ring_ptr: u64,
+    pub hit_count_ptr: u64,
+    pub hit_ring_cap: u32,
+}
+
+/// Computes the physical macro-tile dimensions `(macro_h, macro_w)` for `prl_gemm_rdna2_dot4_basis_slice`.
+pub const fn rdna2_basis_macro_tile_dims(tile_h: u32, tile_w: u32) -> Option<(u32, u32)> {
+    match (tile_h, tile_w) {
+        (16, 16) | (8, 16) | (8, 32) => Some((128, 128)),
+        (16, 12) => Some((128, 96)),
+        _ => None,
+    }
+}
+
+/// Launches `prl_hip_gen_basis_b` to generate rank-128 `U_B` (`num_cols * rank` bytes) on `stream`.
+pub fn launch_hip_gen_basis_b(
+    dev: &dyn GpuDevice,
+    jobprep_mod: ModuleHandle,
+    stream: StreamHandle,
+    b_key_buf: DeviceBuf,
+    num_cols: u32,
+    rank: u32,
+    out_basis_b: DeviceBuf,
+) -> Result<(), HalError> {
+    if rank == 0 || (rank & 31) != 0 {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_gen_basis_b requires non-zero multiple-of-32 rank, got {rank}"
+        )));
+    }
+    let func = dev.get_function(jobprep_mod, HIP_SYMBOL_GEN_BASIS_B)?;
+    let total_blocks = (num_cols as u64) * ((rank >> 5) as u64);
+    let grid_x = total_blocks.div_ceil(256).max(1) as u32;
+
+    let mut arg_key = b_key_buf.ptr;
+    let mut arg_cols = num_cols;
+    let mut arg_rank = rank;
+    let mut arg_out = out_basis_b.ptr;
+    let mut params: [*mut c_void; 4] = [
+        (&mut arg_key as *mut u64).cast(),
+        (&mut arg_cols as *mut u32).cast(),
+        (&mut arg_rank as *mut u32).cast(),
+        (&mut arg_out as *mut u64).cast(),
+    ];
+    // SAFETY: `params` strictly matches `prl_hip_gen_basis_b(const uint32_t*, uint32_t, uint32_t, int8_t*)`.
+    unsafe { dev.launch_kernel(func, LaunchDims::linear(grid_x, 256), 0, stream, &mut params) }
+}
+
+/// Launches `prl_hip_gen_pairs` to generate compact `k` `uint16_t` `(pos_u8 | (neg_u8 << 8))` pairs.
+pub fn launch_hip_gen_pairs(
+    dev: &dyn GpuDevice,
+    jobprep_mod: ModuleHandle,
+    stream: StreamHandle,
+    key_buf: DeviceBuf,
+    is_b: bool,
+    k: u32,
+    rank: u32,
+    out_pairs: DeviceBuf,
+) -> Result<(), HalError> {
+    if rank == 0 || rank > 256 {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_gen_pairs requires 1..=256 rank, got {rank}"
+        )));
+    }
+    let func = dev.get_function(jobprep_mod, HIP_SYMBOL_GEN_PAIRS)?;
+    let num_hashes = k.div_ceil(8);
+    let grid_x = num_hashes.div_ceil(256).max(1);
+
+    let mut arg_key = key_buf.ptr;
+    let mut arg_is_b = u32::from(is_b);
+    let mut arg_k = k;
+    let mut arg_rank = rank;
+    let mut arg_out = out_pairs.ptr;
+    let mut params: [*mut c_void; 5] = [
+        (&mut arg_key as *mut u64).cast(),
+        (&mut arg_is_b as *mut u32).cast(),
+        (&mut arg_k as *mut u32).cast(),
+        (&mut arg_rank as *mut u32).cast(),
+        (&mut arg_out as *mut u64).cast(),
+    ];
+    // SAFETY: `params` strictly matches `prl_hip_gen_pairs(const uint32_t*, uint32_t, uint32_t, uint32_t, uint16_t*)`.
+    unsafe { dev.launch_kernel(func, LaunchDims::linear(grid_x, 256), 0, stream, &mut params) }
+}
+
+/// Launches fused `prl_hip_seeds_pack_a` to generate per-nonce `U_A` and/or `pairs_a` in one launch.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_hip_seeds_pack_a(
+    dev: &dyn GpuDevice,
+    jobprep_mod: ModuleHandle,
+    stream: StreamHandle,
+    a_key_buf: DeviceBuf,
+    search_m: u32,
+    k: u32,
+    rank: u32,
+    out_basis_a: Option<DeviceBuf>,
+    out_pairs_a: Option<DeviceBuf>,
+) -> Result<(), HalError> {
+    if rank == 0 || rank > 256 || (rank & 31) != 0 {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_seeds_pack_a requires multiple-of-32 rank in 32..=256, got {rank}"
+        )));
+    }
+    let func = dev.get_function(jobprep_mod, HIP_SYMBOL_SEEDS_PACK_A)?;
+    let a_blocks = out_basis_a
+        .map(|_| (search_m as u64) * ((rank >> 5) as u64))
+        .unwrap_or(0);
+    let p_blocks = out_pairs_a.map(|_| k.div_ceil(8) as u64).unwrap_or(0);
+    let total_work = a_blocks + p_blocks;
+    if total_work == 0 {
+        return Ok(());
+    }
+    let grid_x = total_work.div_ceil(256).max(1) as u32;
+
+    let mut arg_key = a_key_buf.ptr;
+    let mut arg_m = search_m;
+    let mut arg_k = k;
+    let mut arg_rank = rank;
+    let mut arg_basis_a = out_basis_a.map_or(0, |b| b.ptr);
+    let mut arg_pairs_a = out_pairs_a.map_or(0, |b| b.ptr);
+    let mut params: [*mut c_void; 6] = [
+        (&mut arg_key as *mut u64).cast(),
+        (&mut arg_m as *mut u32).cast(),
+        (&mut arg_k as *mut u32).cast(),
+        (&mut arg_rank as *mut u32).cast(),
+        (&mut arg_basis_a as *mut u64).cast(),
+        (&mut arg_pairs_a as *mut u64).cast(),
+    ];
+    // SAFETY: `params` strictly matches `prl_hip_seeds_pack_a(const uint32_t*, uint32_t, uint32_t, uint32_t, int8_t*, uint16_t*)`.
+    unsafe { dev.launch_kernel(func, LaunchDims::linear(grid_x, 256), 0, stream, &mut params) }
+}
+
+/// Launches `prl_hip_pack_b_kmajor` to pre-pack dense `noise_b_t` (`n x k`) once per job for
+/// RDNA4 Variant A (`prl_gemm_rdna4_wmma_lean_slice`).
+pub fn launch_hip_pack_b_kmajor(
+    dev: &dyn GpuDevice,
+    jobprep_mod: ModuleHandle,
+    stream: StreamHandle,
+    noise_b_t: DeviceBuf,
+    n: u32,
+    k: u32,
+    out_b_packed: DeviceBuf,
+) -> Result<(), HalError> {
+    if (n & 15) != 0 || (k & 15) != 0 {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_pack_b_kmajor requires n and k multiples of 16, got n={n} k={k}"
+        )));
+    }
+    let func = dev.get_function(jobprep_mod, HIP_SYMBOL_PACK_B_KMAJOR)?;
+    let dims = LaunchDims {
+        grid: [(n >> 4).max(1), (k >> 4).max(1), 1],
+        block: [32, 1, 1],
+    };
+    let mut arg_src = noise_b_t.ptr;
+    let mut arg_n = n;
+    let mut arg_k = k;
+    let mut arg_dst = out_b_packed.ptr;
+    let mut params: [*mut c_void; 4] = [
+        (&mut arg_src as *mut u64).cast(),
+        (&mut arg_n as *mut u32).cast(),
+        (&mut arg_k as *mut u32).cast(),
+        (&mut arg_dst as *mut u64).cast(),
+    ];
+    // SAFETY: `params` strictly matches `prl_hip_pack_b_kmajor(const int8_t*, uint32_t, uint32_t, int8_t*)`.
+    unsafe { dev.launch_kernel(func, dims, 0, stream, &mut params) }
+}
+
+/// Launches the 21-arg RDNA2 rank-128 basis-gather kernel `prl_gemm_rdna2_dot4_basis_slice`.
+pub fn launch_hip_basis_slice(
+    dev: &dyn GpuDevice,
+    func: FunctionHandle,
+    stream: StreamHandle,
+    args: &HipBasisSliceArgs,
+) -> Result<(), HalError> {
+    let Some((macro_h, macro_w)) = rdna2_basis_macro_tile_dims(args.tile_h, args.tile_w) else {
+        return Err(HalError::InvalidArg(format!(
+            "prl_gemm_rdna2_dot4_basis_slice unsupported tile {}x{}",
+            args.tile_h, args.tile_w
+        )));
+    };
+    let dims = LaunchDims {
+        grid: [
+            args.n.div_ceil(macro_w).max(1),
+            args.row_count.div_ceil(macro_h).max(1),
+            1,
+        ],
+        block: [256, 1, 1],
+    };
+
+    let mut a_basis_a = args.basis_a_ptr;
+    let mut a_pairs_a = args.pairs_a_ptr;
+    let mut a_basis_b = args.basis_b_ptr;
+    let mut a_pairs_b = args.pairs_b_ptr;
+    let mut a_seed = args.a_noise_seed_ptr;
+    let mut a_bound = args.bound_le_ptr;
+    let mut a_sm = args.search_m;
+    let mut a_n = args.n;
+    let mut a_k = args.k;
+    let mut a_rank = args.rank;
+    let mut a_th = args.tile_h;
+    let mut a_tw = args.tile_w;
+    let mut a_rstart = args.row_start;
+    let mut a_rcount = args.row_count;
+    let mut a_nonce = args.nonce;
+    let mut a_jgen = args.job_gen;
+    let mut a_cptr = args.cancel_epoch_ptr;
+    let mut a_cepoch = args.expected_epoch;
+    let mut a_ring = args.hit_ring_ptr;
+    let mut a_hcnt = args.hit_count_ptr;
+    let mut a_hcap = args.hit_ring_cap;
+
+    let mut params: [*mut c_void; 21] = [
+        (&mut a_basis_a as *mut u64).cast(),
+        (&mut a_pairs_a as *mut u64).cast(),
+        (&mut a_basis_b as *mut u64).cast(),
+        (&mut a_pairs_b as *mut u64).cast(),
+        (&mut a_seed as *mut u64).cast(),
+        (&mut a_bound as *mut u64).cast(),
+        (&mut a_sm as *mut u32).cast(),
+        (&mut a_n as *mut u32).cast(),
+        (&mut a_k as *mut u32).cast(),
+        (&mut a_rank as *mut u32).cast(),
+        (&mut a_th as *mut u32).cast(),
+        (&mut a_tw as *mut u32).cast(),
+        (&mut a_rstart as *mut u32).cast(),
+        (&mut a_rcount as *mut u32).cast(),
+        (&mut a_nonce as *mut u64).cast(),
+        (&mut a_jgen as *mut u64).cast(),
+        (&mut a_cptr as *mut u64).cast(),
+        (&mut a_cepoch as *mut u32).cast(),
+        (&mut a_ring as *mut u64).cast(),
+        (&mut a_hcnt as *mut u64).cast(),
+        (&mut a_hcap as *mut u32).cast(),
+    ];
+    // SAFETY: `params` strictly matches the 21-arg C ABI of `prl_gemm_rdna2_dot4_basis_slice`.
+    unsafe { dev.launch_kernel(func, dims, 0, stream, &mut params) }
+}
+
+/// Launches a selected RDNA4 (`gfx1200`/`gfx1201`) WMMA variant (`Standard`, `Lean`, or `Wave64`).
+pub fn launch_hip_rdna4_variant_slice(
+    dev: &dyn GpuDevice,
+    gemm_mod: ModuleHandle,
+    variant: HipRdna4Variant,
+    stream: StreamHandle,
+    args: &HipDenseSliceArgs,
+) -> Result<(), HalError> {
+    let func = dev.get_function(gemm_mod, variant.symbol_name())?;
+    let (macro_h, macro_w) = variant.macro_tile_dims(args.tile_h, args.tile_w);
+    let dims = LaunchDims {
+        grid: [
+            args.n.div_ceil(macro_w).max(1),
+            args.row_count.div_ceil(macro_h).max(1),
+            1,
+        ],
+        block: [variant.block_threads(), 1, 1],
+    };
+
+    let mut a_na = args.noise_a_ptr;
+    let mut a_nb = args.noise_b_ptr;
+    let mut a_seed = args.a_noise_seed_ptr;
+    let mut a_bound = args.bound_le_ptr;
+    let mut a_sm = args.search_m;
+    let mut a_n = args.n;
+    let mut a_k = args.k;
+    let mut a_rank = args.rank;
+    let mut a_th = args.tile_h;
+    let mut a_tw = args.tile_w;
+    let mut a_rstart = args.row_start;
+    let mut a_rcount = args.row_count;
+    let mut a_nonce = args.nonce;
+    let mut a_jgen = args.job_gen;
+    let mut a_cptr = args.cancel_epoch_ptr;
+    let mut a_cepoch = args.expected_epoch;
+    let mut a_ring = args.hit_ring_ptr;
+    let mut a_hcnt = args.hit_count_ptr;
+    let mut a_hcap = args.hit_ring_cap;
+
+    let mut params: [*mut c_void; 19] = [
+        (&mut a_na as *mut u64).cast(),
+        (&mut a_nb as *mut u64).cast(),
+        (&mut a_seed as *mut u64).cast(),
+        (&mut a_bound as *mut u64).cast(),
+        (&mut a_sm as *mut u32).cast(),
+        (&mut a_n as *mut u32).cast(),
+        (&mut a_k as *mut u32).cast(),
+        (&mut a_rank as *mut u32).cast(),
+        (&mut a_th as *mut u32).cast(),
+        (&mut a_tw as *mut u32).cast(),
+        (&mut a_rstart as *mut u32).cast(),
+        (&mut a_rcount as *mut u32).cast(),
+        (&mut a_nonce as *mut u64).cast(),
+        (&mut a_jgen as *mut u64).cast(),
+        (&mut a_cptr as *mut u64).cast(),
+        (&mut a_cepoch as *mut u32).cast(),
+        (&mut a_ring as *mut u64).cast(),
+        (&mut a_hcnt as *mut u64).cast(),
+        (&mut a_hcap as *mut u32).cast(),
+    ];
+    // SAFETY: `params` strictly matches the 19-arg C ABI of all RDNA4 WMMA entry points.
+    unsafe { dev.launch_kernel(func, dims, 0, stream, &mut params) }
 }
 
 /// Loaded AMD HIP `CompiledLane`.
 pub struct HipLane {
     api: Arc<HipApi>,
     ordinal: c_int,
+    arch: GpuArch,
     artifact_id: String,
     gemm_symbol: String,
     profile: LaneProfile,
     requires_extended_selftest: bool,
+    supports_basis_gather: bool,
     jobprep_mod: ModuleHandle,
     gemm_mod: ModuleHandle,
     challenge_mod: ModuleHandle,
+}
+
+impl HipLane {
+    /// Creates a 2-slot double-buffered ping-pong HIP Graph manager for this lane's device.
+    pub fn create_ping_pong_graphs(&self) -> Result<HipPingPongGraphs, HalError> {
+        HipPingPongGraphs::new(Arc::clone(&self.api), self.ordinal)
+    }
+
+    /// Returns `true` if this lane targets RDNA4 (`gfx12xx`).
+    pub const fn is_rdna4(&self) -> bool {
+        matches!(self.arch, GpuArch::AmdGfx { major: 12, .. })
+    }
 }
 
 impl CompiledLane for HipLane {
@@ -1365,15 +1837,29 @@ impl CompiledLane for HipLane {
     }
 
     fn macro_tile_dims(&self, tile_h: u32, tile_w: u32) -> (u32, u32) {
-        if tile_h == 16 && tile_w == 16 {
-            if self.gemm_symbol == "prl_gemm_rdna2_dot4_slice" {
-                (128, 128)
-            } else {
-                (64, 64)
+        if self.is_rdna4() {
+            match (tile_h, tile_w) {
+                (16, 16) | (8, 16) | (8, 32) => (128, 256),
+                (16, 12) => (128, 192),
+                _ => (tile_h, tile_w),
             }
         } else {
-            (tile_h, tile_w)
+            // RDNA2 (`dot4`) and RDNA3 (`wmma`) share `128x128` (`16x16`, `8x16`, `8x32`)
+            // and `128x96` (`16x12`) macro-tiles.
+            match (tile_h, tile_w) {
+                (16, 16) | (8, 16) | (8, 32) => (128, 128),
+                (16, 12) => (128, 96),
+                _ => (tile_h, tile_w),
+            }
         }
+    }
+
+    fn supports_basis_gather(&self) -> bool {
+        self.supports_basis_gather
+    }
+
+    fn supports_rdna4_variants(&self) -> bool {
+        self.is_rdna4()
     }
 
     fn build_execution_graph(
@@ -1488,5 +1974,384 @@ mod tests {
         {
             assert_eq!(arch, kfd.arch, "HIP gcnArchName must match KFD gfx target");
         }
+    }
+
+    #[test]
+    fn hip_rdna4_variants_and_macro_tile_dims_contract() {
+        assert_eq!(rdna2_basis_macro_tile_dims(16, 16), Some((128, 128)));
+        assert_eq!(rdna2_basis_macro_tile_dims(8, 16), Some((128, 128)));
+        assert_eq!(rdna2_basis_macro_tile_dims(8, 32), Some((128, 128)));
+        assert_eq!(rdna2_basis_macro_tile_dims(16, 12), Some((128, 96)));
+        assert_eq!(rdna2_basis_macro_tile_dims(2, 64), None);
+
+        assert_eq!(HipRdna4Variant::Standard.block_threads(), 256);
+        assert_eq!(HipRdna4Variant::Lean.block_threads(), 128);
+        assert_eq!(HipRdna4Variant::Wave64.block_threads(), 512);
+        assert_eq!(HipRdna4Variant::Standard.macro_tile_dims(16, 16), (128, 256));
+        assert_eq!(HipRdna4Variant::Standard.macro_tile_dims(16, 12), (128, 192));
+        assert_eq!(HipRdna4Variant::Lean.macro_tile_dims(8, 16), (64, 128));
+        assert_eq!(HipRdna4Variant::Wave64.macro_tile_dims(8, 32), (128, 256));
+
+        // Ensure multi-symbol sorted RDNA2 entry still selects 19-arg dense symbol as primary.
+        let entry = crate::bundle::BundleEntry {
+            artifact_id: "amd-gfx1031-gemm-dot4-v1".into(),
+            vendor: Vendor::Amd,
+            arch: "gfx1031".into(),
+            role: BundleRole::NoisyGemm,
+            profile: "standard".into(),
+            format: crate::bundle::BundleFormat::HsacoElf,
+            elf_machine: 224,
+            min_driver: "6.2".into(),
+            offset: 0,
+            length: 0,
+            sha256: String::new(),
+            symbols: vec![
+                HIP_SYMBOL_RDNA2_BASIS_SLICE.into(),
+                HIP_SYMBOL_RDNA2_DENSE_SLICE.into(),
+            ],
+        };
+        assert_eq!(
+            resolve_primary_hip_gemm_symbol(&entry),
+            HIP_SYMBOL_RDNA2_DENSE_SLICE
+        );
+    }
+
+    #[test]
+    #[ignore = "requires live AMD RX 6700 XT (gfx1031) + TOMINER_BUNDLE_PATH"]
+    fn live_rdna2_basis_gather_parity_graphs_and_benchmark() {
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+        use std::time::Instant;
+        use crate::device::HitRecord;
+
+        let bundle_path = std::env::var("TOMINER_BUNDLE_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("target/prlkb/tominer-hip.prlkb"));
+        let bundle = VerifiedBundle::from_file(&bundle_path)
+            .unwrap_or_else(|e| panic!("failed to load {}: {e}", bundle_path.display()));
+        let backend = HipBackend::load().expect("HipBackend::load");
+        let devs = backend.enumerate_devices().expect("enumerate_devices");
+        let gpu = devs.first().expect("expected AMD GPU");
+        let dev = HipDevice::new(Arc::clone(&backend.api), gpu.clone()).expect("HipDevice::new");
+        let hi = dev.create_stream(StreamPriority::High).expect("hi stream");
+        let lo = dev.create_stream(StreamPriority::Low).expect("lo stream");
+        let clock = dev.probe_loaded_clocks(hi).unwrap_or_default();
+        let lane = dev.load_lane(&bundle, clock, None).expect("load_lane");
+
+        let dense_fn = dev
+            .get_function(lane.gemm_module(), HIP_SYMBOL_RDNA2_DENSE_SLICE)
+            .expect("dense fn");
+        let basis_fn = dev
+            .get_function(lane.gemm_module(), HIP_SYMBOL_RDNA2_BASIS_SLICE)
+            .expect("basis fn");
+        let gen_perm_fn = dev
+            .get_function(lane.jobprep_module(), "prl_jobprep_gen_perm")
+            .expect("gen_perm");
+        let expand_fn = dev
+            .get_function(lane.jobprep_module(), "prl_jobprep_expand_noise")
+            .expect("expand_noise");
+
+        // Deterministic seeds & max bound (emit every tile to verify 100% bit-exact parity).
+        let seed_a_bytes: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(13).wrapping_add(7));
+        let seed_b_bytes: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(29).wrapping_add(3));
+        let max_bound_bytes = [0xFFu8; 32];
+
+        let seed_a_buf = dev.alloc_device(32, 64).unwrap();
+        let seed_b_buf = dev.alloc_device(32, 64).unwrap();
+        let bound_buf = dev.alloc_device(32, 64).unwrap();
+        dev.memcpy_htod(seed_a_buf, &seed_a_bytes).unwrap();
+        dev.memcpy_htod(seed_b_buf, &seed_b_bytes).unwrap();
+        dev.memcpy_htod(bound_buf, &max_bound_bytes).unwrap();
+
+        // 1. Verify 100% bit-exact parity between dense macro-tile and basis-gather across all 4 shapes.
+        let shapes: [(u32, u32, u32, u32); 4] = [
+            (16, 16, 128, 256),
+            (8, 16, 128, 256),
+            (8, 32, 128, 256),
+            (16, 12, 128, 192),
+        ];
+        let k: u32 = 2048;
+        let rank: u32 = 128;
+
+        for (tile_h, tile_w, m, n) in shapes {
+            let expected_tiles = ((m / tile_h) * (n / tile_w)) as usize;
+            let ring_cap = (expected_tiles as u32) + 16;
+            let ring_bytes = (ring_cap as usize) * std::mem::size_of::<HitRecord>();
+
+            let perm_a = dev.alloc_device((k as usize) * 8, 64).unwrap();
+            let perm_b = dev.alloc_device((k as usize) * 8, 64).unwrap();
+            let dense_a = dev.alloc_device((m as usize) * (k as usize), 256).unwrap();
+            let dense_b = dev.alloc_device((n as usize) * (k as usize), 256).unwrap();
+            let basis_a = dev.alloc_device((m as usize) * (rank as usize), 256).unwrap();
+            let basis_b = dev.alloc_device((n as usize) * (rank as usize), 256).unwrap();
+            let pairs_a = dev.alloc_device((k as usize) * 2, 64).unwrap();
+            let pairs_b = dev.alloc_device((k as usize) * 2, 64).unwrap();
+            let ring_dense = dev.alloc_device(ring_bytes, 256).unwrap();
+            let ring_basis = dev.alloc_device(ring_bytes, 256).unwrap();
+            let cnt_dense = dev.alloc_device(4, 64).unwrap();
+            let cnt_basis = dev.alloc_device(4, 64).unwrap();
+
+            // Build dense A & B via existing jobprep kernels
+            for (key_buf, is_b, perm_buf, out_buf, rows) in [
+                (seed_a_buf, 0u32, perm_a, dense_a, m),
+                (seed_b_buf, 1u32, perm_b, dense_b, n),
+            ] {
+                let mut p_key = key_buf.ptr;
+                let mut p_isb = is_b;
+                let mut p_k = k;
+                let mut p_r = rank;
+                let mut p_out = perm_buf.ptr;
+                let mut gp_args: [*mut c_void; 5] = [
+                    (&mut p_key as *mut u64).cast(),
+                    (&mut p_isb as *mut u32).cast(),
+                    (&mut p_k as *mut u32).cast(),
+                    (&mut p_r as *mut u32).cast(),
+                    (&mut p_out as *mut u64).cast(),
+                ];
+                let gx = k.div_ceil(8).div_ceil(256).max(1);
+                // SAFETY: matches `prl_jobprep_gen_perm`.
+                unsafe {
+                    dev.launch_kernel(gen_perm_fn, LaunchDims::linear(gx, 256), 0, hi, &mut gp_args)
+                        .unwrap();
+                }
+
+                let mut e_key = key_buf.ptr;
+                let mut e_isb = is_b;
+                let mut e_perm = perm_buf.ptr;
+                let mut e_rows = rows;
+                let mut e_k = k;
+                let mut e_r = rank;
+                let mut e_out = out_buf.ptr;
+                let mut ex_args: [*mut c_void; 7] = [
+                    (&mut e_key as *mut u64).cast(),
+                    (&mut e_isb as *mut u32).cast(),
+                    (&mut e_perm as *mut u64).cast(),
+                    (&mut e_rows as *mut u32).cast(),
+                    (&mut e_k as *mut u32).cast(),
+                    (&mut e_r as *mut u32).cast(),
+                    (&mut e_out as *mut u64).cast(),
+                ];
+                // SAFETY: matches `prl_jobprep_expand_noise`.
+                unsafe {
+                    dev.launch_kernel(expand_fn, LaunchDims::linear(rows, 256), 0, hi, &mut ex_args)
+                        .unwrap();
+                }
+            }
+
+            // Build rank-128 basis A, B & compact pairs via new P1-1 kernels
+            launch_hip_gen_basis_b(&dev, lane.jobprep_module(), hi, seed_b_buf, n, rank, basis_b).unwrap();
+            launch_hip_gen_pairs(&dev, lane.jobprep_module(), hi, seed_b_buf, true, k, rank, pairs_b).unwrap();
+            launch_hip_seeds_pack_a(
+                &dev,
+                lane.jobprep_module(),
+                hi,
+                seed_a_buf,
+                m,
+                k,
+                rank,
+                Some(basis_a),
+                Some(pairs_a),
+            )
+            .unwrap();
+
+            // Launch dense macro-tile kernel
+            dev.memset_d32_async(cnt_dense, 0, 1, hi).unwrap();
+            let (mh, mw) = lane.macro_tile_dims(tile_h, tile_w);
+            let mut d_na = dense_a.ptr;
+            let mut d_nb = dense_b.ptr;
+            let mut d_sa = seed_a_buf.ptr;
+            let mut d_bd = bound_buf.ptr;
+            let mut d_m = m;
+            let mut d_n = n;
+            let mut d_k = k;
+            let mut d_r = rank;
+            let mut d_th = tile_h;
+            let mut d_tw = tile_w;
+            let mut d_rs = 0u32;
+            let mut d_rc = m;
+            let mut d_nonce = 77u64;
+            let mut d_jgen = 1u64;
+            let mut d_cptr = 0u64;
+            let mut d_ce = 0u32;
+            let mut d_ring = ring_dense.ptr;
+            let mut d_cnt = cnt_dense.ptr;
+            let mut d_cap = ring_cap;
+            let mut d_args: [*mut c_void; 19] = [
+                (&mut d_na as *mut u64).cast(),
+                (&mut d_nb as *mut u64).cast(),
+                (&mut d_sa as *mut u64).cast(),
+                (&mut d_bd as *mut u64).cast(),
+                (&mut d_m as *mut u32).cast(),
+                (&mut d_n as *mut u32).cast(),
+                (&mut d_k as *mut u32).cast(),
+                (&mut d_r as *mut u32).cast(),
+                (&mut d_th as *mut u32).cast(),
+                (&mut d_tw as *mut u32).cast(),
+                (&mut d_rs as *mut u32).cast(),
+                (&mut d_rc as *mut u32).cast(),
+                (&mut d_nonce as *mut u64).cast(),
+                (&mut d_jgen as *mut u64).cast(),
+                (&mut d_cptr as *mut u64).cast(),
+                (&mut d_ce as *mut u32).cast(),
+                (&mut d_ring as *mut u64).cast(),
+                (&mut d_cnt as *mut u64).cast(),
+                (&mut d_cap as *mut u32).cast(),
+            ];
+            let dense_dims = LaunchDims {
+                grid: [n.div_ceil(mw), m.div_ceil(mh), 1],
+                block: [256, 1, 1],
+            };
+            // SAFETY: matches 19-arg `prl_gemm_rdna2_dot4_slice`.
+            unsafe {
+                dev.launch_kernel(dense_fn, dense_dims, 0, hi, &mut d_args).unwrap();
+            }
+
+            // Launch basis-gather kernel
+            dev.memset_d32_async(cnt_basis, 0, 1, hi).unwrap();
+            let b_args = HipBasisSliceArgs {
+                basis_a_ptr: basis_a.ptr,
+                pairs_a_ptr: pairs_a.ptr,
+                basis_b_ptr: basis_b.ptr,
+                pairs_b_ptr: pairs_b.ptr,
+                a_noise_seed_ptr: seed_a_buf.ptr,
+                bound_le_ptr: bound_buf.ptr,
+                search_m: m,
+                n,
+                k,
+                rank,
+                tile_h,
+                tile_w,
+                row_start: 0,
+                row_count: m,
+                nonce: 77,
+                job_gen: 1,
+                cancel_epoch_ptr: 0,
+                expected_epoch: 0,
+                hit_ring_ptr: ring_basis.ptr,
+                hit_count_ptr: cnt_basis.ptr,
+                hit_ring_cap: ring_cap,
+            };
+            launch_hip_basis_slice(&dev, basis_fn, hi, &b_args).unwrap();
+            dev.stream_synchronize(hi).unwrap();
+
+            let read_hits = |cnt_buf: DeviceBuf, ring_buf: DeviceBuf| -> BTreeMap<(u32, u32), ([u8; 32], [i32; 8])> {
+                let mut cb = [0u8; 4];
+                dev.memcpy_dtoh(&mut cb, cnt_buf).unwrap();
+                let count = u32::from_le_bytes(cb) as usize;
+                assert_eq!(count, expected_tiles, "tile {tile_h}x{tile_w} hit count mismatch");
+                let mut raw = vec![0u8; count * std::mem::size_of::<HitRecord>()];
+                dev.memcpy_dtoh(&mut raw, ring_buf).unwrap();
+                let mut map = BTreeMap::new();
+                for chunk in raw.chunks_exact(std::mem::size_of::<HitRecord>()) {
+                    // SAFETY: `HitRecord` is `#[repr(C)]` POD of 96 bytes.
+                    let rec: HitRecord = unsafe { ptr::read_unaligned(chunk.as_ptr().cast()) };
+                    map.insert((rec.tile_row, rec.tile_col), (rec.ticket_digest, rec.sample_words));
+                }
+                map
+            };
+
+            let dense_map = read_hits(cnt_dense, ring_dense);
+            let basis_map = read_hits(cnt_basis, ring_basis);
+            assert_eq!(dense_map.len(), expected_tiles);
+            assert_eq!(
+                dense_map, basis_map,
+                "BIT-EXACT parity mismatch between dense macro-tile and basis-gather for {tile_h}x{tile_w}!"
+            );
+            eprintln!(
+                "[live_rdna2_basis] {tile_h}x{tile_w} ({m}x{n}x{k}): 100% BIT-EXACT ({expected_tiles}/{expected_tiles} tiles identical)"
+            );
+
+            for buf in [
+                perm_a, perm_b, dense_a, dense_b, basis_a, basis_b, pairs_a, pairs_b, ring_dense,
+                ring_basis, cnt_dense, cnt_basis,
+            ] {
+                dev.free_device(buf).unwrap();
+            }
+        }
+
+        // 2. Ping-pong HIP Graph capture/upload/launch + sustained RX 6700 XT TH/s benchmark
+        let zero_bound = [0u8; 32];
+        dev.memcpy_htod(bound_buf, &zero_bound).unwrap();
+        let bench_ring = dev.alloc_device(64 * std::mem::size_of::<HitRecord>(), 256).unwrap();
+        let bench_cnt = dev.alloc_device(4, 64).unwrap();
+
+        for (label, bm, bn, bk, th, tw) in [
+            ("Basis 4096x32768x4096 16x16", 4096u32, 32768u32, 4096u32, 16u32, 16u32),
+            ("Basis 4096x262144x8192 16x16", 4096u32, 262144u32, 8192u32, 16u32, 16u32),
+            ("Basis 4096x262144x8192 8x16", 4096u32, 262144u32, 8192u32, 8u32, 16u32),
+        ] {
+            let ba = dev.alloc_device((bm as usize) * 128, 256).unwrap();
+            let bb = dev.alloc_device((bn as usize) * 128, 256).unwrap();
+            let pa = dev.alloc_device((bk as usize) * 2, 64).unwrap();
+            let pb = dev.alloc_device((bk as usize) * 2, 64).unwrap();
+
+            launch_hip_gen_basis_b(&dev, lane.jobprep_module(), hi, seed_b_buf, bn, 128, bb).unwrap();
+            launch_hip_gen_pairs(&dev, lane.jobprep_module(), hi, seed_b_buf, true, bk, 128, pb).unwrap();
+            launch_hip_seeds_pack_a(&dev, lane.jobprep_module(), hi, seed_a_buf, bm, bk, 128, Some(ba), Some(pa)).unwrap();
+            dev.stream_synchronize(hi).unwrap();
+
+            let mut pp = dev.create_ping_pong_graphs().expect("create_ping_pong_graphs");
+            let args = HipBasisSliceArgs {
+                basis_a_ptr: ba.ptr,
+                pairs_a_ptr: pa.ptr,
+                basis_b_ptr: bb.ptr,
+                pairs_b_ptr: pb.ptr,
+                a_noise_seed_ptr: seed_a_buf.ptr,
+                bound_le_ptr: bound_buf.ptr,
+                search_m: bm,
+                n: bn,
+                k: bk,
+                rank: 128,
+                tile_h: th,
+                tile_w: tw,
+                row_start: 0,
+                row_count: bm,
+                nonce: 1,
+                job_gen: 1,
+                cancel_epoch_ptr: pp.cancel_epoch_device_ptr(),
+                expected_epoch: 0,
+                hit_ring_ptr: bench_ring.ptr,
+                hit_count_ptr: bench_cnt.ptr,
+                hit_ring_cap: 64,
+            };
+
+            // Capture slot 0 & slot 1 with ping-pong graph helper
+            for slot in 0..2 {
+                pp.capture_slot(slot, hi, || {
+                    dev.memset_d32_async(bench_cnt, 0, 1, hi)?;
+                    launch_hip_basis_slice(&dev, basis_fn, hi, &args)
+                })
+                .expect("capture_slot");
+                assert!(pp.slot_ready(slot));
+            }
+            // Warmup
+            pp.launch_slot(0, hi).unwrap();
+            dev.stream_synchronize(hi).unwrap();
+
+            let iters = if bn >= 262144 { 4u64 } else { 32u64 };
+            let t0 = Instant::now();
+            for i in 0..iters {
+                pp.launch_slot((i & 1) as usize, hi).unwrap();
+            }
+            dev.stream_synchronize(hi).unwrap();
+            let dt = t0.elapsed().as_secs_f64();
+            let macs = (iters as f64) * (bm as f64) * (bn as f64) * (bk as f64);
+            let ths = macs / dt / 1.0e12;
+            eprintln!(
+                "[live_rdna2_basis] BENCH {label}: {ths:.2} TH/s ({iters} iters in {dt:.3}s, U_B={} MiB)",
+                (bn as usize * 128) / (1024 * 1024)
+            );
+            assert!(ths > 0.0);
+
+            for buf in [ba, bb, pa, pb] {
+                dev.free_device(buf).unwrap();
+            }
+        }
+
+        for buf in [seed_a_buf, seed_b_buf, bound_buf, bench_ring, bench_cnt] {
+            dev.free_device(buf).unwrap();
+        }
+        dev.destroy_stream(lo).unwrap();
+        dev.destroy_stream(hi).unwrap();
     }
 }

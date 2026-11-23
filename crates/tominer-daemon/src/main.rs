@@ -3,6 +3,7 @@
 
 mod broker;
 mod cli;
+mod gpu_pipeline;
 mod gpu_runtime;
 mod hotkeys;
 mod hwmon_wiring;

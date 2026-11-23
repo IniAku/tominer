@@ -9,8 +9,10 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use tominer_core::protocol::{PlainProof, ProofEncoding, ProtocolError};
 
-/// Maximum compressed proof size accepted for wire transport (`512 KiB`).
-pub const MAX_COMPRESSED_PROOF_BYTES: usize = 512 * 1024;
+/// Maximum wire proof size accepted before base64 encoding (`4 MiB`).
+/// Accommodates uncompressed (`ProofEncoding::Raw`) `K=32768` proofs (`~934 KiB`) as well as
+/// compressed (`zstd`/`gzip`) proofs while still bounding memory allocation.
+pub const MAX_COMPRESSED_PROOF_BYTES: usize = 4 * 1024 * 1024;
 
 /// Serializes and compresses a structurally validated `PlainProof` for Stratum `mining.submit`.
 pub fn encode_plain_proof_wire(

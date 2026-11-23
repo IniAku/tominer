@@ -17,20 +17,29 @@ use std::sync::{Arc, Mutex};
 use tracing::{info, warn};
 
 use crate::bundle::{BundleEntry, BundleFormat, BundleRole, VerifiedBundle};
-use crate::cuda::graph::CudaExecutionGraph;
+use crate::cuda::graph::{CudaExecutionGraph, CudaPingPongGraphPool};
 use crate::cuda::l2_persist::{
-    compute_l2_persist_plan, configure_stream_l2_persistence, reset_stream_l2_persistence,
+    compute_l2_persist_plan, configure_stream_l2_persistence, pin_basis_a_l2,
+    reset_stream_l2_persistence,
 };
 use crate::cuda::loader::CudaApi;
 use crate::cuda::sys::{
-    cu_check, CUcontext, CUdevice, CUdeviceptr, CUevent, CUfunction, CUmodule,
-    CUstream, CUuuid, CUDA_ERROR_NOT_READY, CUDA_SUCCESS,
-    CU_DEVICE_ATTRIBUTE_CLOCK_RATE, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
-    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE,
-    CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE, CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE,
-    CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, CU_EVENT_BLOCKING_SYNC, CU_EVENT_DISABLE_TIMING,
-    CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES, CU_JIT_OPTIMIZATION_LEVEL,
-    CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE, CU_STREAM_NON_BLOCKING,
+    cu_check, CUcontext, CUdevice, CUdeviceptr, CUevent, CUfunction, CUfunction_attribute,
+    CUmodule, CUstream, CUtensorMap, CUtensorMapSwizzle, CUuuid, COMPACT128_DYNAMIC_SMEM_BYTES,
+    CUDA_ERROR_NOT_READY, CUDA_SUCCESS, CU_DEVICE_ATTRIBUTE_CLOCK_RATE,
+    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+    CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE,
+    CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+    CU_EVENT_BLOCKING_SYNC, CU_EVENT_DISABLE_TIMING,
+    CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+    CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+    CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, CU_FUNC_ATTRIBUTE_NUM_REGS,
+    CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, CU_JIT_ERROR_LOG_BUFFER,
+    CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES, CU_JIT_OPTIMIZATION_LEVEL, CU_MEMHOSTALLOC_DEVICEMAP,
+    CU_MEMHOSTALLOC_PORTABLE, CU_STREAM_NON_BLOCKING, CU_TENSOR_MAP_DATA_TYPE_UINT8,
+    CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE, CU_TENSOR_MAP_INTERLEAVE_NONE,
+    CU_TENSOR_MAP_L2_PROMOTION_L2_128B, SMEM_CARVEOUT_MAX_SHARED,
+    TURING_COMPACT_DYNAMIC_SMEM_BYTES,
 };
 use crate::device::{
     DeviceBuf, EventHandle, FunctionHandle, GpuArch, GpuIdentity, GraphBuildSpec, LaneProfile,
@@ -41,10 +50,53 @@ use crate::error::HalError;
 use crate::quarantine::{QuarantineOps, VramQuarantineManager};
 use crate::router::{resolve_role_entry, select_gemm_route};
 use crate::sync::{AdaptiveEventSync, EventBackendOps};
-use crate::traits::{CompiledLane, ComputeBackend, ExecutionGraph, GpuDevice, VramQuarantine};
+use crate::traits::{
+    CompiledLane, ComputeBackend, EventSync, ExecutionGraph, GpuDevice, PingPongGraphs,
+    VramQuarantine,
+};
 
 /// Calibrated adaptive `EventSync` specialized for NVIDIA CUDA Driver API events.
 pub type CudaEventSync = AdaptiveEventSync<CudaEventOps>;
+
+/// Returns `true` when `pci_device_id` identifies a non-Tensor-Core NVIDIA Turing (`sm_75`) SKU
+/// (TU116 / TU117: GTX 16xx, MX450, Quadro T400/T500/T550/T600/T1000/T1200/T2000, CMP 30HX)
+/// that must route to the `dp4a` lane rather than Tensor Core `mma.sync.m8n8k16` (`P1-3`).
+pub const fn is_non_tensor_turing_pci_device(pci_device_id: u16) -> bool {
+    crate::router::is_non_tensor_turing_pci_device(pci_device_id)
+}
+
+/// Resolves the `compact128` rank-128 basis-resident CUDA module (`P0-1`) from a verified `.prlkb`
+/// bundle for `sm_86`, `sm_89`, `sm_120`, or any `sm >= 80` via `cuda-ptx-compute80-compact128-v1`.
+pub fn resolve_cuda_compact128_lane<'a>(
+    identity: &GpuIdentity,
+    bundle: &'a VerifiedBundle,
+) -> Option<(&'a BundleEntry, &'a [u8])> {
+    let sm = match identity.arch {
+        GpuArch::CudaSm(sm) if sm >= 80 => sm,
+        _ => return None,
+    };
+
+    let exact_id = match sm {
+        86 => Some("cuda-sm86-compact128-v1"),
+        89 => Some("cuda-sm89-compact128-v1"),
+        120 => Some("cuda-sm120-compact128-v1"),
+        _ => None,
+    };
+    if let Some(id) = exact_id {
+        if let Some((entry, _)) = bundle.find_by_id(id) {
+            if let Ok(payload) = bundle.payload_for(entry) {
+                return Some((entry, payload));
+            }
+        }
+    }
+
+    if let Some((entry, _)) = bundle.find_by_id("cuda-ptx-compute80-compact128-v1") {
+        if let Ok(payload) = bundle.payload_for(entry) {
+            return Some((entry, payload));
+        }
+    }
+    None
+}
 
 /// Result of resolving a CUDA NoisyGEMM artifact from a verified `.prlkb` bundle.
 #[derive(Debug, Clone)]
@@ -82,7 +134,16 @@ pub fn resolve_cuda_lane<'a>(
         }
     };
 
-    let route = select_gemm_route(identity, clock, override_profile)?;
+    // Non-Tensor-Core Turing SKUs (GTX 16xx / MX450 / T500 / CMP 30HX) must route to `dp4a` lane.
+    let effective_override = if sm == 75
+        && is_non_tensor_turing_pci_device(identity.pci_vendor_device.1)
+    {
+        Some(LaneProfile::VerifiedPtxFallback)
+    } else {
+        override_profile
+    };
+
+    let route = select_gemm_route(identity, clock, effective_override)?;
 
     // 1. Primary routed artifact (exact-SM cubin or requested PTX lane).
     if let Some((entry, _)) = bundle.find_by_id(&route.artifact_id) {
@@ -138,6 +199,7 @@ pub fn resolve_cuda_lane<'a>(
             e.vendor == Vendor::Nvidia
                 && e.role == BundleRole::NoisyGemm
                 && e.format == BundleFormat::PtxText
+                && e.profile != "compact128"
                 && e.arch == *ptx_arch
         }) {
             let payload = bundle.payload_for(entry)?;
@@ -305,6 +367,8 @@ impl ComputeBackend for CudaBackend {
             // SAFETY: `total_vram` is a valid mutable `usize` out-pointer.
             let _ = unsafe { (self.api.cu_device_total_mem)(&mut total_vram, dev) };
 
+            let pci_device_id = read_linux_pci_device_id(pci_bdf).unwrap_or(0);
+
             devices.push(GpuIdentity {
                 vendor: Vendor::Nvidia,
                 backend_ordinal: ordinal as u32,
@@ -317,7 +381,7 @@ impl ComputeBackend for CudaBackend {
                 total_vram_bytes: total_vram as u64,
                 l2_cache_bytes,
                 max_l2_persist_bytes,
-                pci_vendor_device: (0x10de, 0),
+                pci_vendor_device: (0x10de, pci_device_id),
             });
         }
 
@@ -648,6 +712,183 @@ impl CudaDevice {
             },
             policy,
         ))
+    }
+
+    /// Sets a CUDA function attribute via `cuFuncSetAttribute` (e.g. dynamic SMEM opt-in,
+    /// SMEM carveout percentage, or non-portable cluster size).
+    pub fn set_function_attribute(
+        &self,
+        func: FunctionHandle,
+        attr: CUfunction_attribute,
+        value: i32,
+    ) -> Result<(), HalError> {
+        let Some(set_attr) = self.api.cu_func_set_attribute else {
+            return Err(HalError::UnsupportedArch(
+                "loaded CUDA driver lacks cuFuncSetAttribute".into(),
+            ));
+        };
+        self.make_current()?;
+        // SAFETY: `func` is a valid `CUfunction` on `self.ctx`; `attr` and `value` match CUDA Driver API.
+        cu_check(
+            unsafe { set_attr(func.0 as usize as CUfunction, attr, value as c_int) },
+            "cuFuncSetAttribute",
+        )
+    }
+
+    /// Configures `prl_compact_gemm_jackpot` for exact `98,432 B` (`0x18080`) dynamic SMEM and
+    /// `100%` shared-memory carveout (`P0-1`).
+    pub fn configure_compact128_function(&self, func: FunctionHandle) -> Result<(), HalError> {
+        self.set_function_attribute(
+            func,
+            CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            COMPACT128_DYNAMIC_SMEM_BYTES,
+        )?;
+        self.set_function_attribute(
+            func,
+            CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+            SMEM_CARVEOUT_MAX_SHARED,
+        )
+    }
+
+    /// Configures Turing `sm_75` (`prl_gemm_sm75_tile` / `prl_gemm_sm75_compact_tile`) for
+    /// `60.75 KiB` (`62,208 B`) dynamic SMEM and `100%` shared-memory carveout (`P1-3`).
+    pub fn configure_turing_compact_function(&self, func: FunctionHandle) -> Result<(), HalError> {
+        self.set_function_attribute(
+            func,
+            CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            TURING_COMPACT_DYNAMIC_SMEM_BYTES,
+        )?;
+        self.set_function_attribute(
+            func,
+            CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+            SMEM_CARVEOUT_MAX_SHARED,
+        )
+    }
+
+    /// Configures Hopper (`sm_90a`) / Blackwell (`sm_100a`/`sm_103a`) TMA kernel attributes
+    /// (`100%` SMEM carveout and optional non-portable threadblock cluster opt-in) (`P1-3`).
+    pub fn configure_hopper_blackwell_tma_function(
+        &self,
+        func: FunctionHandle,
+        allow_non_portable_cluster: bool,
+    ) -> Result<(), HalError> {
+        self.set_function_attribute(
+            func,
+            CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+            SMEM_CARVEOUT_MAX_SHARED,
+        )?;
+        if allow_non_portable_cluster {
+            self.set_function_attribute(
+                func,
+                CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED,
+                1,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Encodes a 2D `UINT8` tiled TMA descriptor (`CUtensorMap`) via `cuTensorMapEncodeTiled`
+    /// for Hopper (`sm_90a`) and Blackwell (`sm_100a`/`sm_103a`) TMA lanes (`P1-3`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_tma_tensor_map_2d(
+        &self,
+        global_addr: u64,
+        width_bytes: u64,
+        height_rows: u64,
+        row_stride_bytes: u64,
+        box_width_bytes: u32,
+        box_height_rows: u32,
+        swizzle: CUtensorMapSwizzle,
+    ) -> Result<CUtensorMap, HalError> {
+        let Some(encode_fn) = self.api.cu_tensor_map_encode_tiled else {
+            return Err(HalError::UnsupportedArch(
+                "loaded CUDA driver lacks cuTensorMapEncodeTiled (requires CUDA 12.0+ / sm_90+)".into(),
+            ));
+        };
+        if global_addr == 0 || width_bytes == 0 || height_rows == 0 {
+            return Err(HalError::InvalidArg(
+                "encode_tma_tensor_map_2d requires non-zero address and dimensions".into(),
+            ));
+        }
+        self.make_current()?;
+        let mut map = CUtensorMap::default();
+        let global_dim = [width_bytes, height_rows];
+        let global_strides = [row_stride_bytes];
+        let box_dim = [box_width_bytes, box_height_rows];
+        let elem_strides = [1u32, 1u32];
+        // SAFETY: All pointer arguments point to stack arrays matching `tensor_rank = 2`
+        // (`global_strides` has length `rank - 1 = 1` per CUDA Driver API specification).
+        cu_check(
+            unsafe {
+                encode_fn(
+                    &mut map,
+                    CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                    2,
+                    global_addr as usize as *mut c_void,
+                    global_dim.as_ptr(),
+                    global_strides.as_ptr(),
+                    box_dim.as_ptr(),
+                    elem_strides.as_ptr(),
+                    CU_TENSOR_MAP_INTERLEAVE_NONE,
+                    swizzle,
+                    CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                    CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+                )
+            },
+            "cuTensorMapEncodeTiled",
+        )?;
+        Ok(map)
+    }
+
+    /// Pins compact128 `U_A` (`640 KiB * batch`) into the persisting L2 cache window on `stream`.
+    pub fn pin_basis_a_l2(
+        &self,
+        stream: StreamHandle,
+        u_a_base_ptr: u64,
+        u_a_bytes: usize,
+    ) -> Result<usize, HalError> {
+        if self.identity.max_l2_persist_bytes == 0 {
+            return Ok(0);
+        }
+        self.make_current()?;
+        // SAFETY: `self.make_current()` bound `self.ctx`; `stream` is a valid `CUstream`.
+        unsafe {
+            pin_basis_a_l2(
+                &self.api,
+                stream.0 as usize as CUstream,
+                u_a_base_ptr,
+                u_a_bytes,
+                self.identity.max_l2_persist_bytes as usize,
+            )
+        }
+    }
+
+    /// Allocates a reusable 2-slot ping-pong `(chunk, slot)` CUDA Graph pool (`P0-4`).
+    pub fn create_ping_pong_graph_pool(
+        &self,
+        num_chunks: usize,
+    ) -> Result<CudaPingPongGraphPool, HalError> {
+        // SAFETY: `self.ctx` is a retained primary `CUcontext` owned by `self`.
+        unsafe { CudaPingPongGraphPool::new(Arc::clone(&self.api), self.ctx, num_chunks) }
+    }
+
+    /// Loads the `compact128` 6-kernel CUDA module (`cuda-sm{86,89,120}-compact128-v1` or
+    /// `cuda-ptx-compute80-compact128-v1`) from `bundle` if present and supported (`sm >= 80`).
+    /// Returns `Ok(Some((artifact_id, module_handle)))` and automatically configures
+    /// `prl_compact_gemm_jackpot` with `98,432 B` dynamic SMEM + `100%` SMEM carveout.
+    pub fn load_compact128_module(
+        &self,
+        bundle: &VerifiedBundle,
+    ) -> Result<Option<(String, ModuleHandle)>, HalError> {
+        let Some((entry, payload)) = resolve_cuda_compact128_lane(&self.identity, bundle) else {
+            return Ok(None);
+        };
+        let is_ptx = entry.format == BundleFormat::PtxText;
+        let module = self.load_module_with_format(payload, is_ptx)?;
+        if let Ok(gemm_fn) = self.get_function(module, "prl_compact_gemm_jackpot") {
+            let _ = self.configure_compact128_function(gemm_fn);
+        }
+        Ok(Some((entry.artifact_id.clone(), module)))
     }
 
     fn load_module_with_format(
@@ -1096,6 +1337,34 @@ impl GpuDevice for CudaDevice {
             },
             "cuModuleGetFunction",
         )?;
+        if name == "prl_compact_gemm_jackpot" || name.starts_with("prl_gemm_") {
+            if let Some(get_attr) = self.api.cu_func_get_attribute {
+                let mut num_regs: c_int = -1;
+                let mut local_bytes: c_int = -1;
+                let mut shared_bytes: c_int = -1;
+                let mut max_threads: c_int = -1;
+                // SAFETY: `func` is a valid `CUfunction` just resolved in the current context.
+                unsafe {
+                    let _ = get_attr(&mut num_regs, CU_FUNC_ATTRIBUTE_NUM_REGS, func);
+                    let _ = get_attr(&mut local_bytes, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, func);
+                    let _ = get_attr(&mut shared_bytes, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, func);
+                    let _ = get_attr(
+                        &mut max_threads,
+                        CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+                        func,
+                    );
+                }
+                info!(
+                    pci = %self.identity.pci_bdf,
+                    func = name,
+                    num_regs,
+                    local_bytes,
+                    shared_bytes,
+                    max_threads,
+                    "CUDA kernel JIT attributes"
+                );
+            }
+        }
         Ok(FunctionHandle(func as usize as u64))
     }
 
@@ -1417,6 +1686,17 @@ impl GpuDevice for CudaDevice {
             }
         }
 
+        // Opt-in Turing `sm_75` 60.75 KiB dynamic SMEM + 100% carveout before first launch.
+        if gemm_symbol == "prl_gemm_sm75_tile" {
+            if let Ok(f) = self.get_function(gemm_mod, &gemm_symbol) {
+                let _ = self.configure_turing_compact_function(f);
+            }
+        } else if gemm_symbol == "prl_compact_gemm_jackpot" {
+            if let Ok(f) = self.get_function(gemm_mod, &gemm_symbol) {
+                let _ = self.configure_compact128_function(f);
+            }
+        }
+
         Ok(Box::new(CudaLane {
             api: Arc::clone(&self.api),
             ctx: self.ctx,
@@ -1434,6 +1714,38 @@ impl GpuDevice for CudaDevice {
 
     fn vram_quarantine(&self) -> &dyn VramQuarantine {
         &self.quarantine
+    }
+
+    fn create_event_sync(&self, policy: SyncPolicy) -> Result<Box<dyn EventSync>, HalError> {
+        Ok(Box::new(CudaDevice::create_event_sync(self, policy)?))
+    }
+
+    fn create_ping_pong_graphs(
+        &self,
+        num_chunks: usize,
+    ) -> Result<Option<Box<dyn PingPongGraphs>>, HalError> {
+        let pool = CudaDevice::create_ping_pong_graph_pool(self, num_chunks.max(1))?;
+        if pool.supports_graphs() {
+            Ok(Some(Box::new(pool)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn load_compact128_module(
+        &self,
+        bundle: &VerifiedBundle,
+    ) -> Result<Option<(String, ModuleHandle)>, HalError> {
+        CudaDevice::load_compact128_module(self, bundle)
+    }
+
+    fn pin_basis_a_l2(
+        &self,
+        stream: StreamHandle,
+        u_a_base_ptr: u64,
+        u_a_bytes: usize,
+    ) -> Result<usize, HalError> {
+        CudaDevice::pin_basis_a_l2(self, stream, u_a_base_ptr, u_a_bytes)
     }
 }
 
@@ -1493,28 +1805,52 @@ impl CompiledLane for CudaLane {
             None,
         );
         let slice_rows = 4096u32.min(params.m).max(128);
+        let (block_threads, shared_mem_bytes) = match self.gemm_symbol.as_str() {
+            "prl_compact_gemm_jackpot" => (256u32, COMPACT128_DYNAMIC_SMEM_BYTES as u32),
+            "prl_gemm_sm75_tile" | "prl_gemm_sm75_compact_tile" => {
+                (384u32, TURING_COMPACT_DYNAMIC_SMEM_BYTES as u32)
+            }
+            _ => (256u32, 0u32),
+        };
         TileDispatchConfig {
             slice_rows,
             batch_slices: 4,
-            block_threads: 256,
-            // All CUDA NoisyGEMM kernels declare static `__shared__` memory only (0 B dynamic).
-            shared_mem_bytes: 0,
+            block_threads,
+            shared_mem_bytes,
             a_band_bytes: plan.a_band_persist_bytes,
         }
     }
 
     fn macro_tile_dims(&self, tile_h: u32, tile_w: u32) -> (u32, u32) {
-        if tile_h == 16 && tile_w == 16 {
-            if matches!(
-                self.gemm_symbol.as_str(),
-                "prl_gemm_sm75_dp4a_tile" | "prl_gemm_sm75_tile"
-            ) {
-                (64, 64)
-            } else {
-                (128, 128)
+        match self.gemm_symbol.as_str() {
+            "prl_compact_gemm_jackpot" => (128, 384),
+            "prl_gemm_sm75_tile" | "prl_gemm_sm75_compact_tile" => match (tile_h, tile_w) {
+                (16, 16) | (8, 16) => (128, 256),
+                _ => (tile_h, tile_w),
+            },
+            "prl_gemm_sm75_dp4a_tile" => {
+                if tile_h == 16 && tile_w == 16 {
+                    (64, 64)
+                } else {
+                    (tile_h, tile_w)
+                }
             }
-        } else {
-            (tile_h, tile_w)
+            _ => match (tile_h, tile_w) {
+                (16, 16) | (8, 16) | (8, 32) | (2, 64) => (128, 128),
+                (16, 12) => (128, 96),
+                _ => (tile_h, tile_w),
+            },
+        }
+    }
+
+    fn smem_carveout_pct(&self) -> Option<u32> {
+        match self.gemm_symbol.as_str() {
+            "prl_compact_gemm_jackpot"
+            | "prl_gemm_sm75_tile"
+            | "prl_gemm_sm75_compact_tile"
+            | "prl_gemm_sm90_tma_tile"
+            | "prl_gemm_sm100_tma_tile" => Some(100),
+            _ => None,
         }
     }
 
@@ -1526,5 +1862,183 @@ impl CompiledLane for CudaLane {
         // which outlives `CudaLane` and its execution graphs.
         let g = unsafe { CudaExecutionGraph::new(Arc::clone(&self.api), self.ctx, *spec)? };
         Ok(Box::new(g))
+    }
+}
+
+fn read_linux_pci_device_id(pci_bdf: PciBdf) -> Option<u16> {
+    #[cfg(target_os = "linux")]
+    {
+        let path = format!("/sys/bus/pci/devices/{pci_bdf}/device");
+        let raw = std::fs::read_to_string(path).ok()?;
+        let trimmed = raw.trim().strip_prefix("0x").unwrap_or(raw.trim());
+        u16::from_str_radix(trimmed, 16).ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pci_bdf;
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bundle::{
+        build_bundle, BundleBuildInput, ELF_MACHINE_CUDA, HOST_OS_ABI_PORTABLE,
+    };
+    use crate::cuda::l2_persist::{compute_basis_a_l2_plan, COMPACT128_BASIS_A_ROW_BYTES};
+
+    fn dummy_cubin() -> Vec<u8> {
+        let mut b = vec![0u8; 80];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        b[4] = 2;
+        b[5] = 1;
+        b[6] = 1;
+        b[18..20].copy_from_slice(&ELF_MACHINE_CUDA.to_le_bytes());
+        b
+    }
+
+    fn dummy_ptx(target: &str, sym: &str) -> Vec<u8> {
+        format!(".version 8.0\n.target {target}\n.address_size 64\n.visible .entry {sym}() {{ ret; }}\n\0")
+            .into_bytes()
+    }
+
+    fn mock_nv_id(sm: u16, pci_dev_id: u16) -> GpuIdentity {
+        let arch = GpuArch::CudaSm(sm);
+        GpuIdentity {
+            vendor: Vendor::Nvidia,
+            backend_ordinal: 0,
+            pci_bdf: PciBdf::new(0, 1, 0, 0),
+            uuid: "GPU-test".into(),
+            name: format!("NVIDIA sm_{sm}"),
+            arch,
+            arch_tag: arch.arch_tag(),
+            compute_units: 48,
+            total_vram_bytes: 12 * 1024 * 1024 * 1024,
+            l2_cache_bytes: 48 * 1024 * 1024,
+            max_l2_persist_bytes: 36 * 1024 * 1024,
+            pci_vendor_device: (0x10de, pci_dev_id),
+        }
+    }
+
+    #[test]
+    fn non_tensor_turing_pci_blocklist_covers_gtx16_mx450_t500_cmp30hx() {
+        // Non-Tensor Turing SKUs must match
+        for dev_id in [0x2182, 0x2184, 0x21C4, 0x2187, 0x2189, 0x1F82, 0x1F97, 0x1FBB, 0x1FB0] {
+            assert!(
+                is_non_tensor_turing_pci_device(dev_id),
+                "expected 0x{dev_id:04x} to be classified as non-Tensor Turing"
+            );
+        }
+        // Tensor-Core Turing/Ampere/Ada/Blackwell SKUs must NOT match
+        for dev_id in [0x1E07, 0x1F08, 0x2504, 0x2704, 0x2F04, 0x0000] {
+            assert!(
+                !is_non_tensor_turing_pci_device(dev_id),
+                "expected 0x{dev_id:04x} NOT to be blocked as non-Tensor Turing"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_cuda_lane_routes_non_tensor_turing_to_dp4a_and_resolves_compact128() {
+        let inputs = vec![
+            BundleBuildInput {
+                artifact_id: "nvidia-sm75-gemm-base-v1".into(),
+                vendor: Vendor::Nvidia,
+                arch: "sm_75".into(),
+                role: BundleRole::NoisyGemm,
+                profile: "standard".into(),
+                format: BundleFormat::CubinElf,
+                min_driver: "525.60".into(),
+                symbols: vec!["prl_gemm_sm75_tile".into()],
+                payload: dummy_cubin(),
+            },
+            BundleBuildInput {
+                artifact_id: "nvidia-compute_75-gemm-ptx-v1".into(),
+                vendor: Vendor::Nvidia,
+                arch: "compute_75".into(),
+                role: BundleRole::NoisyGemm,
+                profile: "verified_ptx".into(),
+                format: BundleFormat::PtxText,
+                min_driver: "525.60".into(),
+                symbols: vec!["prl_gemm_sm75_dp4a_tile".into()],
+                payload: dummy_ptx("sm_75", "prl_gemm_sm75_dp4a_tile"),
+            },
+            BundleBuildInput {
+                artifact_id: "cuda-sm89-compact128-v1".into(),
+                vendor: Vendor::Nvidia,
+                arch: "sm_89".into(),
+                role: BundleRole::NoisyGemm,
+                profile: "compact128".into(),
+                format: BundleFormat::CubinElf,
+                min_driver: "550.54".into(),
+                symbols: vec!["prl_compact_gemm_jackpot".into()],
+                payload: dummy_cubin(),
+            },
+            BundleBuildInput {
+                artifact_id: "cuda-ptx-compute80-compact128-v1".into(),
+                vendor: Vendor::Nvidia,
+                arch: "compute_80".into(),
+                role: BundleRole::NoisyGemm,
+                profile: "compact128".into(),
+                format: BundleFormat::PtxText,
+                min_driver: "525.60".into(),
+                symbols: vec!["prl_compact_gemm_jackpot".into()],
+                payload: dummy_ptx("sm_80", "prl_compact_gemm_jackpot"),
+            },
+            BundleBuildInput {
+                artifact_id: "nvidia-compute_80-gemm-ptx-v1".into(),
+                vendor: Vendor::Nvidia,
+                arch: "compute_80".into(),
+                role: BundleRole::NoisyGemm,
+                profile: "verified_ptx".into(),
+                format: BundleFormat::PtxText,
+                min_driver: "525.60".into(),
+                symbols: vec!["prl_gemm_ptx_tile".into()],
+                payload: dummy_ptx("sm_80", "prl_gemm_ptx_tile"),
+            },
+        ];
+        let raw = build_bundle("test-compact128", HOST_OS_ABI_PORTABLE, 0b11, &inputs).unwrap();
+        let bundle = VerifiedBundle::from_bytes(&raw).unwrap();
+
+        // GTX 1660 Super (0x21C4) routes to compute_75 dp4a PTX instead of sm_75 Tensor Core cubin.
+        let gtx1660s = mock_nv_id(75, 0x21C4);
+        let lane = resolve_cuda_lane(&gtx1660s, &bundle, MemoryClockSnapshot::default(), None).unwrap();
+        assert_eq!(lane.entry.artifact_id, "nvidia-compute_75-gemm-ptx-v1");
+
+        // RTX 2060 (0x1F08) routes to sm_75 Tensor Core cubin.
+        let rtx2060 = mock_nv_id(75, 0x1F08);
+        let lane_tc = resolve_cuda_lane(&rtx2060, &bundle, MemoryClockSnapshot::default(), None).unwrap();
+        assert_eq!(lane_tc.entry.artifact_id, "nvidia-sm75-gemm-base-v1");
+
+        // sm_89 resolves exact compact128 cubin; sm_86 falls back to compute_80 compact128 PTX.
+        let rtx4080 = mock_nv_id(89, 0x2704);
+        let (c89, _) = resolve_cuda_compact128_lane(&rtx4080, &bundle).unwrap();
+        assert_eq!(c89.artifact_id, "cuda-sm89-compact128-v1");
+
+        let rtx3060 = mock_nv_id(86, 0x2504);
+        let (c86, _) = resolve_cuda_compact128_lane(&rtx3060, &bundle).unwrap();
+        assert_eq!(c86.artifact_id, "cuda-ptx-compute80-compact128-v1");
+
+        // Standard PTX cascade for sm_86 does NOT get shadowed by compact128 PTX.
+        let dense_fb = resolve_cuda_lane(&rtx3060, &bundle, MemoryClockSnapshot::default(), None).unwrap();
+        assert_eq!(dense_fb.entry.artifact_id, "nvidia-compute_80-gemm-ptx-v1");
+    }
+
+    #[test]
+    fn basis_a_l2_plan_and_tensor_map_layout() {
+        assert_eq!(std::mem::size_of::<CUtensorMap>(), 128);
+        assert_eq!(std::mem::align_of::<CUtensorMap>(), 64);
+
+        // 5120 rows * 128 B = 640 KiB per nonce; batch=8 -> 5 MiB inside 36 MiB persist cap.
+        let plan = compute_basis_a_l2_plan(48 * 1024 * 1024, 36 * 1024 * 1024, 5120, 8);
+        assert!(plan.enabled);
+        assert_eq!(plan.a_band_persist_bytes, 5120 * COMPACT128_BASIS_A_ROW_BYTES * 8);
+        assert_eq!(plan.a_band_persist_bytes, 5 * 1024 * 1024);
+
+        // Clamps cleanly when batch exceeds persist cap.
+        let clamped = compute_basis_a_l2_plan(48 * 1024 * 1024, 4 * 1024 * 1024, 5120, 16);
+        assert!(clamped.enabled);
+        assert_eq!(clamped.a_band_persist_bytes, 4 * 1024 * 1024);
     }
 }

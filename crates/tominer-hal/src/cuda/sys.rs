@@ -28,6 +28,7 @@ pub type CUgraphConditionalHandle = u64;
 pub type CUdeviceptr = u64;
 
 pub type CUdevice_attribute = c_int;
+pub type CUfunction_attribute = c_int;
 pub type CUlimit = c_int;
 pub type CUaccessProperty = c_int;
 pub type CUstreamAttrID = c_int;
@@ -35,6 +36,11 @@ pub type CUjit_option = c_int;
 pub type CUstreamCaptureMode = c_int;
 pub type CUgraphNodeType = c_int;
 pub type CUgraphConditionalNodeType = c_int;
+pub type CUtensorMapDataType = c_int;
+pub type CUtensorMapInterleave = c_int;
+pub type CUtensorMapSwizzle = c_int;
+pub type CUtensorMapL2promotion = c_int;
+pub type CUtensorMapFloatOOBfill = c_int;
 
 /// 16-byte NVIDIA GPU UUID (`CUuuid`).
 #[repr(C)]
@@ -102,6 +108,51 @@ pub const CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID: CUdevice_attribute = 50;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: CUdevice_attribute = 75;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: CUdevice_attribute = 76;
 pub const CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE: CUdevice_attribute = 108;
+
+// ---------------------------------------------------------------------------
+// CUfunction_attribute & dynamic SMEM / TMA constants (P0-1, P1-3)
+// ---------------------------------------------------------------------------
+
+pub const CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK: CUfunction_attribute = 0;
+pub const CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES: CUfunction_attribute = 1;
+pub const CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES: CUfunction_attribute = 3;
+pub const CU_FUNC_ATTRIBUTE_NUM_REGS: CUfunction_attribute = 4;
+pub const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: CUfunction_attribute = 8;
+pub const CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT: CUfunction_attribute = 9;
+pub const CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED: CUfunction_attribute = 11;
+
+/// Exact dynamic shared memory footprint (`98,432 B` = `0x18080`) for `prl_compact_gemm_jackpot`.
+pub const COMPACT128_DYNAMIC_SMEM_BYTES: c_int = 98_432;
+/// Exact dynamic shared memory footprint (`62,208 B` = `60.75 KiB`) for Turing `sm_75` compact/128x256 kernels.
+pub const TURING_COMPACT_DYNAMIC_SMEM_BYTES: c_int = 62_208;
+/// Maximum shared-memory carveout preference (`100%`) for SMEM-heavy kernels (`sm_86..120`).
+pub const SMEM_CARVEOUT_MAX_SHARED: c_int = 100;
+
+// TMA (`cuTensorMapEncodeTiled`) enum constants (CUDA 12.0+ / Hopper `sm_90a` & Blackwell `sm_100a+`).
+pub const CU_TENSOR_MAP_DATA_TYPE_UINT8: CUtensorMapDataType = 0;
+pub const CU_TENSOR_MAP_INTERLEAVE_NONE: CUtensorMapInterleave = 0;
+pub const CU_TENSOR_MAP_SWIZZLE_NONE: CUtensorMapSwizzle = 0;
+pub const CU_TENSOR_MAP_SWIZZLE_32B: CUtensorMapSwizzle = 1;
+pub const CU_TENSOR_MAP_SWIZZLE_64B: CUtensorMapSwizzle = 2;
+pub const CU_TENSOR_MAP_SWIZZLE_128B: CUtensorMapSwizzle = 3;
+pub const CU_TENSOR_MAP_L2_PROMOTION_NONE: CUtensorMapL2promotion = 0;
+pub const CU_TENSOR_MAP_L2_PROMOTION_L2_64B: CUtensorMapL2promotion = 1;
+pub const CU_TENSOR_MAP_L2_PROMOTION_L2_128B: CUtensorMapL2promotion = 2;
+pub const CU_TENSOR_MAP_L2_PROMOTION_L2_256B: CUtensorMapL2promotion = 3;
+pub const CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE: CUtensorMapFloatOOBfill = 0;
+
+/// 128-byte, 64-byte-aligned opaque NVIDIA TMA descriptor (`CUtensorMap`).
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CUtensorMap {
+    pub opaque: [u64; 16],
+}
+
+impl Default for CUtensorMap {
+    fn default() -> Self {
+        Self { opaque: [0u64; 16] }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // L2 persistence, stream attributes, and JIT options
@@ -376,6 +427,30 @@ pub type FnCuModuleGetFunction = unsafe extern "C" fn(
     hmod: CUmodule,
     name: *const c_char,
 ) -> CUresult;
+pub type FnCuFuncGetAttribute = unsafe extern "C" fn(
+    pi: *mut c_int,
+    attrib: CUfunction_attribute,
+    hfunc: CUfunction,
+) -> CUresult;
+pub type FnCuFuncSetAttribute = unsafe extern "C" fn(
+    hfunc: CUfunction,
+    attrib: CUfunction_attribute,
+    value: c_int,
+) -> CUresult;
+pub type FnCuTensorMapEncodeTiled = unsafe extern "C" fn(
+    tensor_map: *mut CUtensorMap,
+    tensor_data_type: CUtensorMapDataType,
+    tensor_rank: c_uint,
+    global_address: *mut c_void,
+    global_dim: *const u64,
+    global_strides: *const u64,
+    box_dim: *const c_uint,
+    element_strides: *const c_uint,
+    interleave: CUtensorMapInterleave,
+    swizzle: CUtensorMapSwizzle,
+    l2_promotion: CUtensorMapL2promotion,
+    oob_fill: CUtensorMapFloatOOBfill,
+) -> CUresult;
 pub type FnCuLaunchKernel = unsafe extern "C" fn(
     f: CUfunction,
     grid_dim_x: c_uint,
@@ -457,6 +532,8 @@ pub type FnCuGraphInstantiateWithFlags = unsafe extern "C" fn(
     hgraph: CUgraph,
     flags: u64,
 ) -> CUresult;
+pub type FnCuGraphUpload =
+    unsafe extern "C" fn(hgraph_exec: CUgraphExec, hstream: CUstream) -> CUresult;
 pub type FnCuGraphLaunch =
     unsafe extern "C" fn(hgraph_exec: CUgraphExec, hstream: CUstream) -> CUresult;
 pub type FnCuGraphExecDestroy = unsafe extern "C" fn(hgraph_exec: CUgraphExec) -> CUresult;

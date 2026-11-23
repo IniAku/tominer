@@ -36,7 +36,8 @@ pub const ALL_AMD_EXTRA_TARGETS: &[&str] = &[
 enum GemmFlavor {
     None,
     Rdna2Dot4,
-    Rdna34Wmma,
+    Rdna3Wmma,
+    Rdna4Wmma,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -69,6 +70,10 @@ const COMMON_HIP_KERNELS: &[KernelSpec] = &[
         role: "jobprep",
         gemm_flavor: GemmFlavor::None,
         symbols: &[
+            "prl_hip_gen_basis_b",
+            "prl_hip_gen_pairs",
+            "prl_hip_pack_b_kmajor",
+            "prl_hip_seeds_pack_a",
             "prl_jobprep_expand_noise",
             "prl_jobprep_gen_perm",
             "prl_jobprep_merkle_level",
@@ -90,24 +95,46 @@ const RDNA2_GEMM_KERNEL: KernelSpec = KernelSpec {
     id_suffix: "gemm-dot4-v1",
     role: "noisygemm",
     gemm_flavor: GemmFlavor::Rdna2Dot4,
-    symbols: &["prl_gemm_rdna2_dot4_slice"],
+    symbols: &[
+        "prl_gemm_rdna2_dot4_basis_slice",
+        "prl_gemm_rdna2_dot4_slice",
+    ],
 };
 
-const RDNA34_GEMM_KERNEL: KernelSpec = KernelSpec {
+const RDNA3_GEMM_KERNEL: KernelSpec = KernelSpec {
     source_file: "gemm_rdna34_wmma.hip",
     id_suffix: "gemm-wmma-v1",
     role: "noisygemm",
-    gemm_flavor: GemmFlavor::Rdna34Wmma,
+    gemm_flavor: GemmFlavor::Rdna3Wmma,
     symbols: &["prl_gemm_rdna34_wmma_slice"],
 };
 
+const RDNA4_GEMM_KERNEL: KernelSpec = KernelSpec {
+    source_file: "gemm_rdna34_wmma.hip",
+    id_suffix: "gemm-wmma-v1",
+    role: "noisygemm",
+    gemm_flavor: GemmFlavor::Rdna4Wmma,
+    symbols: &[
+        "prl_gemm_rdna34_wmma_slice",
+        "prl_gemm_rdna4_wmma_lean_slice",
+        "prl_gemm_rdna4_wmma_wave64_slice",
+    ],
+};
+
+pub fn is_rdna4_target(arch: &str) -> bool {
+    arch.starts_with("gfx12")
+}
+
+#[allow(dead_code)]
 pub fn is_rdna34_target(arch: &str) -> bool {
-    arch.starts_with("gfx11") || arch.starts_with("gfx12")
+    arch.starts_with("gfx11") || is_rdna4_target(arch)
 }
 
 fn kernels_for_arch(arch: &str) -> [KernelSpec; 5] {
-    let gemm = if is_rdna34_target(arch) {
-        RDNA34_GEMM_KERNEL
+    let gemm = if is_rdna4_target(arch) {
+        RDNA4_GEMM_KERNEL
+    } else if arch.starts_with("gfx11") {
+        RDNA3_GEMM_KERNEL
     } else {
         RDNA2_GEMM_KERNEL
     };
@@ -313,6 +340,27 @@ pub fn extract_elf64_defined_symbols(elf: &[u8]) -> BTreeSet<String> {
     syms
 }
 
+pub fn find_lld() -> Result<PathBuf, HipBuildError> {
+    if let Ok(env_path) = std::env::var("TOMINER_AMD_LLD") {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    for candidate in ["/opt/rocm/llvm/bin/ld.lld", "/opt/rocm/lib/llvm/bin/ld.lld"] {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    if let Ok(output) = Command::new("ld.lld").arg("--version").output() {
+        if output.status.success() {
+            return Ok(PathBuf::from("ld.lld"));
+        }
+    }
+    Err(HipBuildError::CompilerNotFound)
+}
+
 /// Compiles all 5 HIP kernels across `opts.targets` and emits a verified `.prlkb` bundle.
 pub fn build_hip_bundle(
     workspace_root: &Path,
@@ -325,7 +373,11 @@ pub fn build_hip_bundle(
     let ver_hash = hex::encode(Sha256::digest(compiler_version.as_bytes()));
     let build_id = format!("rocm-{}-src-{}", &ver_hash[..8], &src_hash[..12]);
 
-    let scratch_dir = workspace_root.join("target/prlkb/hsaco-obj");
+    let scratch_dir = if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
+        PathBuf::from(target_dir).join("prlkb/hsaco-obj")
+    } else {
+        workspace_root.join("target/prlkb/hsaco-obj")
+    };
     fs::create_dir_all(&scratch_dir).map_err(|source| HipBuildError::Io {
         path: scratch_dir.clone(),
         source,
@@ -347,42 +399,116 @@ pub fn build_hip_bundle(
             let src_path = hip_dir.join(spec.source_file);
             let out_hsaco = scratch_dir.join(format!("{artifact_id}.hsaco"));
 
-            let mut cmd = Command::new(&compiler);
-            cmd.arg("-x")
-                .arg("hip")
-                .arg(format!("--offload-arch={arch}"))
-                .arg("--offload-device-only")
-                .arg("--no-gpu-bundle-output")
-                .arg("-O3")
-                .arg("-gline-tables-only")
-                .arg(&debug_prefix_map)
-                .arg(&file_prefix_map)
-                .arg("-I")
-                .arg(&hip_dir);
+            if spec.gemm_flavor == GemmFlavor::Rdna4Wmma {
+                // RDNA4 (`gfx1200`/`gfx1201`) links both Wave32 (standard + lean) and Wave64
+                // (split-barrier wide macro-tile) device bitcodes into one unified HSACO ELF.
+                let lld = find_lld()?;
+                let bc32 = scratch_dir.join(format!("{artifact_id}.w32.bc"));
+                let bc64 = scratch_dir.join(format!("{artifact_id}.w64.bc"));
 
-            match spec.gemm_flavor {
-                GemmFlavor::Rdna2Dot4 => {
-                    cmd.arg("-mno-wavefrontsize64").arg("-DPRL_RDNA2_DOT4=1");
+                for (wave_flag, extra_def, out_bc) in [
+                    ("-mno-wavefrontsize64", None, &bc32),
+                    ("-mwavefrontsize64", Some("-DPRL_RDNA4_WAVE64=1"), &bc64),
+                ] {
+                    let mut cmd = Command::new(&compiler);
+                    cmd.arg("-x")
+                        .arg("hip")
+                        .arg(format!("--offload-arch={arch}"))
+                        .arg("--offload-device-only")
+                        .arg("--no-gpu-bundle-output")
+                        .arg("-fgpu-rdc")
+                        .arg("-c")
+                        .arg("-O3")
+                        .arg("-gline-tables-only")
+                        .arg(&debug_prefix_map)
+                        .arg(&file_prefix_map)
+                        .arg("-I")
+                        .arg(&hip_dir)
+                        .arg(wave_flag)
+                        .arg("-DPRL_RDNA_WMMA=1");
+                    if let Some(def) = extra_def {
+                        cmd.arg(def);
+                    }
+                    cmd.arg("-o").arg(out_bc).arg(&src_path);
+                    let output = cmd.output().map_err(|source| HipBuildError::Io {
+                        path: compiler.clone(),
+                        source,
+                    })?;
+                    if !output.status.success() {
+                        return Err(HipBuildError::CompileFailed {
+                            source_file: spec.source_file.to_string(),
+                            arch: arch.clone(),
+                            code: output.status.code(),
+                            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                        });
+                    }
                 }
-                GemmFlavor::Rdna34Wmma => {
-                    cmd.arg("-mno-wavefrontsize64").arg("-DPRL_RDNA_WMMA=1");
+
+                let link_out = Command::new(&lld)
+                    .arg("-flavor")
+                    .arg("gnu")
+                    .arg("-m")
+                    .arg("elf64_amdgpu")
+                    .arg("--no-undefined")
+                    .arg("-shared")
+                    .arg("-plugin-opt=-amdgpu-internalize-symbols")
+                    .arg(format!("-plugin-opt=mcpu={arch}"))
+                    .arg("-plugin-opt=O3")
+                    .arg("-o")
+                    .arg(&out_hsaco)
+                    .arg(&bc32)
+                    .arg(&bc64)
+                    .output()
+                    .map_err(|source| HipBuildError::Io {
+                        path: lld.clone(),
+                        source,
+                    })?;
+                if !link_out.status.success() {
+                    return Err(HipBuildError::CompileFailed {
+                        source_file: format!("{} (lld Wave32+Wave64 link)", spec.source_file),
+                        arch: arch.clone(),
+                        code: link_out.status.code(),
+                        stderr: String::from_utf8_lossy(&link_out.stderr).into_owned(),
+                    });
                 }
-                GemmFlavor::None => {}
-            }
+            } else {
+                let mut cmd = Command::new(&compiler);
+                cmd.arg("-x")
+                    .arg("hip")
+                    .arg(format!("--offload-arch={arch}"))
+                    .arg("--offload-device-only")
+                    .arg("--no-gpu-bundle-output")
+                    .arg("-O3")
+                    .arg("-gline-tables-only")
+                    .arg(&debug_prefix_map)
+                    .arg(&file_prefix_map)
+                    .arg("-I")
+                    .arg(&hip_dir);
 
-            cmd.arg("-o").arg(&out_hsaco).arg(&src_path);
+                match spec.gemm_flavor {
+                    GemmFlavor::Rdna2Dot4 => {
+                        cmd.arg("-mno-wavefrontsize64").arg("-DPRL_RDNA2_DOT4=1");
+                    }
+                    GemmFlavor::Rdna3Wmma => {
+                        cmd.arg("-mno-wavefrontsize64").arg("-DPRL_RDNA_WMMA=1");
+                    }
+                    GemmFlavor::None | GemmFlavor::Rdna4Wmma => {}
+                }
 
-            let output = cmd.output().map_err(|source| HipBuildError::Io {
-                path: compiler.clone(),
-                source,
-            })?;
-            if !output.status.success() {
-                return Err(HipBuildError::CompileFailed {
-                    source_file: spec.source_file.to_string(),
-                    arch: arch.clone(),
-                    code: output.status.code(),
-                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                });
+                cmd.arg("-o").arg(&out_hsaco).arg(&src_path);
+
+                let output = cmd.output().map_err(|source| HipBuildError::Io {
+                    path: compiler.clone(),
+                    source,
+                })?;
+                if !output.status.success() {
+                    return Err(HipBuildError::CompileFailed {
+                        source_file: spec.source_file.to_string(),
+                        arch: arch.clone(),
+                        code: output.status.code(),
+                        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                    });
+                }
             }
 
             let payload = fs::read(&out_hsaco).map_err(|source| HipBuildError::Io {
@@ -480,7 +606,13 @@ mod tests {
             let gemm = specs.iter().find(|s| s.role == "noisygemm").unwrap();
             assert_eq!(gemm.id_suffix, "gemm-dot4-v1");
             assert_eq!(gemm.source_file, "gemm_rdna2_dot4.hip");
-            assert_eq!(gemm.symbols, &["prl_gemm_rdna2_dot4_slice"]);
+            assert_eq!(
+                gemm.symbols,
+                &[
+                    "prl_gemm_rdna2_dot4_basis_slice",
+                    "prl_gemm_rdna2_dot4_slice"
+                ]
+            );
         }
         for arch in ALL_AMD_EXTRA_TARGETS {
             assert!(is_rdna34_target(arch));
@@ -488,7 +620,18 @@ mod tests {
             let gemm = specs.iter().find(|s| s.role == "noisygemm").unwrap();
             assert_eq!(gemm.id_suffix, "gemm-wmma-v1");
             assert_eq!(gemm.source_file, "gemm_rdna34_wmma.hip");
-            assert_eq!(gemm.symbols, &["prl_gemm_rdna34_wmma_slice"]);
+            if is_rdna4_target(arch) {
+                assert_eq!(
+                    gemm.symbols,
+                    &[
+                        "prl_gemm_rdna34_wmma_slice",
+                        "prl_gemm_rdna4_wmma_lean_slice",
+                        "prl_gemm_rdna4_wmma_wave64_slice"
+                    ]
+                );
+            } else {
+                assert_eq!(gemm.symbols, &["prl_gemm_rdna34_wmma_slice"]);
+            }
         }
     }
 }

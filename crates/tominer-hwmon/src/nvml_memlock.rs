@@ -59,6 +59,9 @@ pub enum MemLockError {
 
     #[error("native memory policy backend failed: {0}")]
     BackendError(String),
+
+    #[error("810 MHz NVML memory lock is blocked on Linux unless --force-mclock-810 is enabled (use 405 MHz)")]
+    Linux810BlockedWithoutForce,
 }
 
 /// Verified executable address ranges belonging to the `dlopen`ed NVML library.
@@ -669,6 +672,59 @@ impl NvmlMemLockManager {
         self.active_snapshots.get(pci)
     }
 
+    /// Enforces the Linux `405 MHz` low-memclock policy (`B11`): on Linux, requesting `810 MHz`
+    /// without `force_mclock_810` emits a warning and downgrades to `405 MHz`, or returns
+    /// [`MemLockError::Linux810BlockedWithoutForce`] if only `810 MHz` is supported by the table.
+    pub fn apply_mem_lock_with_policy(
+        &mut self,
+        io: &dyn MemPolicyIo,
+        pci: &PciBusId,
+        requested_mhz: u32,
+        force_mclock_810: bool,
+    ) -> Result<MemLockClockSnapshot, MemLockError> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = force_mclock_810;
+        #[cfg(target_os = "linux")]
+        if requested_mhz == 810 && !force_mclock_810 {
+            tracing::warn!(
+                pci = %pci,
+                "810 MHz memory clock lock hurts Linux RTX core clocks; downgrading to 405 MHz (pass --force-mclock-810 to override)"
+            );
+            return match self.apply_mem_lock(io, pci, 405) {
+                Ok(mut snap) => {
+                    snap.requested_lock_mhz = Some(requested_mhz);
+                    Ok(snap)
+                }
+                Err(MemLockError::LayoutMismatch { .. }) => {
+                    Err(MemLockError::Linux810BlockedWithoutForce)
+                }
+                Err(other) => Err(other),
+            };
+        }
+        self.apply_mem_lock(io, pci, requested_mhz)
+    }
+
+    /// Strict Linux policy variant that blocks `810 MHz` unless `force_mclock_810 == true`.
+    pub fn apply_mem_lock_strict(
+        &mut self,
+        io: &dyn MemPolicyIo,
+        pci: &PciBusId,
+        requested_mhz: u32,
+        force_mclock_810: bool,
+    ) -> Result<MemLockClockSnapshot, MemLockError> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = force_mclock_810;
+        #[cfg(target_os = "linux")]
+        if requested_mhz == 810 && !force_mclock_810 {
+            tracing::warn!(
+                pci = %pci,
+                "810 MHz memory clock lock blocked on Linux without --force-mclock-810"
+            );
+            return Err(MemLockError::Linux810BlockedWithoutForce);
+        }
+        self.apply_mem_lock(io, pci, requested_mhz)
+    }
+
     /// Discovers the matching layout, captures baseline bytes, writes the `405`/`810` MHz
     /// lock, verifies post-write retention, and returns a [`MemLockClockSnapshot`] for `.prlkb`
     /// kernel routing.
@@ -962,5 +1018,35 @@ mod tests {
         assert_eq!(parse_pe_size_of_image(&zero_img), None);
 
         assert_eq!(parse_pe_size_of_image(&pe64[..32]), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_405mhz_policy_downgrades_or_blocks_810_without_force() {
+        struct MockIo(Vec<u8>);
+        impl MemPolicyIo for MockIo {
+            fn read_policy_bytes(&self, _pci: &PciBusId) -> Result<Vec<u8>, MemLockError> {
+                Ok(self.0.clone())
+            }
+            fn write_policy_bytes(&self, _pci: &PciBusId, _bytes: &[u8]) -> Result<(), MemLockError> {
+                Ok(())
+            }
+            fn read_actual_clocks_mhz(&self, _pci: &PciBusId) -> Result<(u32, u32), MemLockError> {
+                Ok((405, 2550))
+            }
+        }
+
+        let pci = PciBusId::parse("0000:01:00.0").unwrap();
+        // Layout 2 only supports 810 -> strict & policy both block 810 unless force_mclock_810.
+        let mut l2 = vec![0u8; 12];
+        l2[0..4].copy_from_slice(&MEMLOCK_810_KHZ.to_le_bytes());
+        l2[4..8].copy_from_slice(&MEMLOCK_810_KHZ.to_le_bytes());
+        l2[8..12].copy_from_slice(&0u32.to_le_bytes());
+        let io2 = MockIo(l2);
+        let mut mgr = NvmlMemLockManager::new();
+        assert_eq!(
+            mgr.apply_mem_lock_with_policy(&io2, &pci, 810, false),
+            Err(MemLockError::Linux810BlockedWithoutForce)
+        );
     }
 }

@@ -22,6 +22,7 @@ pub use session::{
     SessionConfig, SessionContext, SessionExitReason, SessionOutcome,
 };
 pub use share_writer::{
-    spawn_share_writer, ShareWriterConfig, ShareWriterExit, ShareWriterHandle, StratumDialect,
-    SubmitAck,
+    spawn_share_writer, spawn_share_writer_with_outcomes, ShareOutcome, ShareOutcomeEvent,
+    ShareWriterConfig, ShareWriterExit, ShareWriterHandle, StratumDialect, SubmitAck,
+    DEFAULT_MAX_REJECTS,
 };

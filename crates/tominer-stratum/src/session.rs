@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, ReadHalf};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::{interval, timeout, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tominer_core::protocol::{
     difficulty_to_target_be, ActiveJob, ChallengeSolution, ChallengeTask, PearlMiningParams,
-    PoolIdentity,
+    PoolIdentity, MAX_SUPPORTED_CERT_VERSION,
 };
 use tominer_core::share_lifecycle::ShareCounters;
 use tominer_core::types::PoolRuntimeSnapshot;
@@ -29,8 +29,8 @@ use crate::codec::{
 };
 use crate::net::NetStream;
 use crate::share_writer::{
-    spawn_share_writer, ShareWriterConfig, ShareWriterExit, ShareWriterHandle, StratumDialect,
-    SubmitAck,
+    spawn_share_writer_with_outcomes, ShareOutcomeEvent, ShareWriterConfig, ShareWriterExit,
+    ShareWriterHandle, StratumDialect, SubmitAck,
 };
 
 /// Default job-timeout interval (`180 s`).
@@ -171,6 +171,8 @@ pub struct SessionConfig {
     pub report_stats: bool,
     pub stats_interval: Duration,
     pub auth_timeout: Duration,
+    pub max_difficulty: Option<f64>,
+    pub diff_factor: Option<f64>,
     pub share_writer: ShareWriterConfig,
 }
 
@@ -188,6 +190,8 @@ impl SessionConfig {
             report_stats: false,
             stats_interval: DEFAULT_STATS_INTERVAL,
             auth_timeout: DEFAULT_AUTH_TIMEOUT,
+            max_difficulty: None,
+            diff_factor: None,
             share_writer: ShareWriterConfig::default(),
         }
     }
@@ -203,17 +207,18 @@ pub struct SessionContext {
     pub all_gpus_paused_rx: watch::Receiver<bool>,
     pub stats_payload: Arc<Mutex<Value>>,
     pub challenge_solver: Arc<dyn ChallengeSolver>,
+    pub share_outcome_tx: broadcast::Sender<ShareOutcomeEvent>,
 }
 
 /// Result of a completed Stratum session.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SessionOutcome {
     pub dialect: Option<StratumDialect>,
     pub reason: SessionExitReason,
 }
 
 /// Reason why a Stratum session terminated.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SessionExitReason {
     Disconnected(String),
     AuthFailed(String),
@@ -221,6 +226,8 @@ pub enum SessionExitReason {
     WriteStall,
     ProtocolError(String),
     UnackLimitExceeded,
+    MaxRejectsExceeded,
+    MaxDifficultyExceeded { difficulty: f64, limit: f64 },
     Drained,
 }
 
@@ -464,13 +471,14 @@ pub async fn run_authorized_session(
     let mut reader = auth.reader;
     let next_req_id = Arc::new(AtomicU64::new(auth.next_req_id));
 
-    let (writer_handle, mut writer_task) = spawn_share_writer(
+    let (writer_handle, mut writer_task) = spawn_share_writer_with_outcomes(
         auth.writer,
         dialect,
         config.identity.effective_wallet.clone(),
         Arc::clone(&ctx.job_gen_counter),
         Arc::clone(&next_req_id),
         Arc::clone(&ctx.share_counters),
+        Some(ctx.share_outcome_tx.clone()),
         config.share_writer.clone(),
     );
 
@@ -485,6 +493,8 @@ pub async fn run_authorized_session(
 
     let mut state = ActiveSessionState::new(
         config.keepalive,
+        config.max_difficulty,
+        config.diff_factor,
         Arc::clone(&ctx.challenge_solver),
         writer_handle.clone(),
         Arc::clone(&next_req_id),
@@ -536,6 +546,7 @@ pub async fn run_authorized_session(
                     Ok(ShareWriterExit::Drained) => SessionExitReason::Drained,
                     Ok(ShareWriterExit::WriteStall) => SessionExitReason::WriteStall,
                     Ok(ShareWriterExit::UnackLimitExceeded) => SessionExitReason::UnackLimitExceeded,
+                    Ok(ShareWriterExit::MaxRejectsExceeded) => SessionExitReason::MaxRejectsExceeded,
                     Ok(ShareWriterExit::IoError(e)) => SessionExitReason::Disconnected(e),
                     Ok(ShareWriterExit::ChannelClosed) => SessionExitReason::Disconnected("writer closed".to_string()),
                     Err(e) => SessionExitReason::Disconnected(format!("writer task join error: {e}")),
@@ -715,6 +726,9 @@ struct ActiveSessionState {
     seen_unknown_methods: HashSet<String>,
     consecutive_json_errors: usize,
     keepalive_enabled: bool,
+    warned_legacy_cert_version: bool,
+    max_difficulty: Option<f64>,
+    diff_factor: Option<f64>,
     pending_control_ids: HashMap<u64, PendingControl>,
 
     // Challenge dedup, rate-limiting & cancellation state.
@@ -734,6 +748,8 @@ struct ActiveSessionState {
 impl ActiveSessionState {
     fn new(
         keepalive_enabled: bool,
+        max_difficulty: Option<f64>,
+        diff_factor: Option<f64>,
         challenge_solver: Arc<dyn ChallengeSolver>,
         writer_handle: ShareWriterHandle,
         next_req_id: Arc<AtomicU64>,
@@ -746,6 +762,9 @@ impl ActiveSessionState {
             seen_unknown_methods: HashSet::new(),
             consecutive_json_errors: 0,
             keepalive_enabled,
+            warned_legacy_cert_version: false,
+            max_difficulty,
+            diff_factor,
             pending_control_ids: HashMap::new(),
             challenge_dedup_set: HashSet::new(),
             challenge_dedup_ring: VecDeque::with_capacity(CHALLENGE_DEDUP_CAP),
@@ -851,25 +870,65 @@ async fn handle_notification(
     match method {
         "mining.notify" => match parse_notify(params) {
             Ok(parsed) => {
+                if parsed.cert_version > MAX_SUPPORTED_CERT_VERSION {
+                    warn!(
+                        cert_version = parsed.cert_version,
+                        max_supported = MAX_SUPPORTED_CERT_VERSION,
+                        "ignoring unsupported PearlHash cert_version {} > {}",
+                        parsed.cert_version,
+                        MAX_SUPPORTED_CERT_VERSION
+                    );
+                    return Ok(());
+                }
+                if parsed.cert_version < 3 && !state.warned_legacy_cert_version {
+                    state.warned_legacy_cert_version = true;
+                    warn!(
+                        cert_version = parsed.cert_version,
+                        "pool sent legacy pre-V3 job (cert_version {} < 3); using unsalted noise-seed derivation",
+                        parsed.cert_version
+                    );
+                }
                 if parsed.clean_jobs {
                     state.cancel_all_challenges();
                 }
-                if let Some(diff) = parsed.diff {
-                    state.current_difficulty = Some(diff);
+                let effective_diff = parsed.diff.map(|raw| scale_diff(raw, state.diff_factor));
+                if let (Some(eff), Some(max_d)) = (effective_diff, state.max_difficulty) {
+                    if eff > max_d {
+                        warn!(
+                            difficulty = eff,
+                            max_difficulty = max_d,
+                            "pool difficulty {eff} exceeds --max-difficulty ceiling {max_d}; disconnecting for failover"
+                        );
+                        return Err(SessionExitReason::MaxDifficultyExceeded {
+                            difficulty: eff,
+                            limit: max_d,
+                        });
+                    }
+                }
+                let mut target_be = parsed.target_be;
+                if let Some(eff) = effective_diff {
+                    state.current_difficulty = Some(eff);
                     update_snapshot(&ctx.runtime_snapshot, |s| {
-                        s.difficulty = Some(diff);
+                        s.difficulty = Some(eff);
                     });
+                    if let Some(factor) = state.diff_factor {
+                        if (factor - 1.0).abs() > f64::EPSILON {
+                            if let Ok(scaled) = difficulty_to_target_be(eff) {
+                                target_be = scaled;
+                            }
+                        }
+                    }
                 }
                 let gen = ctx.job_gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
                 let job = ActiveJob {
                     job_generation: gen,
                     job_id: parsed.job_id,
                     header_76b: parsed.header_76b,
-                    target_be: parsed.target_be,
+                    target_be,
                     clean_jobs: parsed.clean_jobs,
                     cert_version: parsed.cert_version,
                     height: parsed.height,
-                    diff: parsed.diff,
+                    diff: effective_diff,
                     params: state.params,
                 };
                 info!(
@@ -888,7 +947,21 @@ async fn handle_notification(
             }
         },
         "mining.set_difficulty" => match parse_set_difficulty(params) {
-            Ok(diff) => {
+            Ok(raw_diff) => {
+                let diff = scale_diff(raw_diff, state.diff_factor);
+                if let Some(max_d) = state.max_difficulty {
+                    if diff > max_d {
+                        warn!(
+                            difficulty = diff,
+                            max_difficulty = max_d,
+                            "pool difficulty {diff} exceeds --max-difficulty ceiling {max_d}; disconnecting for failover"
+                        );
+                        return Err(SessionExitReason::MaxDifficultyExceeded {
+                            difficulty: diff,
+                            limit: max_d,
+                        });
+                    }
+                }
                 state.current_difficulty = Some(diff);
                 update_snapshot(&ctx.runtime_snapshot, |s| {
                     s.difficulty = Some(diff);
@@ -897,10 +970,11 @@ async fn handle_notification(
                     (difficulty_to_target_be(diff), state.last_job.clone())
                 {
                     job.target_be = target_be;
+                    job.diff = Some(diff);
                     state.last_job = Some(job.clone());
                     let _ = ctx.job_tx.send(Some(job));
                 }
-                debug!(difficulty = diff, "updated pool difficulty");
+                debug!(difficulty = diff, raw_difficulty = raw_diff, "updated pool difficulty");
             }
             Err(msg) => {
                 warn!("malformed mining.set_difficulty: {msg}");
@@ -1015,6 +1089,13 @@ async fn handle_response(
             reason,
         })
         .await;
+}
+
+fn scale_diff(raw_diff: f64, factor: Option<f64>) -> f64 {
+    match factor {
+        Some(f) if f.is_finite() && f > 0.0 => raw_diff * f,
+        _ => raw_diff,
+    }
 }
 
 fn update_snapshot(

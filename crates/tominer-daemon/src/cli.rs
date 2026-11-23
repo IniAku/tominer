@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use clap::{ArgAction, Args, Parser, Subcommand};
 use tominer_core::config::{
-    discover_config_toml, load_overlay, resolve_config, CliOverrides, ConfigError, EnvConfig,
-    ResolvedConfig,
+    discover_config_toml, load_overlay, resolve_config_with_ext, CliOverrides, ConfigError,
+    EnvConfig, ExtendedCliOverrides, ResolvedConfig,
 };
 
 /// Default maximum consecutive GPU fault/freeze restarts before exhausting budget.
@@ -191,10 +191,30 @@ pub struct RunArgs {
     #[arg(long = "report-stats")]
     pub report_stats: bool,
 
+    /// Consecutive pool rejects before automatic failover (`0` disables; default `5`).
+    #[arg(long = "max-rejects", value_name = "N")]
+    pub max_rejects: Option<u32>,
+
+    /// Disconnect/failover if pool difficulty exceeds this ceiling.
+    #[arg(long = "max-difficulty", value_name = "DIFF")]
+    pub max_difficulty: Option<f64>,
+
+    /// Optional display/target multiplier for non-standard pool difficulty reporting.
+    #[arg(long = "diff-factor", value_name = "FACTOR")]
+    pub diff_factor: Option<f64>,
+
     // ── Devices & Topology ───────────────────────────────────────────────────
     /// GPU selector: `all`, numeric indices (`0,1`), or PCI bus IDs (`09:00.0`).
     #[arg(short = 'd', long = "devices", value_name = "FILTER")]
     pub devices: Option<String>,
+
+    /// Explicit PCI BDF allowlist (comma-separated or repeatable, e.g. `01:00.0,09:00.0`).
+    #[arg(long = "devices-pci", value_delimiter = ',', action = ArgAction::Append, value_name = "PCI_LIST")]
+    pub devices_pci: Vec<String>,
+
+    /// Optional per-GPU VRAM budget cap in MiB for `vram-guard` auto-geometry sizing.
+    #[arg(long = "vram-budget-mib", alias = "vram-budget", value_name = "MIB")]
+    pub vram_budget_mib: Option<u64>,
 
     /// Enumerate available AMD/NVIDIA GPUs to stdout and exit 0 (pipe-safe).
     #[arg(long = "list-devices")]
@@ -417,6 +437,18 @@ pub struct RunArgs {
     #[arg(long = "no-internal-nvml")]
     pub no_internal_nvml: bool,
 
+    /// Skip OC/fan rollback on clean `exit 0` (external OC managers; still rolls back on fault/thermal/freeze).
+    #[arg(long = "no-reset-on-exit")]
+    pub no_reset_on_exit: bool,
+
+    /// Override Linux `405 MHz` memory clock policy to allow `810 MHz` NVML memory lock.
+    #[arg(long = "force-mclock-810")]
+    pub force_mclock_810: bool,
+
+    /// Enable opt-in per-iteration GPU stage timing breakdown (`GET /stats`).
+    #[arg(long = "iter-profile")]
+    pub iter_profile: bool,
+
     // ── Lifecycle Hooks & Supervision ────────────────────────────────────────
     /// External script executed once by supervisor before worker spawn.
     #[arg(long = "startup-script", value_name = "PATH")]
@@ -425,6 +457,10 @@ pub struct RunArgs {
     /// External script executed when GPU restart budget is exhausted.
     #[arg(long = "reboot-script", value_name = "PATH")]
     pub reboot_script: Option<PathBuf>,
+
+    /// External script executed after OC rollback when the freeze/hang watchdog triggers (`exit 74`).
+    #[arg(long = "watchdog-script", value_name = "PATH")]
+    pub watchdog_script: Option<PathBuf>,
 
     /// Abort with exit 1 if `--startup-script` exits non-zero.
     #[arg(long = "strict-hooks")]
@@ -536,6 +572,28 @@ impl RunArgs {
         }
     }
 
+    /// Converts Wave-2 CLI flags into [`ExtendedCliOverrides`] for `resolve_config_with_ext`.
+    pub fn to_extended_cli_overrides(&self) -> ExtendedCliOverrides {
+        let devices_pci = (!self.devices_pci.is_empty()).then(|| {
+            self.devices_pci
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
+        ExtendedCliOverrides {
+            vram_budget_mib: self.vram_budget_mib,
+            max_rejects: self.max_rejects,
+            max_difficulty: self.max_difficulty,
+            diff_factor: self.diff_factor,
+            watchdog_script: self.watchdog_script.clone(),
+            devices_pci,
+            no_reset_on_exit: self.no_reset_on_exit.then_some(true),
+            iter_profile: self.iter_profile.then_some(true),
+            force_mclock_810: self.force_mclock_810.then_some(true),
+        }
+    }
+
     /// Validates daemon-specific Tier 1 numeric ranges and returns [`DaemonRuntimeOpts`].
     pub fn validate_daemon_opts(&self) -> Result<DaemonRuntimeOpts, ConfigError> {
         let ramp_up_delay_secs = self.ramp_up_delay.unwrap_or(DEFAULT_RAMP_UP_DELAY_SECS);
@@ -597,7 +655,14 @@ impl RunArgs {
 
         let overlay = load_overlay(&effective_state_dir)?;
         let cli_overrides = self.to_cli_overrides();
-        let resolved = resolve_config(&cli_overrides, overlay.as_ref(), toml_ref, &env_cfg)?;
+        let ext_overrides = self.to_extended_cli_overrides();
+        let resolved = resolve_config_with_ext(
+            &cli_overrides,
+            Some(&ext_overrides),
+            overlay.as_ref(),
+            toml_ref,
+            &env_cfg,
+        )?;
         Ok((resolved, daemon_opts))
     }
 }

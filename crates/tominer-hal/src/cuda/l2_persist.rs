@@ -125,6 +125,66 @@ pub unsafe fn configure_stream_l2_persistence(
     Ok(bytes)
 }
 
+/// Rank-128 compact basis width (`128 B` per searched row of `U_A`).
+pub const COMPACT128_BASIS_A_ROW_BYTES: usize = 128;
+
+/// Computes the persisting L2 plan scoped strictly to compact128 `U_A` (`search_m * 128 * batch_size`,
+/// e.g. `640 KiB * batch` at `search_m = 5120`), which fits entirely inside L2 on `sm_80..120`.
+pub fn compute_basis_a_l2_plan(
+    l2_cache_bytes: usize,
+    max_persist_bytes: usize,
+    search_m: u32,
+    batch_size: u32,
+) -> L2PersistPlan {
+    let total_u_a_bytes = (search_m as usize)
+        .saturating_mul(COMPACT128_BASIS_A_ROW_BYTES)
+        .saturating_mul(batch_size as usize);
+    if max_persist_bytes == 0 || total_u_a_bytes == 0 {
+        return L2PersistPlan {
+            enabled: false,
+            l2_cache_bytes,
+            max_persist_bytes,
+            target_persist_bytes: 0,
+            a_band_rows: 0,
+            a_band_persist_bytes: 0,
+        };
+    }
+
+    let pinned_bytes = total_u_a_bytes.min(max_persist_bytes);
+    let pinned_rows = (pinned_bytes / COMPACT128_BASIS_A_ROW_BYTES).min(u32::MAX as usize) as u32;
+    L2PersistPlan {
+        enabled: pinned_bytes > 0,
+        l2_cache_bytes,
+        max_persist_bytes,
+        target_persist_bytes: pinned_bytes,
+        a_band_rows: pinned_rows,
+        a_band_persist_bytes: pinned_bytes,
+    }
+}
+
+/// Pins the compact128 `U_A` basis buffer (`640 KiB * batch` at `M_search = 5120`) in the
+/// persisting L2 cache window on `stream` (`hit_ratio = 1.0`, `CU_ACCESS_PROPERTY_PERSISTING` /
+/// `CU_ACCESS_PROPERTY_STREAMING`).
+///
+/// Returns the number of bytes actually pinned (`0` if unsupported or disabled).
+///
+/// # Safety
+/// `stream` must be a valid `CUstream` belonging to the currently bound `CUcontext`.
+pub unsafe fn pin_basis_a_l2(
+    api: &CudaApi,
+    stream: CUstream,
+    u_a_base_ptr: u64,
+    u_a_bytes: usize,
+    max_persist_bytes: usize,
+) -> Result<usize, HalError> {
+    if max_persist_bytes == 0 || u_a_bytes == 0 || u_a_base_ptr == 0 {
+        return Ok(0);
+    }
+    let clamped = u_a_bytes.min(max_persist_bytes);
+    // SAFETY: Caller guarantees `stream` belongs to the currently bound `CUcontext`.
+    unsafe { configure_stream_l2_persistence(api, stream, u_a_base_ptr, clamped, 1.0) }
+}
+
 /// Clears the stream's L2 access policy window (`num_bytes = 0`) and invokes
 /// `cuCtxResetPersistingL2Cache()` so stale A-band lines do not leak across geometry changes.
 ///

@@ -13,13 +13,19 @@ use crate::bundle::{BundleRole, VerifiedBundle};
 use crate::device::{
     DeviceBuf, EventHandle, FunctionHandle, GpuArch, GpuIdentity, GraphBuildSpec,
     JobDeviceBindings, LaneProfile, LaunchDims, MemoryClockSnapshot, ModuleHandle, PciBdf,
-    PearlGeometry, PinnedBuf, SliceLaunchArgs, StreamHandle, StreamPriority, TileDispatchConfig,
-    Vendor,
+    PearlGeometry, PinnedBuf, SliceLaunchArgs, StreamHandle, StreamPriority, SyncPolicy,
+    TileDispatchConfig, Vendor,
 };
 use crate::error::HalError;
 use crate::quarantine::{QuarantineOps, VramQuarantineManager};
-use crate::router::{resolve_role_entry, select_gemm_route};
-use crate::traits::{CompiledLane, ComputeBackend, ExecutionGraph, GpuDevice, VramQuarantine};
+use crate::router::{
+    resolve_compact128_entry, resolve_role_entry, select_gemm_route, specialized_lane_hint,
+};
+use crate::sync::{AdaptiveEventSync, EventBackendOps};
+use crate::traits::{
+    CompiledLane, ComputeBackend, EventSync, ExecutionGraph, GpuDevice, PingPongGraphs,
+    VramQuarantine,
+};
 
 /// Optional callback invoked when `MockDevice::launch_kernel` is called.
 pub type MockKernelHook =
@@ -632,6 +638,7 @@ impl GpuDevice for MockDevice {
             gemm_mod
         };
 
+        let hint = specialized_lane_hint(&self.identity);
         Ok(Box::new(MockLane {
             artifact_id: gemm_entry.artifact_id.clone(),
             gemm_symbol: gemm_entry.primary_gemm_symbol("prl_gemm_rdna2_dot4_slice"),
@@ -641,6 +648,8 @@ impl GpuDevice for MockDevice {
                 route.profile
             },
             requires_extended_selftest: route.requires_extended_selftest || used_fallback,
+            supports_basis_gather: hint.supports_rdna2_basis_gather,
+            supports_rdna4_variants: hint.supports_rdna4_variants,
             jobprep_mod,
             gemm_mod,
             challenge_mod,
@@ -650,6 +659,129 @@ impl GpuDevice for MockDevice {
     fn vram_quarantine(&self) -> &dyn VramQuarantine {
         &self.quarantine
     }
+
+    fn create_event_sync(&self, policy: SyncPolicy) -> Result<Box<dyn EventSync>, HalError> {
+        self.check_fault()?;
+        Ok(Box::new(AdaptiveEventSync::with_wake_margin(
+            MockEventOps {
+                inject_device_lost: Arc::clone(&self.inject_device_lost),
+            },
+            policy,
+            std::time::Duration::from_micros(200),
+        )))
+    }
+
+    fn create_ping_pong_graphs(
+        &self,
+        num_chunks: usize,
+    ) -> Result<Option<Box<dyn PingPongGraphs>>, HalError> {
+        self.check_fault()?;
+        Ok(Some(Box::new(MockPingPongGraphs {
+            captured: vec![[false, false]; num_chunks.max(1)],
+            launches: AtomicU64::new(0),
+            inject_device_lost: Arc::clone(&self.inject_device_lost),
+        })))
+    }
+
+    fn load_compact128_module(
+        &self,
+        bundle: &VerifiedBundle,
+    ) -> Result<Option<(String, ModuleHandle)>, HalError> {
+        self.check_fault()?;
+        let Some((entry, payload, _)) = resolve_compact128_entry(bundle, &self.identity) else {
+            return Ok(None);
+        };
+        let m = self.load_module_bytes(payload)?;
+        Ok(Some((entry.artifact_id.clone(), m)))
+    }
+}
+
+struct MockEventOps {
+    inject_device_lost: Arc<AtomicBool>,
+}
+
+impl EventBackendOps for MockEventOps {
+    fn record_event(&self, _stream: StreamHandle) -> Result<(), HalError> {
+        if self.inject_device_lost.load(Ordering::Relaxed) {
+            Err(HalError::DeviceLost("injected mock event fault".into()))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn query_event(&self) -> Result<bool, HalError> {
+        if self.inject_device_lost.load(Ordering::Relaxed) {
+            Err(HalError::DeviceLost("injected mock event fault".into()))
+        } else {
+            Ok(true)
+        }
+    }
+
+    fn sync_event_blocking(&self) -> Result<(), HalError> {
+        if self.inject_device_lost.load(Ordering::Relaxed) {
+            Err(HalError::DeviceLost("injected mock event fault".into()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct MockPingPongGraphs {
+    captured: Vec<[bool; 2]>,
+    launches: AtomicU64,
+    inject_device_lost: Arc<AtomicBool>,
+}
+
+impl PingPongGraphs for MockPingPongGraphs {
+    fn supports_graphs(&self) -> bool {
+        true
+    }
+
+    fn is_slot_captured(&self, chunk: usize, slot: usize) -> bool {
+        self.captured
+            .get(chunk)
+            .is_some_and(|pair| pair[slot & 1])
+    }
+
+    fn capture_and_upload_slot(
+        &mut self,
+        chunk: usize,
+        slot: usize,
+        _stream: StreamHandle,
+        record_ops: &mut dyn FnMut() -> Result<(), HalError>,
+    ) -> Result<(), HalError> {
+        if self.inject_device_lost.load(Ordering::Relaxed) {
+            return Err(HalError::DeviceLost("injected mock graph fault".into()));
+        }
+        if chunk >= self.captured.len() {
+            return Err(HalError::InvalidArg("mock graph chunk out of bounds".into()));
+        }
+        record_ops()?;
+        self.captured[chunk][slot & 1] = true;
+        Ok(())
+    }
+
+    fn launch_slot(
+        &self,
+        chunk: usize,
+        slot: usize,
+        _stream: StreamHandle,
+    ) -> Result<(), HalError> {
+        if self.inject_device_lost.load(Ordering::Relaxed) {
+            return Err(HalError::DeviceLost("injected mock graph fault".into()));
+        }
+        if !self.is_slot_captured(chunk, slot) {
+            return Err(HalError::InvalidArg("mock graph slot not captured".into()));
+        }
+        self.launches.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn invalidate_all(&mut self) {
+        for pair in &mut self.captured {
+            *pair = [false, false];
+        }
+    }
 }
 
 /// Mock `CompiledLane` returned by `MockDevice::load_lane`.
@@ -658,6 +790,8 @@ pub struct MockLane {
     gemm_symbol: String,
     profile: LaneProfile,
     requires_extended_selftest: bool,
+    supports_basis_gather: bool,
+    supports_rdna4_variants: bool,
     jobprep_mod: ModuleHandle,
     gemm_mod: ModuleHandle,
     challenge_mod: ModuleHandle,
@@ -700,6 +834,14 @@ impl CompiledLane for MockLane {
             shared_mem_bytes: 16_384,
             a_band_bytes: 64 * 1024 * 1024,
         }
+    }
+
+    fn supports_basis_gather(&self) -> bool {
+        self.supports_basis_gather
+    }
+
+    fn supports_rdna4_variants(&self) -> bool {
+        self.supports_rdna4_variants
     }
 
     fn build_execution_graph(

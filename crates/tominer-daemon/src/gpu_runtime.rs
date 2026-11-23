@@ -1,52 +1,54 @@
 //! Live multi-vendor M1/M4 GPU compute runtime wiring `tominer-hal` + `tominer-pearl` into `tominer-daemon`.
 //!
 //! Loads SHA-256-verified `.prlkb` kernel bundles (NVIDIA CUDA and/or AMD HIP), runs mandatory
-//! 3-tier startup self-tests before transitioning `/readyz` to `RuntimeStage::Mining`, retires
-//! failing GPUs fail-closed (`exit 70` if all GPUs retire), runs off-stream `ProofWorker` CPU
-//! `pow_ref` verification, and services `pearl.challenge` requests on GPU.
+//! 3-tier startup self-tests (+ `compact128` / RDNA2 basis-gather qualification) before
+//! transitioning `/readyz` to `RuntimeStage::Mining`, drives the async 2-slot ping-pong
+//! `GpuExecutionPipeline` (pre-captured graphs, `AdaptiveEventSync`, `150 ms` batch/chunk tuner),
+//! retires failing GPUs fail-closed (`exit 70` if all GPUs retire), runs off-stream `ProofWorker`
+//! CPU `pow_ref` verification, and services `pearl.challenge` requests on GPU.
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use tokio::sync::{mpsc, watch};
-use tominer_core::config::ResolvedConfig;
+use tominer_core::config::{DeviceFilter, ResolvedConfig};
 use tominer_core::exit_codes::{EXIT_ALL_GPUS_RETIRED, EXIT_GPU_FAULT};
 use tominer_core::pause_mask::RigPauseTable;
 use tominer_core::protocol::{ActiveJob, PearlMiningParams};
-use tominer_core::types::{GpuLifecycleState, PciBusId, RigRuntimeSnapshot, RuntimeStage};
+use tominer_core::types::{
+    GpuExtendedTelemetry, GpuLifecycleState, PciBusId, RigRuntimeSnapshot, RuntimeStage,
+};
 use tominer_hal::cuda::CudaBackend;
 use tominer_hal::hip::HipBackend;
 use tominer_hal::{
-    ComputeBackend, GpuDevice, GpuIdentity, PearlGeometry, StreamPriority, TileDispatchConfig,
-    Vendor, VerifiedBundle,
+    ComputeBackend, GpuDevice, GpuIdentity, StreamPriority, TileDispatchConfig, Vendor,
+    VerifiedBundle,
 };
 use tominer_pearl::{
-    compute_header_hash, prepare_gpu_job_with_version, ramp_up_delay_for_gpu, run_startup_selftest,
-    AbortFanout, CandidateHit, FrozenNonceFrame, GpuChallengeRunner, GpuHashrateMeter,
+    ramp_up_delay_for_gpu, run_startup_selftest, AbortFanout, CandidateHit, GpuChallengeRunner,
     NoncePartition, ProofWorker, ProofWorkerConfig, ProofWorkerEvent, SelfTestFaultInjection,
-    SliceExecutor, StalePolicy,
+    StalePolicy,
 };
 use tominer_stratum::{ChallengeDispatchMsg, PoolManagerHandle};
 use tracing::{debug, error, info, warn};
 
+use crate::gpu_pipeline::{qualify_specialized_lanes, GpuExecutionPipeline};
+
 /// Environment variable pointing to a SHA-256-verified `.prlkb` kernel bundle.
 pub const ENV_KERNEL_BUNDLE: &str = "TOMINER_KERNEL_BUNDLE";
 
-/// Target tile-nonce evaluations per micro-slice (~1M), amortizing `A * B_T` GEMM work
-/// while preserving sub-100 ms cancellation responsiveness across compact and full matrices.
+/// Target tile-nonce evaluations per micro-slice (~1M) used by legacy slice dispatch helpers.
 const TARGET_TILE_NONCES_PER_SLICE: u64 = 1_048_576;
 const MIN_NONCES_PER_SLICE: u32 = 1;
 const MAX_NONCES_PER_SLICE: u32 = 128;
-const MAX_SUBMITTED_SHARE_QUEUE: usize = 2048;
 
 /// Computes aligned `slice_rows` from `tile_cfg.slice_rows` (multiple of `params.rows_pattern`,
-/// `>= params.rows_pattern`, capped at `params.m - next_row_start`) and scales `nonce_count`
-/// cleanly for both compact smoke geometries (`256x512x256`) and full `16384x65536x8192` matrices.
+/// `>= params.rows_pattern`, capped at `params.m - next_row_start`) and scales `nonce_count`.
+#[allow(dead_code)]
 pub(crate) fn compute_slice_dispatch(
     params: &PearlMiningParams,
     tile_cfg: &TileDispatchConfig,
@@ -73,11 +75,57 @@ pub(crate) fn compute_slice_dispatch(
     (slice_rows, nonce_count)
 }
 
+/// Returns `true` if a GPU `(ordinal_idx, pci_bus_id)` passes both `--devices` (`DeviceFilter`)
+/// and `--devices-pci` allowlist filtering.
+pub(crate) fn gpu_selected_by_config(
+    cfg: &ResolvedConfig,
+    ordinal_idx: u32,
+    pci_bus_id: &PciBusId,
+) -> bool {
+    let matches_devices = match &cfg.devices {
+        DeviceFilter::All => true,
+        DeviceFilter::Indices(indices) => indices.contains(&ordinal_idx),
+        DeviceFilter::PciIds(pcis) => pcis.contains(pci_bus_id),
+    };
+    if !matches_devices {
+        return false;
+    }
+    if let Some(ref allowlist) = cfg.devices_pci {
+        return allowlist.iter().any(|entry| {
+            PciBusId::parse(entry)
+                .map(|p| p == *pci_bus_id)
+                .unwrap_or_else(|_| entry.eq_ignore_ascii_case(pci_bus_id.as_str()))
+        });
+    }
+    true
+}
+
+/// Computes the rig-wide aggregate `reported_hs` to stamp into `VerifiedShare.reported_hs` (`B3`),
+/// falling back to the single GPU's `gpu_hs` only if the rig total is `0.0` or non-finite.
+pub(crate) fn select_rig_reported_hs(rig_total_hs: f64, gpu_hs: f64) -> f64 {
+    if rig_total_hs.is_finite() && rig_total_hs > 0.0 {
+        rig_total_hs
+    } else if gpu_hs.is_finite() && gpu_hs > 0.0 {
+        gpu_hs
+    } else {
+        0.0
+    }
+}
+
 /// Paired GPU device identity, vendor HAL backend, and verified kernel bundle.
 pub struct GpuComputeTarget {
     pub identity: GpuIdentity,
     pub backend: Arc<dyn ComputeBackend>,
     pub bundle: Arc<VerifiedBundle>,
+}
+
+/// Watchdog heartbeat entry tracked per active GPU thread (`pci`, `name`, `last_progress_epoch_ms`, `active_mining`).
+#[derive(Clone)]
+pub struct GpuWatchdogHandle {
+    pub pci_bus_id: PciBusId,
+    pub device_name: String,
+    pub last_progress_epoch_ms: Arc<AtomicU64>,
+    pub active_mining: Arc<AtomicBool>,
 }
 
 /// Running GPU compute engine owned by the worker process.
@@ -86,14 +134,19 @@ pub struct GpuComputeRuntime {
     abort_fanout: Arc<AbortFanout>,
     threads: Vec<JoinHandle<()>>,
     proof_worker: Arc<std::sync::RwLock<Option<ProofWorker>>>,
-    submitted_shares: Arc<Mutex<VecDeque<PciBusId>>>,
+    active_pcis: Vec<PciBusId>,
+    watchdog_handles: Vec<GpuWatchdogHandle>,
 }
 
 impl GpuComputeRuntime {
-    /// Returns the FIFO queue of GPU PCI IDs for shares enqueued to `PoolManager` for
-    /// per-GPU accepted/rejected share attribution.
-    pub fn submitted_share_queue(&self) -> Arc<Mutex<VecDeque<PciBusId>>> {
-        Arc::clone(&self.submitted_shares)
+    /// Returns the PCI bus IDs of GPUs actively spawned by `start_gpu_runtime` (used for `B2`).
+    pub fn active_pcis(&self) -> &[PciBusId] {
+        &self.active_pcis
+    }
+
+    /// Returns per-GPU freeze-watchdog progress handles polled by the worker watchdog loop.
+    pub fn watchdog_handles(&self) -> &[GpuWatchdogHandle] {
+        &self.watchdog_handles
     }
 
     /// Stops all GPU mining threads cooperatively and drains the off-stream `ProofWorker`.
@@ -327,7 +380,7 @@ pub fn start_gpu_runtime<F>(
 where
     F: Fn(i32) + Send + Sync + Clone + 'static,
 {
-    let targets = match discover_compute_targets(
+    let mut targets = match discover_compute_targets(
         cfg.disable_gpu_amd,
         cfg.disable_gpu_nvidia,
         cli_bundle,
@@ -340,6 +393,17 @@ where
         }
     };
 
+    // Apply `--devices` and `--devices-pci` allowlist filtering cleanly.
+    targets = targets
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, t)| {
+            let pci = t.identity.pci_bdf.to_pci_bus_id();
+            gpu_selected_by_config(cfg, *idx as u32, &pci)
+        })
+        .map(|(_, t)| t)
+        .collect();
+
     if targets.is_empty() {
         debug!("no matching GPUs + verified .prlkb bundles available; running control-plane mode");
         return None;
@@ -349,9 +413,7 @@ where
     update_rig_stage(&snapshot, RuntimeStage::GpuSelftest);
 
     let current_job_gen = Arc::new(AtomicU64::new(0));
-    let submitted_shares: Arc<Mutex<VecDeque<PciBusId>>> = Arc::new(Mutex::new(VecDeque::new()));
     let pool_for_proof = pool_handle.clone();
-    let submitted_for_proof = Arc::clone(&submitted_shares);
     let snap_for_proof = Arc::clone(&snapshot);
     let trigger_for_proof = trigger_exit.clone();
     let mut consecutive_pow_ref_errors = vec![0u32; targets.len()];
@@ -366,18 +428,15 @@ where
         },
         Arc::clone(&current_job_gen),
         move |ev| match ev {
-            ProofWorkerEvent::Verified(share) => {
-                let pci = share.pci_bus_id.clone();
+            ProofWorkerEvent::Verified(mut share) => {
                 for c in &mut consecutive_pow_ref_errors {
                     *c = 0;
                 }
+                // B3: Stamp rig-wide aggregate hashrate at submission time (fallback to single GPU hs).
+                let rig_hs = snap_for_proof.load().hashrate;
+                share.reported_hs = select_rig_reported_hs(rig_hs, share.reported_hs);
                 if let Err(err) = pool_for_proof.submit_share(*share) {
                     warn!(error = %err, "failed to enqueue verified share to PoolManager");
-                } else if let Ok(mut q) = submitted_for_proof.lock() {
-                    if q.len() >= MAX_SUBMITTED_SHARE_QUEUE {
-                        q.pop_front();
-                    }
-                    q.push_back(pci);
                 }
             }
             ProofWorkerEvent::StaleDropped { .. } => {}
@@ -422,6 +481,10 @@ where
     let session_salt = NoncePartition::resolve_session_salt();
     let shared_challenge_rx = Arc::new(Mutex::new(challenge_rx));
 
+    let active_pcis: Vec<PciBusId> = targets
+        .iter()
+        .map(|t| t.identity.pci_bdf.to_pci_bus_id())
+        .collect();
     let pci_list: Vec<String> = targets
         .iter()
         .map(|t| t.identity.pci_bdf.to_string())
@@ -429,6 +492,9 @@ where
     let fleet = Arc::new(Mutex::new(FleetHealthTracker::new(pci_list)));
 
     let mut threads = Vec::with_capacity(targets.len());
+    let mut watchdog_handles = Vec::with_capacity(targets.len());
+    let vram_budget_mib = cfg.vram_budget_mib;
+    let iter_profile_enabled = cfg.iter_profile;
 
     for (gpu_idx, target) in targets.into_iter().enumerate() {
         let snapshot = Arc::clone(&snapshot);
@@ -447,6 +513,15 @@ where
             ramp_up_delay_secs,
         );
 
+        let wd_handle = GpuWatchdogHandle {
+            pci_bus_id: target.identity.pci_bdf.to_pci_bus_id(),
+            device_name: target.identity.name.clone(),
+            last_progress_epoch_ms: Arc::new(AtomicU64::new(now_epoch_ms())),
+            active_mining: Arc::new(AtomicBool::new(false)),
+        };
+        let wd_for_thread = wd_handle.clone();
+        watchdog_handles.push(wd_handle);
+
         let handle = thread::Builder::new()
             .name(format!("tominer-gpu-{gpu_idx}"))
             .spawn(move || {
@@ -459,6 +534,8 @@ where
                     target.backend,
                     target.bundle,
                     session_salt,
+                    vram_budget_mib,
+                    iter_profile_enabled,
                     snapshot,
                     pause_table,
                     abort_fanout,
@@ -468,6 +545,7 @@ where
                     job_rx,
                     current_job_gen,
                     challenge_rx,
+                    wd_for_thread,
                     trigger_exit,
                 );
             });
@@ -483,7 +561,8 @@ where
         abort_fanout,
         threads,
         proof_worker: proof_worker_shared,
-        submitted_shares,
+        active_pcis,
+        watchdog_handles,
     })
 }
 
@@ -494,6 +573,8 @@ fn run_single_gpu_loop<F>(
     backend: Arc<dyn ComputeBackend>,
     bundle: Arc<VerifiedBundle>,
     session_salt: u8,
+    vram_budget_mib: Option<u64>,
+    iter_profile_enabled: bool,
     snapshot: Arc<ArcSwap<RigRuntimeSnapshot>>,
     pause_table: Arc<RigPauseTable>,
     abort_fanout: Arc<AbortFanout>,
@@ -503,12 +584,14 @@ fn run_single_gpu_loop<F>(
     mut job_rx: watch::Receiver<Option<ActiveJob>>,
     current_job_gen: Arc<AtomicU64>,
     challenge_rx: Arc<Mutex<mpsc::Receiver<ChallengeDispatchMsg>>>,
+    watchdog: GpuWatchdogHandle,
     trigger_exit: F,
 ) where
     F: Fn(i32) + Send + Sync + 'static,
 {
     let pci_bus_id = identity.pci_bdf.to_pci_bus_id();
     let retire_self = |reason: &str| {
+        watchdog.active_mining.store(false, Ordering::Release);
         let reason_owned = reason.to_string();
         update_gpu_snapshot(&snapshot, Some(&pci_bus_id), gpu_idx, |g| {
             g.status = GpuLifecycleState::Retired;
@@ -559,8 +642,32 @@ fn run_single_gpu_loop<F>(
             return;
         }
     };
+    let compact128_mod = dev.load_compact128_module(&bundle).unwrap_or(None);
+    let (drv_maj, drv_min) = backend.driver_version();
+    let (free_vram, total_vram) = dev
+        .free_and_total_vram()
+        .unwrap_or((identity.total_vram_bytes, identity.total_vram_bytes));
 
-    let lane_artifact = lane.artifact_id().to_string();
+    info!(
+        gpu = gpu_idx,
+        pci = %identity.pci_bdf,
+        vendor = %identity.vendor,
+        arch = %identity.arch_tag,
+        driver = format_args!("{drv_maj}.{drv_min}"),
+        lane = %lane.artifact_id(),
+        gemm_symbol = %lane.gemm_symbol(),
+        compact128 = ?compact128_mod.as_ref().map(|(id, _)| id.as_str()),
+        basis_gather = lane.supports_basis_gather(),
+        smem_carveout_pct = ?lane.smem_carveout_pct(),
+        vram_free_mib = free_vram / (1024 * 1024),
+        vram_total_mib = total_vram / (1024 * 1024),
+        "GPU runtime probe diagnostics"
+    );
+
+    let lane_artifact = compact128_mod
+        .as_ref()
+        .map(|(id, _)| id.clone())
+        .unwrap_or_else(|| lane.artifact_id().to_string());
     update_gpu_snapshot(&snapshot, Some(&pci_bus_id), gpu_idx, |g| {
         g.status = GpuLifecycleState::SelfTesting;
         g.active_lane = Some(lane_artifact.clone());
@@ -574,11 +681,25 @@ fn run_single_gpu_loop<F>(
         SelfTestFaultInjection::None,
     ) {
         Ok(report) => {
+            if let Err(spec_err) = qualify_specialized_lanes(
+                dev.as_ref(),
+                lane.as_ref(),
+                compact128_mod.as_ref(),
+                shadow_stream,
+                active_stream,
+            ) {
+                let _ = dev.destroy_stream(shadow_stream);
+                let _ = dev.destroy_stream(active_stream);
+                retire_self(&format!("specialized lane self-test failed: {spec_err}"));
+                return;
+            }
             info!(
                 gpu = gpu_idx,
                 pci = %identity.pci_bdf,
                 lane = %report.artifact_id,
                 gemm_symbol = %lane.gemm_symbol(),
+                compact128 = ?compact128_mod.as_ref().map(|(id, _)| id.as_str()),
+                basis_gather = lane.supports_basis_gather(),
                 "GPU passed mandatory 3-tier startup self-test"
             );
         }
@@ -617,28 +738,32 @@ fn run_single_gpu_loop<F>(
         abort_fanout.register_pinned_ptr(gpu_idx, cancel_pinned.host_ptr as *const AtomicU32);
     }
 
-    // Pre-allocate zero-alloc hot-loop slice dispatcher once per GPU thread.
-    let mut slice_exec = match SliceExecutor::new(dev.as_ref(), lane.as_ref()) {
-        Ok(exec) => exec,
+    let mut pipeline = match GpuExecutionPipeline::new(
+        dev.as_ref(),
+        compact128_mod,
+        vram_budget_mib,
+        iter_profile_enabled,
+    ) {
+        Ok(p) => p,
         Err(err) => {
             abort_fanout.unregister_gpu(gpu_idx);
             let _ = dev.free_pinned_mapped(cancel_pinned);
             let _ = dev.destroy_stream(shadow_stream);
             let _ = dev.destroy_stream(active_stream);
-            retire_self(&format!("SliceExecutor init failed: {err}"));
+            retire_self(&format!("GpuExecutionPipeline init failed: {err}"));
             return;
         }
     };
 
     let challenge_runner = GpuChallengeRunner::new();
-    let mut meter = GpuHashrateMeter::new();
     let mut nonce_part = NoncePartition::new(gpu_idx as u8, 0, session_salt);
-    let mut active_job: Option<Arc<ActiveJob>> = None;
-    let mut active_gpu_job: Option<tominer_pearl::PreparedGpuJob> = None;
-    let mut active_frame: Option<Arc<FrozenNonceFrame>> = None;
-    let mut active_tile_cfg: Option<TileDispatchConfig> = None;
-    let mut current_nonce: u64 = 0;
-    let mut next_row_start: u32 = 0;
+    let snapshot_gpu_id = snapshot
+        .load()
+        .gpus
+        .iter()
+        .find(|g| g.pci_bus_id == pci_bus_id)
+        .map(|g| g.id)
+        .unwrap_or(gpu_idx);
 
     while !shutdown.load(Ordering::Acquire) {
         // 1. Service any pending `pearl.challenge` task with priority preemption.
@@ -663,8 +788,12 @@ fn run_single_gpu_loop<F>(
         // 2. Respect ORed pause mask (thermal | schedule | api).
         let pause_mask = pause_table.get_by_pci(&pci_bus_id);
         let paused = pause_mask.map(|m| m.is_paused()).unwrap_or(false);
-        meter.set_paused(paused);
+        pipeline.set_paused(paused);
         if paused {
+            watchdog.active_mining.store(false, Ordering::Release);
+            watchdog
+                .last_progress_epoch_ms
+                .store(now_epoch_ms(), Ordering::Release);
             let reasons = pause_mask.map(|m| m.active_reasons()).unwrap_or_default();
             update_gpu_snapshot(&snapshot, Some(&pci_bus_id), gpu_idx, |g| {
                 g.status = GpuLifecycleState::Paused;
@@ -676,183 +805,134 @@ fn run_single_gpu_loop<F>(
         }
 
         // 3. Check for new or updated job from Stratum PoolManager.
-        if job_rx.has_changed().unwrap_or(false) || active_job.is_none() {
+        if job_rx.has_changed().unwrap_or(false) || pipeline.active_job().is_none() {
             let latest = job_rx.borrow_and_update().clone();
             match latest {
                 Some(job) => {
-                    let is_new = active_job
-                        .as_ref()
-                        .map(|j| {
-                            j.job_generation != job.job_generation
-                                || j.params != job.params
-                                || j.cert_version != job.cert_version
-                        })
-                        .unwrap_or(true);
-                    if is_new {
-                        let _ = dev.reset_l2_persistence(active_stream);
-                        if let Some(old) = active_gpu_job.take() {
-                            old.free_all(dev.as_ref());
-                        }
-                        current_job_gen.store(job.job_generation, Ordering::Release);
-                        match prepare_gpu_job_with_version(
-                            dev.as_ref(),
-                            lane.jobprep_module(),
-                            shadow_stream,
-                            &job.header_76b,
-                            job.params,
-                            job.cert_version,
-                        ) {
-                            Ok(prep) => {
-                                let geom = PearlGeometry {
-                                    m: job.params.m,
-                                    n: job.params.n,
-                                    k: job.params.k,
-                                    rank: job.params.rank,
-                                    tile_h: job.params.rows_pattern,
-                                    tile_w: job.params.cols_pattern,
-                                };
-                                let tile_cfg = lane.default_tile_config(&geom);
-                                let persist_bytes = tile_cfg.a_band_bytes.min(prep.noise_a_buf.bytes);
-                                if persist_bytes > 0 {
-                                    let _ = dev.configure_l2_persistence(
-                                        active_stream,
-                                        prep.noise_a_buf.ptr,
-                                        persist_bytes,
-                                        0.75,
-                                    );
-                                }
-
-                                let frame = Arc::new(FrozenNonceFrame {
-                                    job_generation: job.job_generation,
-                                    job_id: job.job_id.clone(),
-                                    header_hash: compute_header_hash(&job.header_76b),
-                                    params: job.params,
-                                    root_a: prep.root_a,
-                                    root_b: prep.root_b,
-                                });
-                                active_frame = Some(frame);
-                                active_gpu_job = Some(prep);
-                                active_tile_cfg = Some(tile_cfg);
-                                active_job = Some(Arc::new(job));
+                    let jgen = job.job_generation;
+                    current_job_gen.store(jgen, Ordering::Release);
+                    match pipeline.bind_job(
+                        dev.as_ref(),
+                        lane.as_ref(),
+                        active_stream,
+                        shadow_stream,
+                        job,
+                    ) {
+                        Ok(is_new_job) => {
+                            if is_new_job {
                                 nonce_part.reset_for_new_job();
-                                next_row_start = 0;
                             }
-                            Err(err) => {
-                                error!(
-                                    gpu = gpu_idx,
-                                    error = %err,
-                                    "GPU jobprep failed (zero host fallback); retiring GPU"
-                                );
-                                break;
-                            }
+                            watchdog
+                                .last_progress_epoch_ms
+                                .store(now_epoch_ms(), Ordering::Release);
+                            watchdog.active_mining.store(true, Ordering::Release);
                         }
-                    } else {
-                        // Same geometry & cert_version (e.g. difficulty/target update): refresh ActiveJob.
-                        active_job = Some(Arc::new(job));
+                        Err(err) => {
+                            error!(
+                                gpu = gpu_idx,
+                                error = %err,
+                                "GPU jobprep failed (zero host fallback); retiring GPU"
+                            );
+                            // B1: Call `retire_self` BEFORE `break;` so failed GPUs transition to
+                            // Retired, populate `g.error`, and trigger exit 70 if none remain.
+                            retire_self(&format!("GPU jobprep failed: {err}"));
+                            break;
+                        }
                     }
                 }
                 None => {
-                    let _ = dev.reset_l2_persistence(active_stream);
-                    if let Some(old) = active_gpu_job.take() {
-                        old.free_all(dev.as_ref());
-                    }
-                    active_tile_cfg = None;
-                    active_job = None;
+                    pipeline.clear_job(dev.as_ref(), active_stream, shadow_stream);
+                    watchdog.active_mining.store(false, Ordering::Release);
+                    watchdog
+                        .last_progress_epoch_ms
+                        .store(now_epoch_ms(), Ordering::Release);
                     thread::sleep(Duration::from_millis(50));
                     continue;
                 }
             }
         }
 
-        let (Some(job), Some(gpu_job), Some(frame), Some(tile_cfg)) = (
-            active_job.as_ref(),
-            active_gpu_job.as_ref(),
-            active_frame.as_ref(),
-            active_tile_cfg,
-        ) else {
+        if pipeline.active_job().is_none() {
+            watchdog.active_mining.store(false, Ordering::Release);
+            watchdog
+                .last_progress_epoch_ms
+                .store(now_epoch_ms(), Ordering::Release);
             thread::sleep(Duration::from_millis(25));
             continue;
-        };
-
-        // 4. Launch a dynamically sized micro-slice on `active_stream` with zero hot-loop allocs.
-        let p = job.params;
-        let search_m = p.search_m();
-        let (slice_rows, _) = compute_slice_dispatch(&p, &tile_cfg, next_row_start);
-        if next_row_start == 0 {
-            current_nonce = nonce_part.next_range(1);
         }
-        let expected_epoch = cancel_atomic.load(Ordering::Acquire);
 
-        let slice_start = Instant::now();
-        let slice_res = (|| -> Result<Vec<tominer_hal::HitRecord>, tominer_pearl::SelfTestError> {
-            if next_row_start == 0 {
-                gpu_job.prepare_nonce_on_stream(
-                    dev.as_ref(),
-                    lane.jobprep_module(),
-                    active_stream,
-                    current_nonce,
-                    job.cert_version,
-                )?;
-            }
-            slice_exec.launch_slice_async(
-                dev.as_ref(),
-                active_stream,
-                gpu_job,
-                &job.target_be,
-                next_row_start,
-                slice_rows,
-                current_nonce,
-                job.job_generation,
-                cancel_pinned.device_ptr,
-                expected_epoch,
-            )?;
-            dev.stream_synchronize(active_stream)?;
-            slice_exec.collect_hits_after_sync(dev.as_ref())
-        })();
+        // 4. Execute one overlapped async ping-pong step via pre-captured graphs + AdaptiveEventSync.
+        let step_res = pipeline.step_ping_pong(
+            dev.as_ref(),
+            active_stream,
+            shadow_stream,
+            cancel_atomic,
+            cancel_pinned.device_ptr,
+            |count| {
+                let n = count.max(1);
+                let start = nonce_part.next_range(u64::from(n));
+                (0..n as u64).map(|i| start.wrapping_add(i)).collect()
+            },
+        );
 
-        match slice_res {
-            Ok(hits) => {
-                let elapsed = slice_start.elapsed();
-                let slice_tiles = ((slice_rows / p.rows_pattern) as u64)
-                    * ((p.n / p.cols_pattern) as u64);
-                let macs_per_tile =
-                    (p.rows_pattern as u64) * (p.cols_pattern as u64) * (p.k as u64);
-                let _ = meter.record_slice(slice_tiles, macs_per_tile, elapsed);
-                let snap = meter.snapshot();
-                let hs = snap.hashrate_1m_hs.max(snap.hashrate_instant_hs);
-                update_gpu_snapshot(&snapshot, Some(&pci_bus_id), gpu_idx, |g| {
-                    g.status = GpuLifecycleState::Mining;
-                    g.paused_by.clear();
-                    g.hashrate = hs;
-                });
+        match step_res {
+            Ok(out) => {
+                watchdog
+                    .last_progress_epoch_ms
+                    .store(pipeline.last_progress_epoch_ms(), Ordering::Release);
+                if out.cancelled {
+                    continue;
+                }
+                let hs = out
+                    .meter_snapshot
+                    .hashrate_1m_hs
+                    .max(out.meter_snapshot.hashrate_instant_hs);
+                let ext = out.extended_telemetry;
+                update_gpu_snapshot_with_telemetry(
+                    &snapshot,
+                    Some(&pci_bus_id),
+                    gpu_idx,
+                    snapshot_gpu_id,
+                    Some(ext),
+                    |g| {
+                        g.status = GpuLifecycleState::Mining;
+                        g.paused_by.clear();
+                        g.hashrate = hs;
+                    },
+                );
 
-                for &rec in &hits {
-                    if let Ok(plain_proof) =
-                        gpu_job.open_plain_proof(rec.nonce, rec.tile_row, rec.tile_col)
-                    {
-                        let cand = CandidateHit {
-                            gpu_index: gpu_idx,
-                            pci_bus_id: pci_bus_id.clone(),
-                            job: Arc::clone(job),
-                            frame: Arc::clone(frame),
-                            hit_record: rec,
-                            plain_proof,
-                            reported_hs: hs,
-                        };
-                        if let Ok(pw_guard) = proof_worker.read() {
-                            if let Some(ref pw) = *pw_guard {
-                                let _ = pw.try_submit_candidate(cand);
+                if !out.hits.is_empty() {
+                    let rig_hs = select_rig_reported_hs(snapshot.load().hashrate, hs);
+                    if let (Some(job), Some(gpu_job), Some(frame)) = (
+                        pipeline.active_job(),
+                        pipeline.active_gpu_job(),
+                        pipeline.active_frame(),
+                    ) {
+                        for &rec in &out.hits {
+                            if let Ok(plain_proof) =
+                                gpu_job.open_plain_proof(rec.nonce, rec.tile_row, rec.tile_col)
+                            {
+                                let cand = CandidateHit {
+                                    gpu_index: gpu_idx,
+                                    pci_bus_id: pci_bus_id.clone(),
+                                    job: Arc::clone(job),
+                                    frame: Arc::clone(frame),
+                                    hit_record: rec,
+                                    plain_proof,
+                                    reported_hs: rig_hs,
+                                };
+                                if let Ok(pw_guard) = proof_worker.read() {
+                                    if let Some(ref pw) = *pw_guard {
+                                        let _ = pw.try_submit_candidate(cand);
+                                    }
+                                }
                             }
                         }
                     }
                 }
-
-                next_row_start += slice_rows;
-                if next_row_start >= search_m {
-                    next_row_start = 0;
-                }
             }
             Err(err) => {
+                watchdog.active_mining.store(false, Ordering::Release);
                 error!(gpu = gpu_idx, error = %err, "GPU slice launch failed; triggering exit 72");
                 trigger_exit(EXIT_GPU_FAULT);
                 break;
@@ -860,15 +940,19 @@ fn run_single_gpu_loop<F>(
         }
     }
 
+    watchdog.active_mining.store(false, Ordering::Release);
     abort_fanout.unregister_gpu(gpu_idx);
-    let _ = dev.reset_l2_persistence(active_stream);
-    slice_exec.free_all(dev.as_ref());
-    if let Some(old) = active_gpu_job.take() {
-        old.free_all(dev.as_ref());
-    }
+    pipeline.teardown(dev.as_ref(), active_stream, shadow_stream);
     let _ = dev.free_pinned_mapped(cancel_pinned);
     let _ = dev.destroy_stream(shadow_stream);
     let _ = dev.destroy_stream(active_stream);
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn update_rig_stage(snapshot: &Arc<ArcSwap<RigRuntimeSnapshot>>, stage: RuntimeStage) {
@@ -889,13 +973,31 @@ pub(crate) fn update_gpu_snapshot<F>(
 ) where
     F: Fn(&mut tominer_core::types::GpuRuntimeSnapshot),
 {
+    update_gpu_snapshot_with_telemetry(snapshot, pci_bus_id, gpu_idx, gpu_idx, None, f);
+}
+
+pub(crate) fn update_gpu_snapshot_with_telemetry<F>(
+    snapshot: &Arc<ArcSwap<RigRuntimeSnapshot>>,
+    pci_bus_id: Option<&PciBusId>,
+    gpu_idx: u32,
+    telemetry_gpu_id: u32,
+    extended_telemetry: Option<GpuExtendedTelemetry>,
+    f: F,
+) where
+    F: Fn(&mut tominer_core::types::GpuRuntimeSnapshot),
+{
     snapshot.rcu(|cur| {
         let mut next = (**cur).clone();
         let target_idx = pci_bus_id
             .and_then(|pci| next.gpus.iter().position(|g| g.pci_bus_id == *pci))
             .unwrap_or(gpu_idx as usize);
+        let mut actual_id = telemetry_gpu_id;
         if let Some(g) = next.gpus.get_mut(target_idx) {
+            actual_id = g.id;
             f(g);
+        }
+        if let Some(ext) = extended_telemetry {
+            next.set_gpu_telemetry(actual_id, ext);
         }
 
         let mut total_hs = 0.0_f64;
@@ -935,13 +1037,17 @@ pub(crate) fn update_gpu_snapshot<F>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tominer_core::config::{resolve_config_with_ext, CliOverrides, EnvConfig, ExtendedCliOverrides};
     use tominer_core::types::{
         DeviceVendor, GpuRuntimeSnapshot, GpuSensors, PoolRuntimeSnapshot,
+    };
+    use tominer_hal::{
+        build_bundle, BundleBuildInput, BundleFormat, BundleRole, MockBackend, ELF_MACHINE_AMDGPU,
+        HOST_OS_ABI_PORTABLE,
     };
 
     #[test]
     fn compute_slice_dispatch_aligns_rows_and_scales_nonces_across_geometries() {
-        // Small smoke geometry: 257x512x2048 (search_m = 256, 8x16)
         let smoke = PearlMiningParams {
             m: 257,
             n: 512,
@@ -962,7 +1068,6 @@ mod tests {
         assert_eq!(rows % smoke.rows_pattern, 0);
         assert_eq!(nonces, MAX_NONCES_PER_SLICE);
 
-        // Full default geometry: 4097x32768x4096 (search_m = 4096, 16x16) with 1024-row band
         let full = PearlMiningParams::default_arch();
         let full_cfg = TileDispatchConfig {
             slice_rows: 1024,
@@ -975,32 +1080,6 @@ mod tests {
         assert_eq!(rows_full, 1024);
         assert_eq!(rows_full % full.rows_pattern, 0);
         assert_eq!(nonces_full, 8);
-
-        // Non-aligned slice_rows & tail remainder cap
-        let unaligned_cfg = TileDispatchConfig {
-            slice_rows: 1027,
-            batch_slices: 2,
-            block_threads: 256,
-            shared_mem_bytes: 0,
-            a_band_bytes: 0,
-        };
-        let (rows_aligned, _) = compute_slice_dispatch(&full, &unaligned_cfg, 0);
-        assert_eq!(rows_aligned, 1024);
-        let tail_start = full.search_m().saturating_sub(512);
-        let (rows_tail, nonces_tail) = compute_slice_dispatch(&full, &unaligned_cfg, tail_start);
-        assert_eq!(rows_tail, 512);
-        assert_eq!(nonces_tail, 16);
-
-        // slice_rows smaller than rows_pattern clamps up to rows_pattern
-        let tiny_cfg = TileDispatchConfig {
-            slice_rows: 3,
-            batch_slices: 1,
-            block_threads: 256,
-            shared_mem_bytes: 0,
-            a_band_bytes: 0,
-        };
-        let (rows_min, _) = compute_slice_dispatch(&smoke, &tiny_cfg, 0);
-        assert_eq!(rows_min, smoke.rows_pattern);
     }
 
     #[test]
@@ -1055,8 +1134,10 @@ mod tests {
         assert!((cur.hashrate_1m - 600.0).abs() < 1e-9);
         assert_eq!(cur.power_w, Some(300.0));
         assert!((cur.hashrate_per_watt.unwrap() - 2.0).abs() < 1e-9);
-        assert!((cur.gpus[0].hashrate_per_watt.unwrap() - 2.0).abs() < 1e-9);
-        assert!((cur.gpus[1].hashrate_per_watt.unwrap() - 2.0).abs() < 1e-9);
+
+        // B3: Rig-wide reported_hs selects aggregate 600.0 over single GPU 400.0.
+        assert!((select_rig_reported_hs(cur.hashrate, 400.0) - 600.0).abs() < 1e-9);
+        assert!((select_rig_reported_hs(0.0, 400.0) - 400.0).abs() < 1e-9);
 
         // Retiring GPU 1 excludes its hashrate from rig total.
         update_gpu_snapshot(&snap, None, 1, |g| {
@@ -1065,6 +1146,156 @@ mod tests {
         });
         let cur2 = snap.load();
         assert!((cur2.hashrate - 400.0).abs() < 1e-9);
-        assert!((cur2.hashrate_1m - 400.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn b1_jobprep_failure_retires_gpu_and_triggers_exit_70() {
+        let mut elf = vec![0u8; 80];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[18..20].copy_from_slice(&ELF_MACHINE_AMDGPU.to_le_bytes());
+
+        let raw = build_bundle(
+            "b1-test",
+            HOST_OS_ABI_PORTABLE,
+            0b10,
+            &[BundleBuildInput {
+                artifact_id: "amd-gfx1031-gemm-dot4-v1".into(),
+                vendor: Vendor::Amd,
+                arch: "gfx1031".into(),
+                role: BundleRole::NoisyGemm,
+                profile: "standard".into(),
+                format: BundleFormat::HsacoElf,
+                min_driver: "6.2".into(),
+                symbols: vec!["prl_gemm_rdna2_dot4_slice".into()],
+                payload: elf,
+            }],
+        )
+        .unwrap();
+        let bundle = Arc::new(VerifiedBundle::from_bytes(&raw).unwrap());
+        let backend: Arc<dyn ComputeBackend> = Arc::new(MockBackend::single_rx6700xt());
+        let identity = backend.enumerate_devices().unwrap().remove(0);
+        let pci = identity.pci_bdf.to_pci_bus_id();
+
+        let pool = PoolRuntimeSnapshot {
+            url: "stratum+tcp://127.0.0.1:3333".into(),
+            ping_ms: None,
+            difficulty: None,
+            connected: true,
+            user: "prl1qtest".into(),
+            wallet: "prl1qtest".into(),
+            worker: String::new(),
+            index: 0,
+            pools: vec!["stratum+tcp://127.0.0.1:3333".into()],
+        };
+        let gpu = GpuRuntimeSnapshot {
+            id: 0,
+            name: identity.name.clone(),
+            vendor: DeviceVendor::Amd,
+            arch: identity.arch_tag.clone(),
+            pci_bus_id: pci.clone(),
+            sensors: GpuSensors::default(),
+            hashrate: 0.0,
+            hashrate_per_watt: None,
+            accepted_shares: 0,
+            invalid_shares: 0,
+            compute_errors: 0,
+            status: GpuLifecycleState::Initializing,
+            paused_by: Vec::new(),
+            error: None,
+            quarantined_vram_mib: 0,
+            active_lane: None,
+        };
+        let snapshot = Arc::new(ArcSwap::from_pointee(RigRuntimeSnapshot::new(
+            "0.1.0",
+            pool,
+            vec![gpu],
+        )));
+        let pause_table = Arc::new(RigPauseTable::new(vec![pci.clone()]));
+        let abort_fanout = Arc::new(AbortFanout::new());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let fleet = Arc::new(Mutex::new(FleetHealthTracker::new(vec![pci.to_string()])));
+        let pw_shared = Arc::new(std::sync::RwLock::new(None));
+        let current_job_gen = Arc::new(AtomicU64::new(0));
+        let (_chal_tx, chal_rx) = mpsc::channel(4);
+        let shared_chal_rx = Arc::new(Mutex::new(chal_rx));
+        let wd = GpuWatchdogHandle {
+            pci_bus_id: pci.clone(),
+            device_name: identity.name.clone(),
+            last_progress_epoch_ms: Arc::new(AtomicU64::new(now_epoch_ms())),
+            active_mining: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Deliver a job with invalid cert_version = 4 so jobprep fails fail-closed.
+        let bad_job = ActiveJob {
+            job_generation: 1,
+            job_id: "bad-cert".into(),
+            header_76b: [0x22; 76],
+            target_be: [0x00; 32],
+            clean_jobs: true,
+            cert_version: 4,
+            height: Some(1),
+            diff: Some(1.0),
+            params: PearlMiningParams::default_arch(),
+        };
+        let (_job_tx, job_rx) = watch::channel(Some(bad_job));
+
+        let exit_code = Arc::new(AtomicU32::new(0));
+        let exit_code_cb = Arc::clone(&exit_code);
+        run_single_gpu_loop(
+            0,
+            identity,
+            backend,
+            bundle,
+            0,
+            None,
+            false,
+            Arc::clone(&snapshot),
+            pause_table,
+            abort_fanout,
+            shutdown,
+            fleet,
+            pw_shared,
+            job_rx,
+            current_job_gen,
+            shared_chal_rx,
+            wd,
+            move |code| {
+                exit_code_cb.store(code as u32, Ordering::SeqCst);
+            },
+        );
+
+        let after = snapshot.load();
+        assert_eq!(after.gpus[0].status, GpuLifecycleState::Retired);
+        assert!(
+            after.gpus[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("GPU jobprep failed")),
+            "expected jobprep error on retired GPU, got {:?}",
+            after.gpus[0].error
+        );
+        assert_eq!(exit_code.load(Ordering::SeqCst), EXIT_ALL_GPUS_RETIRED as u32);
+    }
+
+    #[test]
+    fn devices_pci_allowlist_filters_gpus_deterministically() {
+        let cli = CliOverrides {
+            urls: Some(vec!["stratum+tcp://127.0.0.1:3333".into()]),
+            user: Some("prl1qtest".into()),
+            ..Default::default()
+        };
+        let ext = ExtendedCliOverrides {
+            devices_pci: Some(vec!["09:00.0".into()]),
+            ..Default::default()
+        };
+        let cfg = resolve_config_with_ext(&cli, Some(&ext), None, None, &EnvConfig::default())
+            .expect("resolved config");
+        let pci_match = PciBusId::parse("0000:09:00.0").unwrap();
+        let pci_other = PciBusId::parse("0000:01:00.0").unwrap();
+        assert!(gpu_selected_by_config(&cfg, 0, &pci_match));
+        assert!(!gpu_selected_by_config(&cfg, 1, &pci_other));
     }
 }

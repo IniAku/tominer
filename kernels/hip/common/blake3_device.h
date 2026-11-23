@@ -20,7 +20,36 @@ static constexpr uint32_t FLAG_ROOT        = 8u;
 static constexpr uint32_t FLAG_KEYED_HASH  = 16u;
 
 __device__ __forceinline__ uint32_t rotr32(uint32_t x, uint32_t n) {
-    return (x >> n) | (x << (32u - n));
+    // Emit single-instruction `v_alignbit_b32` on GFX10/GFX11/GFX12 for BLAKE3 rotations
+    // (16, 12, 8, 7) and general constant rotates.
+    return __builtin_amdgcn_alignbit(x, x, n);
+}
+
+__device__ __forceinline__ uint32_t rotl32_hw(uint32_t x, uint32_t n) {
+    uint32_t s = n & 31u;
+    return s ? __builtin_amdgcn_alignbit(x, x, 32u - s) : x;
+}
+
+// Ternary 3-input XOR structured so AMDGPU LLVM emits `v_xor3_b32` on GFX10/GFX11/GFX12.
+__device__ __forceinline__ uint32_t xor3_u32(uint32_t a, uint32_t b, uint32_t c) {
+    return (a ^ b) ^ c;
+}
+
+// Balanced `v_xor3_b32` reduction tree for 8 words (4 ternary XOR ops instead of 7 binary XORs).
+__device__ __forceinline__ uint32_t xor_fold8_u32(
+    uint32_t x0, uint32_t x1, uint32_t x2, uint32_t x3,
+    uint32_t x4, uint32_t x5, uint32_t x6, uint32_t x7
+) {
+    uint32_t t0 = xor3_u32(x0, x1, x2);
+    uint32_t t1 = xor3_u32(x3, x4, x5);
+    return xor3_u32(t0, t1, x6 ^ x7);
+}
+
+// Balanced `v_xor3_b32` reduction tree for 4 words (2 ops).
+__device__ __forceinline__ uint32_t xor_fold4_u32(
+    uint32_t x0, uint32_t x1, uint32_t x2, uint32_t x3
+) {
+    return xor3_u32(x0, x1, x2 ^ x3);
 }
 
 __device__ __forceinline__ uint32_t load_le32(const uint8_t* p) {

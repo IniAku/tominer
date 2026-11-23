@@ -42,6 +42,7 @@ pub struct OcController {
     backend: Arc<dyn OcBackend>,
     baselines: BTreeMap<PciBusId, GpuBaselineSnapshot>,
     baseline_file: Option<PathBuf>,
+    no_reset_on_exit: bool,
     rolled_back: bool,
 }
 
@@ -52,6 +53,7 @@ impl OcController {
             backend,
             baselines: BTreeMap::new(),
             baseline_file: None,
+            no_reset_on_exit: false,
             rolled_back: false,
         }
     }
@@ -62,8 +64,21 @@ impl OcController {
             backend,
             baselines: BTreeMap::new(),
             baseline_file: Some(state_dir.join(OC_BASELINE_FILENAME)),
+            no_reset_on_exit: false,
             rolled_back: false,
         }
+    }
+
+    /// Controls whether a clean `exit 0` skips OC rollback (`--no-reset-on-exit`).
+    ///
+    /// Fault, thermal-shutdown, watchdog, and panic/`Drop` exits ALWAYS roll back regardless.
+    pub fn set_no_reset_on_exit(&mut self, no_reset: bool) {
+        self.no_reset_on_exit = no_reset;
+    }
+
+    /// Returns whether `--no-reset-on-exit` is active.
+    pub const fn no_reset_on_exit(&self) -> bool {
+        self.no_reset_on_exit
     }
 
     /// Validates `spec`, verifies PCI/UUID identity pinning, captures baseline if absent,
@@ -177,6 +192,20 @@ impl OcController {
         } else {
             Ok(())
         }
+    }
+
+    /// Exits OC management respecting `--no-reset-on-exit`:
+    /// - On `clean_exit == true && no_reset_on_exit`: clears baseline tracking WITHOUT resetting GPUs.
+    /// - Otherwise (`!clean_exit` thermal/fault/watchdog OR `!no_reset_on_exit`): executes [`Self::rollback_all`].
+    pub fn rollback_for_exit(&mut self, clean_exit: bool) -> Vec<(PciBusId, Result<(), OcError>)> {
+        if clean_exit && self.no_reset_on_exit {
+            tracing::info!("--no-reset-on-exit active on clean exit; skipping GPU OC rollback");
+            self.baselines.clear();
+            self.rolled_back = true;
+            self.remove_baseline_file();
+            return Vec::new();
+        }
+        self.rollback_all()
     }
 
     /// Rolls back all GPUs whose baselines were captured by this controller.
@@ -297,5 +326,97 @@ impl Drop for OcController {
         if !self.baselines.is_empty() {
             let _ = self.rollback_all();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingBackend {
+        rollbacks: Arc<AtomicUsize>,
+    }
+
+    impl OcBackend for CountingBackend {
+        fn query_device_pin(&self, pci: &PciBusId) -> Result<DevicePin, OcError> {
+            Ok(DevicePin {
+                pci_bus_id: pci.clone(),
+                uuid: Some("GPU-TEST".into()),
+            })
+        }
+
+        fn capture_baseline(&self, pin: &DevicePin) -> Result<GpuBaselineSnapshot, OcError> {
+            Ok(GpuBaselineSnapshot {
+                pin: pin.clone(),
+                vendor: DeviceVendor::Nvidia,
+                amd: None,
+                nvml: None,
+                adl2: None,
+                nvapi: None,
+            })
+        }
+
+        fn apply_oc(
+            &self,
+            _pin: &DevicePin,
+            _baseline: &GpuBaselineSnapshot,
+            _spec: &GpuOcSpec,
+        ) -> Result<OcApplyResult, OcError> {
+            Ok(OcApplyResult {
+                status: OcApplyStatus::Applied,
+                ..Default::default()
+            })
+        }
+
+        fn set_fan_duty(&self, _pin: &DevicePin, _duty_pct: u8) -> Result<(), OcError> {
+            Ok(())
+        }
+
+        fn rollback_device(&self, _baseline: &GpuBaselineSnapshot) -> Result<(), OcError> {
+            self.rollbacks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn no_reset_on_exit_skips_only_clean_exit_and_always_rolls_back_faults() {
+        let rollbacks = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(CountingBackend {
+            rollbacks: Arc::clone(&rollbacks),
+        });
+        let pin = DevicePin {
+            pci_bus_id: PciBusId::parse("0000:01:00.0").unwrap(),
+            uuid: Some("GPU-TEST".into()),
+        };
+        let spec = GpuOcSpec::default();
+
+        // Clean exit with no_reset_on_exit=true skips rollback (even across Drop).
+        {
+            let mut ctrl = OcController::new(Arc::clone(&backend) as Arc<dyn OcBackend>);
+            ctrl.set_no_reset_on_exit(true);
+            ctrl.apply_pinned(&pin, &spec).unwrap();
+            let res = ctrl.rollback_for_exit(true);
+            assert!(res.is_empty());
+        }
+        assert_eq!(rollbacks.load(Ordering::SeqCst), 0);
+
+        // Fault/thermal/watchdog exit (!clean_exit) ALWAYS rolls back even when no_reset_on_exit=true.
+        {
+            let mut ctrl = OcController::new(Arc::clone(&backend) as Arc<dyn OcBackend>);
+            ctrl.set_no_reset_on_exit(true);
+            ctrl.apply_pinned(&pin, &spec).unwrap();
+            let res = ctrl.rollback_for_exit(false);
+            assert_eq!(res.len(), 1);
+        }
+        assert_eq!(rollbacks.load(Ordering::SeqCst), 1);
+
+        // Drop without clean exit call ALWAYS rolls back.
+        {
+            let mut ctrl = OcController::new(Arc::clone(&backend) as Arc<dyn OcBackend>);
+            ctrl.set_no_reset_on_exit(true);
+            ctrl.apply_pinned(&pin, &spec).unwrap();
+        }
+        assert_eq!(rollbacks.load(Ordering::SeqCst), 2);
     }
 }

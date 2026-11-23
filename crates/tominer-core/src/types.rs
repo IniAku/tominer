@@ -1,5 +1,6 @@
 //! Canonical domain types for devices, sensors, lifecycle state, and runtime snapshots.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -301,6 +302,40 @@ pub struct GpuRuntimeSnapshot {
     pub active_lane: Option<String>,
 }
 
+/// Alias matching telemetry/API design naming for per-GPU runtime snapshots.
+pub type GpuSnapshot = GpuRuntimeSnapshot;
+
+/// Active PearlHash/NoisyGEMM geometry reported per GPU in `/summary` telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveGeometrySnapshot {
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub tile_h: u32,
+    pub tile_w: u32,
+}
+
+/// Opt-in per-iteration GPU stage timing breakdown (`--iter-profile`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct IterProfileSnapshot {
+    pub samples: u64,
+    pub prep_ms: f64,
+    pub gemm_ms: f64,
+    pub d2h_ms: f64,
+    pub sync_wait_ms: f64,
+    pub blake3_hits: u64,
+}
+
+/// Extended per-GPU telemetry attached side-by-side to [`RigRuntimeSnapshot`] so existing
+/// [`GpuRuntimeSnapshot`] struct literals stay backwards-compatible across crates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpuExtendedTelemetry {
+    pub nonces_per_sec: f64,
+    pub geometry: Option<ActiveGeometrySnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iter_profile: Option<IterProfileSnapshot>,
+}
+
 /// Active pool snapshot serialized inside `GET /summary`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PoolRuntimeSnapshot {
@@ -341,6 +376,8 @@ pub struct RigRuntimeSnapshot {
     pub effort_pct: Option<f64>,
     pub stage: RuntimeStage,
     pub gpus: Vec<GpuRuntimeSnapshot>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gpu_telemetry: BTreeMap<u32, GpuExtendedTelemetry>,
 }
 
 impl RigRuntimeSnapshot {
@@ -374,7 +411,19 @@ impl RigRuntimeSnapshot {
             effort_pct: None,
             stage: RuntimeStage::Initializing,
             gpus,
+            gpu_telemetry: BTreeMap::new(),
         }
+    }
+
+    /// Attaches or updates extended per-GPU telemetry (`nonces_per_sec`, active geometry,
+    /// and optional `--iter-profile` stage timings) keyed by logical GPU id.
+    pub fn set_gpu_telemetry(&mut self, gpu_id: u32, telemetry: GpuExtendedTelemetry) {
+        self.gpu_telemetry.insert(gpu_id, telemetry);
+    }
+
+    /// Looks up extended telemetry recorded for `gpu_id`.
+    pub fn gpu_extended_telemetry(&self, gpu_id: u32) -> Option<&GpuExtendedTelemetry> {
+        self.gpu_telemetry.get(&gpu_id)
     }
 }
 
@@ -467,7 +516,21 @@ mod tests {
             quarantined_vram_mib: 0,
             active_lane: Some("rdna2_dot4_gfx1031".into()),
         };
-        let snap = RigRuntimeSnapshot::new("0.1.0", pool, vec![gpu]);
+        let mut snap = RigRuntimeSnapshot::new("0.1.0", pool, vec![gpu]);
+        snap.set_gpu_telemetry(
+            0,
+            GpuExtendedTelemetry {
+                nonces_per_sec: 15.5,
+                geometry: Some(ActiveGeometrySnapshot {
+                    m: 16_385,
+                    n: 65_536,
+                    k: 8_192,
+                    tile_h: 16,
+                    tile_w: 12,
+                }),
+                iter_profile: None,
+            },
+        );
         let json = serde_json::to_value(&snap).unwrap();
         assert_eq!(json["schema_version"], 1);
         assert_eq!(json["algo"], "pearl");
@@ -475,6 +538,8 @@ mod tests {
         assert_eq!(json["gpus"][0]["pci_bus_id"], "0000:09:00.0");
         assert_eq!(json["gpus"][0]["temperature_c"], serde_json::Value::Null);
         assert_eq!(json["gpus"][0]["status"], "mining");
+        assert_eq!(json["gpu_telemetry"]["0"]["nonces_per_sec"], 15.5);
+        assert_eq!(json["gpu_telemetry"]["0"]["geometry"]["tile_w"], 12);
     }
 
     #[test]

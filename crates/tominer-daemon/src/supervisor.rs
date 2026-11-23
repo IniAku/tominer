@@ -258,6 +258,29 @@ pub fn run_reboot_hook_if_configured(cfg: &ResolvedConfig, reason: &str, failed_
     }
 }
 
+/// Executes `--watchdog-script` with a bounded timeout AFTER OC rollback when the GPU
+/// freeze/hang watchdog triggers (`exit 74`).
+pub fn run_watchdog_hook_if_configured(
+    cfg: &ResolvedConfig,
+    frozen_pci: &str,
+    elapsed_secs: u64,
+) {
+    let Some(ref script) = cfg.watchdog_script else {
+        return;
+    };
+    let state_dir_str = cfg.state_dir.to_string_lossy().into_owned();
+    let elapsed_str = elapsed_secs.to_string();
+    let envs = [
+        ("TOMINER_HOOK", "watchdog"),
+        ("TOMINER_FROZEN_PCI", frozen_pci),
+        ("TOMINER_ELAPSED_SECS", elapsed_str.as_str()),
+        ("TOMINER_STATE_DIR", state_dir_str.as_str()),
+    ];
+    if let Err(err) = run_hook_script(script, &envs, Duration::from_secs(60)) {
+        eprintln!("warn: watchdog script '{}' failed: {err}", script.display());
+    }
+}
+
 /// Parameters required to spawn one supervised worker child process.
 #[derive(Debug, Clone)]
 pub struct WorkerSpawnSpec {
@@ -903,6 +926,9 @@ pub fn run_shared_supervisor(
                 let freeze_pci = read_freeze_report_pci(&freeze_report_path)
                     .or(last_ipc_freeze_pci)
                     .unwrap_or_else(|| "shared".to_string());
+
+                // Worker has already executed OC rollback prior to exiting 74; invoke watchdog hook.
+                run_watchdog_hook_if_configured(&cfg, &freeze_pci, elapsed_secs);
 
                 if elapsed_secs >= effective_clean_run_secs() {
                     device_faults.clear();

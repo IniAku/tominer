@@ -79,10 +79,13 @@ pub struct CudaApi {
     pub cu_mem_host_get_device_pointer: FnCuMemHostGetDevicePointer,
     pub cu_mem_host_unregister: Option<FnCuMemHostUnregister>,
 
-    // Modules & Direct Kernel Launch
+    // Modules, Function Attributes, TMA & Direct Kernel Launch
     pub cu_module_load_data_ex: FnCuModuleLoadDataEx,
     pub cu_module_unload: FnCuModuleUnload,
     pub cu_module_get_function: FnCuModuleGetFunction,
+    pub cu_func_get_attribute: Option<FnCuFuncGetAttribute>,
+    pub cu_func_set_attribute: Option<FnCuFuncSetAttribute>,
+    pub cu_tensor_map_encode_tiled: Option<FnCuTensorMapEncodeTiled>,
     pub cu_launch_kernel: FnCuLaunchKernel,
 
     // Priority Streams, L2 Policy & Events
@@ -107,6 +110,7 @@ pub struct CudaApi {
     pub cu_stream_begin_capture_to_graph: Option<FnCuStreamBeginCaptureToGraph>,
     pub cu_stream_end_capture: Option<FnCuStreamEndCapture>,
     pub cu_graph_instantiate_with_flags: Option<FnCuGraphInstantiateWithFlags>,
+    pub cu_graph_upload: Option<FnCuGraphUpload>,
     pub cu_graph_launch: Option<FnCuGraphLaunch>,
     pub cu_graph_exec_destroy: Option<FnCuGraphExecDestroy>,
     pub cu_graph_destroy: Option<FnCuGraphDestroy>,
@@ -173,6 +177,16 @@ impl CudaApi {
             && self.cu_graph_launch.is_some()
             && self.cu_graph_exec_destroy.is_some()
             && self.cu_graph_destroy.is_some()
+    }
+
+    /// Returns `true` when the loaded driver exposes `cuGraphUpload`.
+    pub fn has_graph_upload_api(&self) -> bool {
+        self.cu_graph_upload.is_some()
+    }
+
+    /// Returns `true` when the loaded driver exposes Hopper/Blackwell TMA `cuTensorMapEncodeTiled`.
+    pub fn has_tma_api(&self) -> bool {
+        self.cu_tensor_map_encode_tiled.is_some()
     }
 
     /// Resolves a versioned CUDA Driver API entry point via `cuGetProcAddress_v2` /
@@ -345,6 +359,12 @@ impl CudaApi {
             cu_module_load_data_ex: load_sym!("cuModuleLoadDataEx", FnCuModuleLoadDataEx),
             cu_module_unload: load_sym!("cuModuleUnload", FnCuModuleUnload),
             cu_module_get_function: load_sym!("cuModuleGetFunction", FnCuModuleGetFunction),
+            cu_func_get_attribute: load_opt_sym!("cuFuncGetAttribute", FnCuFuncGetAttribute),
+            cu_func_set_attribute: load_opt_sym!("cuFuncSetAttribute", FnCuFuncSetAttribute),
+            cu_tensor_map_encode_tiled: load_opt_sym!(
+                "cuTensorMapEncodeTiled",
+                FnCuTensorMapEncodeTiled
+            ),
             cu_launch_kernel: load_sym!("cuLaunchKernel", FnCuLaunchKernel),
 
             cu_ctx_get_stream_priority_range: load_sym!(
@@ -402,6 +422,7 @@ impl CudaApi {
                 "cuGraphInstantiateWithFlags",
                 FnCuGraphInstantiateWithFlags
             ),
+            cu_graph_upload: load_opt_sym!("cuGraphUpload", FnCuGraphUpload),
             cu_graph_launch: load_opt_sym!("cuGraphLaunch", FnCuGraphLaunch),
             cu_graph_exec_destroy: load_opt_sym!("cuGraphExecDestroy", FnCuGraphExecDestroy),
             cu_graph_destroy: load_opt_sym!("cuGraphDestroy", FnCuGraphDestroy),

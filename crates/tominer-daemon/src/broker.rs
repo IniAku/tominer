@@ -27,7 +27,8 @@ use tominer_api::{
 use tominer_core::config::{DeviceFilter, ResolvedConfig};
 use tominer_core::exit_codes::{
     classify_wait_status, ExitClassification, DRAIN_ALL_RETIRED_SECS, DRAIN_GPU_FAULT_SECS,
-    EXIT_ALL_GPUS_RETIRED, EXIT_CLI_ERROR, EXIT_ERROR, EXIT_OK,
+    EXIT_ALL_GPUS_RETIRED, EXIT_CLI_ERROR, EXIT_CONFIG_RELOAD, EXIT_ERROR, EXIT_FREEZE_WATCHDOG,
+    EXIT_OK,
 };
 use tominer_core::ipc::{
     decode_frame_header, decode_frame_payload, encode_frame, IpcEnvelope, IpcError,
@@ -51,6 +52,7 @@ use tominer_stratum::{
 use tracing::{debug, error, info, warn};
 
 use crate::cli::{DaemonRuntimeOpts, RunArgs};
+use crate::gpu_runtime::{gpu_selected_by_config, select_rig_reported_hs};
 use crate::hotkeys;
 use crate::hwmon_wiring;
 #[path = "ipc_transport.rs"]
@@ -60,10 +62,11 @@ use crate::supervisor::{
     effective_clean_run_secs, effective_max_reconfigs_per_hour, effective_stale_log_secs,
     install_signal_handlers, next_ipc_seq, now_unix_ms, now_unix_secs, prune_reconfig_window,
     purge_stale_reports, read_fault_report_pci, read_freeze_report_pci,
-    run_reboot_hook_if_configured, run_startup_hook_if_configured, shutdown_requested,
-    spawn_worker_process, WorkerSpawnSpec, SHUTDOWN_GRACE_SECS,
+    run_reboot_hook_if_configured, run_startup_hook_if_configured, run_watchdog_hook_if_configured,
+    shutdown_requested, spawn_worker_process, WorkerSpawnSpec, SHUTDOWN_GRACE_SECS,
 };
 use crate::tips;
+use crate::worker::build_mining_stats_payload;
 
 struct ManagedSlot {
     slot_idx: usize,
@@ -170,31 +173,57 @@ fn resolve_target_devices(cfg: &ResolvedConfig) -> Vec<(String, Option<DeviceDes
         }
     }
 
-    match &cfg.devices {
-        DeviceFilter::All => discovered
-            .into_iter()
-            .map(|d| (d.pci_bus_id.as_str().to_string(), Some(d)))
-            .collect(),
-        DeviceFilter::Indices(indices) => discovered
-            .into_iter()
-            .filter(|d| indices.contains(&d.id))
-            .map(|d| (d.pci_bus_id.as_str().to_string(), Some(d)))
-            .collect(),
-        DeviceFilter::PciIds(pcis) => {
-            let matched: Vec<(String, Option<DeviceDescriptor>)> = discovered
-                .into_iter()
-                .filter(|d| pcis.contains(&d.pci_bus_id))
-                .map(|d| (d.pci_bus_id.as_str().to_string(), Some(d)))
-                .collect();
-            if matched.is_empty() {
-                pcis.iter()
-                    .map(|p| (p.as_str().to_string(), None))
-                    .collect()
-            } else {
-                matched
-            }
-        }
+    resolve_target_devices_from_discovered(cfg, discovered)
+}
+
+fn resolve_target_devices_from_discovered(
+    cfg: &ResolvedConfig,
+    discovered: Vec<DeviceDescriptor>,
+) -> Vec<(String, Option<DeviceDescriptor>)> {
+    let matched: Vec<(String, Option<DeviceDescriptor>)> = discovered
+        .into_iter()
+        .filter(|d| gpu_selected_by_config(cfg, d.id, &d.pci_bus_id))
+        .map(|d| (d.pci_bus_id.as_str().to_string(), Some(d)))
+        .collect();
+    if !matched.is_empty() {
+        return matched;
     }
+
+    // Fallback when explicit PCI bus IDs were requested on a host where discovery returned none.
+    if let Some(ref allowlist) = cfg.devices_pci {
+        return match &cfg.devices {
+            DeviceFilter::PciIds(pcis) => pcis
+                .iter()
+                .filter(|p| {
+                    allowlist.iter().any(|raw| {
+                        PciBusId::parse(raw)
+                            .map(|parsed| parsed == **p)
+                            .unwrap_or_else(|_| raw.eq_ignore_ascii_case(p.as_str()))
+                    })
+                })
+                .map(|p| (p.as_str().to_string(), None))
+                .collect(),
+            DeviceFilter::All => allowlist
+                .iter()
+                .map(|raw| {
+                    let norm = PciBusId::parse(raw)
+                        .map(|p| p.as_str().to_string())
+                        .unwrap_or_else(|_| raw.clone());
+                    (norm, None)
+                })
+                .collect(),
+            DeviceFilter::Indices(_) => Vec::new(),
+        };
+    }
+
+    if let DeviceFilter::PciIds(pcis) = &cfg.devices {
+        return pcis
+            .iter()
+            .map(|p| (p.as_str().to_string(), None))
+            .collect();
+    }
+
+    Vec::new()
 }
 
 /// Runs the `--isolate-gpus` multi-worker supervisor broker loop.
@@ -560,9 +589,11 @@ async fn run_isolated_broker_async(
             .map(|j| j.params)
             .unwrap_or_else(PearlMiningParams::default_arch);
         let mut pending_challenges: HashMap<u64, PendingChallenge> = HashMap::new();
-        let mut share_attribution = crate::worker::ShareAttributionState::new(Some(Arc::new(
-            std::sync::Mutex::new(std::collections::VecDeque::new()),
-        )));
+        let mut share_attribution =
+            crate::worker::ShareAttributionState::from_pool_handle(&pool_handle);
+        if cfg.report_stats {
+            pool_handle.set_stats_payload(build_mining_stats_payload(&snapshot.load()));
+        }
         let mut tick = tokio::time::interval(Duration::from_millis(20));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut sensor_tick = tokio::time::interval(SAMPLER_POLL_INTERVAL);
@@ -597,7 +628,6 @@ async fn run_isolated_broker_async(
                         &last_params,
                         session_salt,
                         &mut pending_challenges,
-                        &share_attribution,
                     );
                 }
 
@@ -673,6 +703,9 @@ async fn run_isolated_broker_async(
                         let sensor_snap = sampler.snapshot();
                         hwmon_wiring::sync_sensors_into_snapshot(&snapshot, &sensor_snap);
                     }
+                    if cfg.report_stats {
+                        pool_handle.set_stats_payload(build_mining_stats_payload(&snapshot.load()));
+                    }
                 }
 
                 _ = safety_tick.tick() => {
@@ -692,6 +725,9 @@ async fn run_isolated_broker_async(
                         outcome.emergency_shutdown.clone()
                     };
                     sync_pause_masks(&mut slots, &pause_table, &pool_handle);
+                    if cfg.report_stats {
+                        pool_handle.set_stats_payload(build_mining_stats_payload(&snapshot.load()));
+                    }
                     if let Some(trig) = emergency {
                         error!(
                             gpu_id = trig.gpu_id,
@@ -700,6 +736,9 @@ async fn run_isolated_broker_async(
                             threshold_c = trig.threshold_c,
                             "emergency thermal shutdown triggered in broker"
                         );
+                        if let Some(ref mut oc) = oc_manager {
+                            oc.rollback_all();
+                        }
                         exit_code_override = Some(EXIT_OK);
                         break 'broker_epoch;
                     }
@@ -770,7 +809,6 @@ async fn run_isolated_broker_async(
                             &last_params,
                             session_salt,
                             &mut pending_challenges,
-                            &share_attribution,
                         )
                         .await;
 
@@ -897,6 +935,10 @@ async fn run_isolated_broker_async(
                                 }
                             }
                             ExitClassification::FreezeWatchdog => {
+                                // Execute OC rollback FIRST before invoking any external watchdog script.
+                                if let Some(ref mut oc) = oc_manager {
+                                    oc.rollback_for_exit(EXIT_FREEZE_WATCHDOG);
+                                }
                                 let _ = purge_stale_reports(
                                     &cfg.state_dir,
                                     effective_stale_log_secs(),
@@ -904,6 +946,7 @@ async fn run_isolated_broker_async(
                                 let failed_pci = read_freeze_report_pci(&freeze_path)
                                     .or_else(|| slot.last_ipc_freeze_pci.take())
                                     .unwrap_or_else(|| slot.pci.clone());
+                                run_watchdog_hook_if_configured(&cfg, &failed_pci, elapsed_secs);
 
                                 if elapsed_secs >= effective_clean_run_secs() {
                                     slot.fault_count = 0;
@@ -984,7 +1027,12 @@ async fn run_isolated_broker_async(
             guard.stop();
         }
         if let Some(ref mut oc) = oc_manager {
-            oc.rollback_all();
+            let teardown_code = if reload_requested {
+                EXIT_CONFIG_RELOAD
+            } else {
+                exit_code_override.unwrap_or(EXIT_OK)
+            };
+            oc.rollback_for_exit(teardown_code);
         }
         if let Some(ref mut sampler) = sensor_sampler {
             sampler.stop();
@@ -1075,7 +1123,6 @@ fn handle_ipc_event(
     last_params: &PearlMiningParams,
     session_salt: u8,
     pending_challenges: &mut HashMap<u64, PendingChallenge>,
-    share_attribution: &crate::worker::ShareAttributionState,
 ) {
     match ev {
         BrokerIpcEvent::Eof {
@@ -1253,12 +1300,16 @@ fn handle_ipc_event(
                         Ok(plain_proof) => {
                             let parsed_pci = PciBusId::parse(&pci_bus_id)
                                 .unwrap_or_else(|_| slot.pci_bus_id.clone());
+                            // B3: Stamp rig-wide aggregate hashrate onto outbound shares
+                            // (falling back to single-GPU hashrate only if rig total is 0).
+                            let effective_hs =
+                                select_rig_reported_hs(snapshot.load().hashrate, reported_hs);
                             let share = VerifiedShare {
-                                pci_bus_id: parsed_pci.clone(),
+                                pci_bus_id: parsed_pci,
                                 job_id,
                                 job_generation,
                                 plain_proof,
-                                reported_hs,
+                                reported_hs: effective_hs,
                             };
                             if let Err(err) = pool_handle.submit_share(share) {
                                 warn!(
@@ -1266,8 +1317,6 @@ fn handle_ipc_event(
                                     error = %err,
                                     "failed to submit verified worker share to PoolManager"
                                 );
-                            } else {
-                                share_attribution.record_submitted(parsed_pci);
                             }
                         }
                         Err(err) => {
@@ -1389,7 +1438,6 @@ async fn drain_slot_ipc_before_reap(
     last_params: &PearlMiningParams,
     session_salt: u8,
     pending_challenges: &mut HashMap<u64, PendingChallenge>,
-    share_attribution: &crate::worker::ShareAttributionState,
 ) {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(25);
     while slots
@@ -1407,7 +1455,6 @@ async fn drain_slot_ipc_before_reap(
                 last_params,
                 session_salt,
                 pending_challenges,
-                share_attribution,
             ),
             _ => break,
         }
@@ -1944,4 +1991,60 @@ where
     writer.write_all(&frame).await?;
     writer.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tominer_core::config::{resolve_config_with_ext, CliOverrides, EnvConfig, ExtendedCliOverrides};
+
+    fn make_desc(id: u32, pci: &str) -> DeviceDescriptor {
+        DeviceDescriptor {
+            id,
+            vendor: DeviceVendor::Amd,
+            name: format!("GPU {id}"),
+            pci_bus_id: PciBusId::parse(pci).expect("valid pci"),
+            uuid: String::new(),
+            vram_mib: 12_288,
+            arch_target: "gfx1031".to_string(),
+            compute_units: 40,
+            backend: tominer_core::types::ComputeBackendKind::Hip,
+            telemetry_available: true,
+        }
+    }
+
+    #[test]
+    fn broker_resolve_target_devices_honors_devices_pci_allowlist() {
+        let cli = CliOverrides {
+            urls: Some(vec!["stratum+tcp://127.0.0.1:3333".to_string()]),
+            user: Some("prl1qtest".to_string()),
+            ..Default::default()
+        };
+        let ext = ExtendedCliOverrides {
+            devices_pci: Some(vec!["0000:09:00.0".to_string()]),
+            ..Default::default()
+        };
+        let cfg = resolve_config_with_ext(&cli, Some(&ext), None, None, &EnvConfig::default())
+            .expect("valid config");
+        let discovered = vec![
+            make_desc(0, "0000:01:00.0"),
+            make_desc(1, "0000:09:00.0"),
+        ];
+        let resolved = resolve_target_devices_from_discovered(&cfg, discovered);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].0, "0000:09:00.0");
+        assert!(resolved[0].1.is_some());
+
+        // Fallback when discovery is empty but --devices-pci was explicitly requested:
+        let fallback = resolve_target_devices_from_discovered(&cfg, Vec::new());
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].0, "0000:09:00.0");
+        assert!(fallback[0].1.is_none());
+    }
+
+    #[test]
+    fn b3_broker_select_rig_reported_hs_prefers_aggregate_total() {
+        assert_eq!(select_rig_reported_hs(185e12, 62e12), 185e12);
+        assert_eq!(select_rig_reported_hs(0.0, 62e12), 62e12);
+    }
 }

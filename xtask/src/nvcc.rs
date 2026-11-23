@@ -139,6 +139,16 @@ const JOBPREP_SYMBOLS: &[&str] = &[
     "prl_jobprep_zero_leaf_cvs",
 ];
 
+const COMPACT128_SYMBOLS: &[&str] = &[
+    "prl_compact_basis_b",
+    "prl_compact_pairs_b",
+    "prl_compact_schedule_b",
+    "prl_compact_basis_a",
+    "prl_compact_pairs_a",
+    "prl_compact_schedule_joint",
+    "prl_compact_gemm_jackpot",
+];
+
 fn min_driver_for_arch(arch: &str) -> &'static str {
     match arch {
         "sm_100a" | "sm_103a" | "sm_120" => "570.00",
@@ -181,7 +191,7 @@ pub fn build_cuda_matrix(custom_targets: Option<&[String]>) -> Vec<CudaArtifactS
             profile: "standard",
             format: CudaOutputFormat::CubinElf,
             extra_defines: &["-DPRL_LANE_TURING_BASE=1"],
-            symbols: &["prl_gemm_sm75_tile"],
+            symbols: &["prl_gemm_sm75_compact_tile", "prl_gemm_sm75_tile"],
         },
         GemmMatrixRow {
             artifact_id: "nvidia-sm75-gemm-azv3-v1",
@@ -190,7 +200,7 @@ pub fn build_cuda_matrix(custom_targets: Option<&[String]>) -> Vec<CudaArtifactS
             profile: "mem405",
             format: CudaOutputFormat::CubinElf,
             extra_defines: &["-DPRL_LANE_AZV3=1", "-DPRL_H2W64=1"],
-            symbols: &["prl_gemm_sm75_tile"],
+            symbols: &["prl_gemm_sm75_compact_tile", "prl_gemm_sm75_tile"],
         },
         GemmMatrixRow {
             artifact_id: "nvidia-sm80-gemm-stock-v1",
@@ -244,7 +254,7 @@ pub fn build_cuda_matrix(custom_targets: Option<&[String]>) -> Vec<CudaArtifactS
             profile: "standard",
             format: CudaOutputFormat::CubinElf,
             extra_defines: &[],
-            symbols: &["prl_gemm_sm90_tile"],
+            symbols: &["prl_gemm_sm90_tile", "prl_gemm_sm90_tma_tile"],
         },
         GemmMatrixRow {
             artifact_id: "nvidia-sm100a-gemm-stock-v1",
@@ -253,7 +263,7 @@ pub fn build_cuda_matrix(custom_targets: Option<&[String]>) -> Vec<CudaArtifactS
             profile: "standard",
             format: CudaOutputFormat::CubinElf,
             extra_defines: &[],
-            symbols: &["prl_gemm_sm100_tile"],
+            symbols: &["prl_gemm_sm100_tile", "prl_gemm_sm100_tma_tile"],
         },
         GemmMatrixRow {
             artifact_id: "nvidia-sm103a-gemm-stock-v1",
@@ -262,7 +272,7 @@ pub fn build_cuda_matrix(custom_targets: Option<&[String]>) -> Vec<CudaArtifactS
             profile: "standard",
             format: CudaOutputFormat::CubinElf,
             extra_defines: &[],
-            symbols: &["prl_gemm_sm100_tile"],
+            symbols: &["prl_gemm_sm100_tile", "prl_gemm_sm100_tma_tile"],
         },
         GemmMatrixRow {
             artifact_id: "nvidia-sm120-gemm-stock-v1",
@@ -317,6 +327,43 @@ pub fn build_cuda_matrix(custom_targets: Option<&[String]>) -> Vec<CudaArtifactS
             format: CudaOutputFormat::PtxText,
             extra_defines: &[],
             symbols: &["prl_gemm_ptx_tile"],
+        },
+        // P0-1 Rank-128 Basis-Resident `compact128` 6-Kernel Suite (`sm_86`, `sm_89`, `sm_120`, `compute_80` PTX)
+        GemmMatrixRow {
+            artifact_id: "cuda-sm86-compact128-v1",
+            source_file: "compact128/compact128_kernels.cu",
+            arch: "sm_86",
+            profile: "compact128",
+            format: CudaOutputFormat::CubinElf,
+            extra_defines: &[],
+            symbols: COMPACT128_SYMBOLS,
+        },
+        GemmMatrixRow {
+            artifact_id: "cuda-sm89-compact128-v1",
+            source_file: "compact128/compact128_kernels.cu",
+            arch: "sm_89",
+            profile: "compact128",
+            format: CudaOutputFormat::CubinElf,
+            extra_defines: &[],
+            symbols: COMPACT128_SYMBOLS,
+        },
+        GemmMatrixRow {
+            artifact_id: "cuda-sm120-compact128-v1",
+            source_file: "compact128/compact128_kernels.cu",
+            arch: "sm_120",
+            profile: "compact128",
+            format: CudaOutputFormat::CubinElf,
+            extra_defines: &[],
+            symbols: COMPACT128_SYMBOLS,
+        },
+        GemmMatrixRow {
+            artifact_id: "cuda-ptx-compute80-compact128-v1",
+            source_file: "compact128/compact128_kernels.cu",
+            arch: "compute_80",
+            profile: "compact128",
+            format: CudaOutputFormat::PtxText,
+            extra_defines: &[],
+            symbols: COMPACT128_SYMBOLS,
         },
     ];
 
@@ -828,13 +875,14 @@ mod tests {
     #[test]
     fn cuda_matrix_matches_hal_router_artifact_ids_and_sources_exist() {
         let matrix = build_cuda_matrix(None);
-        // 16 GEMM + 10 jobprep + (7 * 3) support = 47 entries
-        assert_eq!(matrix.len(), 47);
+        // 20 GEMM (16 standard/PTX + 4 compact128) + 10 jobprep + (7 * 3) support = 51 entries
+        assert_eq!(matrix.len(), 51);
 
         let ids: BTreeSet<&str> = matrix.iter().map(|s| s.artifact_id.as_str()).collect();
         assert_eq!(ids.len(), matrix.len(), "artifact IDs must be unique");
 
         // Every single NVIDIA NoisyGEMM artifact_id routed by `tominer-hal::router::route_nvidia`
+        // plus the 4 `compact128` P0-1 artifacts.
         let required_router_ids = [
             "nvidia-sm75-gemm-base-v1",
             "nvidia-sm75-gemm-azv3-v1",
@@ -852,6 +900,10 @@ mod tests {
             "nvidia-compute_80-gemm-ptx-v1",
             "nvidia-compute_89-gemm-ptx-v1",
             "nvidia-compute_90-gemm-ptx-v1",
+            "cuda-sm86-compact128-v1",
+            "cuda-sm89-compact128-v1",
+            "cuda-sm120-compact128-v1",
+            "cuda-ptx-compute80-compact128-v1",
             "nvidia-compute_75-jobprep-v1",
             "nvidia-compute_80-jobprep-v1",
             "nvidia-compute_75-challenge-v1",
@@ -875,6 +927,15 @@ mod tests {
         assert!(sm89.extra_defines.contains(&"-DPRL_MEM405=1"));
         assert!(sm89.extra_defines.contains(&"-DPRL_L2_PERSIST=1"));
 
+        // Verify compact128 exports all 7 rank-128 basis-resident kernel symbols
+        let compact_ptx = matrix
+            .iter()
+            .find(|s| s.artifact_id == "cuda-ptx-compute80-compact128-v1")
+            .unwrap();
+        for sym in COMPACT128_SYMBOLS {
+            assert!(compact_ptx.symbols.contains(sym));
+        }
+
         // Verify dry-run confirms every referenced .cu file exists under kernels/cuda/
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -892,7 +953,7 @@ mod tests {
         )
         .unwrap();
         assert!(report.dry_run);
-        assert_eq!(report.entry_count, 47);
+        assert_eq!(report.entry_count, 51);
     }
 
     #[test]

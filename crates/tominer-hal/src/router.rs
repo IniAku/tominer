@@ -6,6 +6,203 @@ use crate::bundle::{BundleEntry, BundleRole, VerifiedBundle};
 use crate::device::{GpuArch, GpuIdentity, LaneProfile, MemoryClockSnapshot, Vendor};
 use crate::error::HalError;
 
+/// Returns `true` when `pci_device_id` identifies a non-Tensor-Core NVIDIA Turing (`sm_75`) SKU
+/// (TU116 / TU117: GTX 16xx, MX450, Quadro T400/T500/T550/T600/T1000/T1200/T2000, CMP 30HX)
+/// that must route to the `dp4a` lane rather than Tensor Core `mma.sync.m8n8k16` (`P1-3`).
+pub const fn is_non_tensor_turing_pci_device(pci_device_id: u16) -> bool {
+    matches!(
+        pci_device_id,
+        // TU116: GTX 1660 Ti / 1660 / 1660 Super / 1650 Super / 1650 TU116 / CMP 30HX / Mobile
+        0x2182
+            | 0x2184
+            | 0x2187
+            | 0x2188
+            | 0x2189
+            | 0x2191
+            | 0x2192
+            | 0x21C4
+            | 0x21D1
+            // TU117: GTX 1650 / 1650 Ti / 1630 / MX450 / MX550 / Quadro T400-T2000
+            | 0x1F82
+            | 0x1F83
+            | 0x1F91
+            | 0x1F92
+            | 0x1F94
+            | 0x1F95
+            | 0x1F96
+            | 0x1F97
+            | 0x1F98
+            | 0x1F99
+            | 0x1F9C
+            | 0x1F9D
+            | 0x1F9F
+            | 0x1FA0
+            | 0x1FB0
+            | 0x1FB1
+            | 0x1FB2
+            | 0x1FB6
+            | 0x1FB7
+            | 0x1FB8
+            | 0x1FB9
+            | 0x1FBA
+            | 0x1FBB
+            | 0x1FBC
+            | 0x1FD9
+            | 0x1FDD
+            | 0x1FF0
+            | 0x1FF2
+            | 0x1FF9
+    )
+}
+
+/// High-level specialized kernel dispatch family preferred for a GPU architecture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpecializedDispatchKind {
+    /// Standard dense macro-tiled Tensor Core / WMMA / dot4 path.
+    DenseMacroTile,
+    /// NVIDIA `sm_86`/`sm_89`/`sm_120` rank-128 basis-resident `compact128` (`96 KiB` SMEM, strided `16x12`).
+    CudaCompact128,
+    /// NVIDIA Turing `sm_75` Tensor-Core compact lane (`60.75 KiB` SMEM, `384` threads).
+    CudaTuringCompact,
+    /// NVIDIA Turing `sm_75` non-Tensor-Core `dp4a` lane (GTX 16xx / MX450 / T500 / CMP 30HX).
+    CudaTuringDp4a,
+    /// NVIDIA Hopper (`sm_90a`) / Blackwell Datacenter (`sm_100a`/`sm_103a`) TMA lane (`2x64`).
+    CudaTma,
+    /// AMD RDNA2 (`gfx103x`) rank-128 basis-gather (`prl_gemm_rdna2_dot4_basis_slice`) lane.
+    HipRdna2BasisGather,
+    /// AMD RDNA4 (`gfx1200`/`gfx1201`) WMMA multi-variant (`Standard`/`Lean`/`Wave64`) lane.
+    HipRdna4Variants,
+}
+
+/// Architecture-derived routing hints for specialized compute lanes, preserving dense fallback
+/// whenever an optional specialized artifact is absent or geometry does not match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecializedLaneHint {
+    pub kind: SpecializedDispatchKind,
+    pub compact128_artifact_id: Option<String>,
+    pub compact128_fallback_id: Option<String>,
+    pub supports_rdna2_basis_gather: bool,
+    pub supports_rdna4_variants: bool,
+    pub prefers_tma: bool,
+    pub is_non_tensor_turing_dp4a: bool,
+}
+
+/// Returns specialized lane routing metadata for `identity` across NVIDIA and AMD generations.
+pub fn specialized_lane_hint(identity: &GpuIdentity) -> SpecializedLaneHint {
+    match identity.arch {
+        GpuArch::CudaSm(75) => {
+            if is_non_tensor_turing_pci_device(identity.pci_vendor_device.1) {
+                SpecializedLaneHint {
+                    kind: SpecializedDispatchKind::CudaTuringDp4a,
+                    compact128_artifact_id: None,
+                    compact128_fallback_id: None,
+                    supports_rdna2_basis_gather: false,
+                    supports_rdna4_variants: false,
+                    prefers_tma: false,
+                    is_non_tensor_turing_dp4a: true,
+                }
+            } else {
+                SpecializedLaneHint {
+                    kind: SpecializedDispatchKind::CudaTuringCompact,
+                    compact128_artifact_id: None,
+                    compact128_fallback_id: None,
+                    supports_rdna2_basis_gather: false,
+                    supports_rdna4_variants: false,
+                    prefers_tma: false,
+                    is_non_tensor_turing_dp4a: false,
+                }
+            }
+        }
+        GpuArch::CudaSm(sm @ (86 | 89 | 120)) => SpecializedLaneHint {
+            kind: SpecializedDispatchKind::CudaCompact128,
+            compact128_artifact_id: Some(format!("cuda-sm{sm}-compact128-v1")),
+            compact128_fallback_id: Some("cuda-ptx-compute80-compact128-v1".into()),
+            supports_rdna2_basis_gather: false,
+            supports_rdna4_variants: false,
+            prefers_tma: false,
+            is_non_tensor_turing_dp4a: false,
+        },
+        GpuArch::CudaSm(90 | 100 | 103) => SpecializedLaneHint {
+            kind: SpecializedDispatchKind::CudaTma,
+            compact128_artifact_id: None,
+            compact128_fallback_id: Some("cuda-ptx-compute80-compact128-v1".into()),
+            supports_rdna2_basis_gather: false,
+            supports_rdna4_variants: false,
+            prefers_tma: true,
+            is_non_tensor_turing_dp4a: false,
+        },
+        GpuArch::CudaSm(sm) if sm >= 80 => SpecializedLaneHint {
+            kind: SpecializedDispatchKind::DenseMacroTile,
+            compact128_artifact_id: None,
+            compact128_fallback_id: Some("cuda-ptx-compute80-compact128-v1".into()),
+            supports_rdna2_basis_gather: false,
+            supports_rdna4_variants: false,
+            prefers_tma: false,
+            is_non_tensor_turing_dp4a: false,
+        },
+        GpuArch::AmdGfx {
+            major: 10,
+            minor: 3,
+            stepping,
+        } if stepping <= 6 => SpecializedLaneHint {
+            kind: SpecializedDispatchKind::HipRdna2BasisGather,
+            compact128_artifact_id: None,
+            compact128_fallback_id: None,
+            supports_rdna2_basis_gather: true,
+            supports_rdna4_variants: false,
+            prefers_tma: false,
+            is_non_tensor_turing_dp4a: false,
+        },
+        GpuArch::AmdGfx {
+            major: 12,
+            minor: 0,
+            stepping,
+        } if stepping <= 1 => SpecializedLaneHint {
+            kind: SpecializedDispatchKind::HipRdna4Variants,
+            compact128_artifact_id: None,
+            compact128_fallback_id: None,
+            supports_rdna2_basis_gather: false,
+            supports_rdna4_variants: true,
+            prefers_tma: false,
+            is_non_tensor_turing_dp4a: false,
+        },
+        _ => SpecializedLaneHint {
+            kind: SpecializedDispatchKind::DenseMacroTile,
+            compact128_artifact_id: None,
+            compact128_fallback_id: None,
+            supports_rdna2_basis_gather: false,
+            supports_rdna4_variants: false,
+            prefers_tma: false,
+            is_non_tensor_turing_dp4a: false,
+        },
+    }
+}
+
+/// Resolves an optional `compact128` CUDA entry (`cuda-sm{86,89,120}-compact128-v1` or
+/// `cuda-ptx-compute80-compact128-v1`) from `bundle` for `identity`.
+/// Returns `(entry, payload_bytes, used_ptx_fallback)`.
+pub fn resolve_compact128_entry<'a>(
+    bundle: &'a VerifiedBundle,
+    identity: &GpuIdentity,
+) -> Option<(&'a BundleEntry, &'a [u8], bool)> {
+    let hint = specialized_lane_hint(identity);
+    if let Some(ref exact_id) = hint.compact128_artifact_id {
+        if let Some((entry, _)) = bundle.find_by_id(exact_id) {
+            if let Ok(payload) = bundle.payload_for(entry) {
+                return Some((entry, payload, false));
+            }
+        }
+    }
+    if let Some(ref fb_id) = hint.compact128_fallback_id {
+        if let Some((entry, _)) = bundle.find_by_id(fb_id) {
+            if let Ok(payload) = bundle.payload_for(entry) {
+                return Some((entry, payload, true));
+            }
+        }
+    }
+    None
+}
+
 /// Routing decision produced by `select_gemm_route`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaneRoute {
@@ -45,7 +242,18 @@ pub fn select_gemm_route(
     };
 
     match identity.arch {
-        GpuArch::CudaSm(sm) => route_nvidia(sm, low_memclock, override_profile),
+        GpuArch::CudaSm(sm) => {
+            // P1-3: Non-Tensor-Core Turing SKUs (TU116/TU117: GTX 16xx / MX450 / T500 / CMP 30HX)
+            // physically lack INT8 Tensor Cores and must route directly to the `dp4a` lane.
+            let effective_override = if sm == 75
+                && is_non_tensor_turing_pci_device(identity.pci_vendor_device.1)
+            {
+                Some(LaneProfile::VerifiedPtxFallback)
+            } else {
+                override_profile
+            };
+            route_nvidia(sm, low_memclock, effective_override)
+        }
         GpuArch::AmdGfx {
             major,
             minor,
@@ -542,5 +750,75 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rdna4.artifact_id, "amd-gfx1201-gemm-wmma-v1");
+    }
+
+    #[test]
+    fn non_tensor_turing_routes_directly_to_dp4a_and_specialized_hints_match() {
+        let stock = MemoryClockSnapshot::default();
+        // GTX 1660 Super (TU116 0x21C4) -> direct dp4a lane
+        let mut gtx1660s = mock_identity(Vendor::Nvidia, GpuArch::CudaSm(75));
+        gtx1660s.pci_vendor_device = (0x10de, 0x21C4);
+        let r_dp4a = select_gemm_route(&gtx1660s, stock, None).unwrap();
+        assert_eq!(r_dp4a.artifact_id, "nvidia-compute_75-gemm-ptx-v1");
+        assert_eq!(r_dp4a.profile, LaneProfile::VerifiedPtxFallback);
+        assert!(r_dp4a.requires_extended_selftest);
+        let h_dp4a = specialized_lane_hint(&gtx1660s);
+        assert_eq!(h_dp4a.kind, SpecializedDispatchKind::CudaTuringDp4a);
+        assert!(h_dp4a.is_non_tensor_turing_dp4a);
+
+        // RTX 2060 (TU106 0x1F08) -> Tensor Core Turing compact lane
+        let mut rtx2060 = mock_identity(Vendor::Nvidia, GpuArch::CudaSm(75));
+        rtx2060.pci_vendor_device = (0x10de, 0x1F08);
+        let r_tc = select_gemm_route(&rtx2060, stock, None).unwrap();
+        assert_eq!(r_tc.artifact_id, "nvidia-sm75-gemm-base-v1");
+        assert_eq!(
+            specialized_lane_hint(&rtx2060).kind,
+            SpecializedDispatchKind::CudaTuringCompact
+        );
+
+        // sm_86 / sm_89 / sm_120 -> compact128 hints
+        for (sm, expected_id) in [
+            (86u16, "cuda-sm86-compact128-v1"),
+            (89u16, "cuda-sm89-compact128-v1"),
+            (120u16, "cuda-sm120-compact128-v1"),
+        ] {
+            let h = specialized_lane_hint(&mock_identity(Vendor::Nvidia, GpuArch::CudaSm(sm)));
+            assert_eq!(h.kind, SpecializedDispatchKind::CudaCompact128);
+            assert_eq!(h.compact128_artifact_id.as_deref(), Some(expected_id));
+            assert_eq!(
+                h.compact128_fallback_id.as_deref(),
+                Some("cuda-ptx-compute80-compact128-v1")
+            );
+        }
+
+        // sm_90 / sm_100 / sm_103 -> TMA hints
+        for sm in [90u16, 100u16, 103u16] {
+            let h = specialized_lane_hint(&mock_identity(Vendor::Nvidia, GpuArch::CudaSm(sm)));
+            assert_eq!(h.kind, SpecializedDispatchKind::CudaTma);
+            assert!(h.prefers_tma);
+        }
+
+        // AMD RDNA2 basis-gather & RDNA4 variants
+        let h_rdna2 = specialized_lane_hint(&mock_identity(
+            Vendor::Amd,
+            GpuArch::AmdGfx {
+                major: 10,
+                minor: 3,
+                stepping: 1,
+            },
+        ));
+        assert_eq!(h_rdna2.kind, SpecializedDispatchKind::HipRdna2BasisGather);
+        assert!(h_rdna2.supports_rdna2_basis_gather);
+
+        let h_rdna4 = specialized_lane_hint(&mock_identity(
+            Vendor::Amd,
+            GpuArch::AmdGfx {
+                major: 12,
+                minor: 0,
+                stepping: 0,
+            },
+        ));
+        assert_eq!(h_rdna4.kind, SpecializedDispatchKind::HipRdna4Variants);
+        assert!(h_rdna4.supports_rdna4_variants);
     }
 }

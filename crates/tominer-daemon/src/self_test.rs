@@ -18,12 +18,14 @@ use tominer_pearl::{
 };
 
 use crate::cli::SelfTestArgs;
+use crate::gpu_pipeline::{qualify_specialized_lanes, resolve_job_dispatch};
 use crate::gpu_runtime::discover_compute_targets;
 
 #[derive(Debug, Serialize)]
 struct SelfTestGpuReport {
     index: u32,
     vendor: String,
+    driver_version: String,
     name: String,
     pci_bus_id: String,
     uuid: String,
@@ -37,11 +39,18 @@ struct SelfTestGpuReport {
     artifact_id: String,
     gemm_symbol: String,
     profile: String,
+    compact128_artifact_id: Option<String>,
+    supports_basis_gather: bool,
+    smem_carveout_pct: Option<u32>,
+    auto_geometry: Option<String>,
     requires_extended_selftest: bool,
     l2_persist_tested_bytes: Option<usize>,
     merkle_leaves_verified: usize,
     dual_hits_found: usize,
     geometries_verified: usize,
+    dense_8x16_verified_hits: usize,
+    rdna2_basis_verified_hits: usize,
+    compact128_verified_hits: usize,
     cancel_probe_ms: Option<u64>,
     selftest_ms: u64,
     vram_check_mib: u64,
@@ -169,10 +178,15 @@ pub fn run_self_test(args: &SelfTestArgs) -> i32 {
                 rep.status
             );
             println!(
-                "  lane: {} symbol={} profile={} extended={}",
+                "  lane: {} symbol={} profile={} driver={} carveout={:?}% compact128={:?} basis_gather={} auto_geom={:?} extended={}",
                 rep.artifact_id,
                 rep.gemm_symbol,
                 rep.profile,
+                rep.driver_version,
+                rep.smem_carveout_pct,
+                rep.compact128_artifact_id,
+                rep.supports_basis_gather,
+                rep.auto_geometry,
                 rep.requires_extended_selftest
             );
             if let Some(ref s) = rep.sensors {
@@ -189,10 +203,13 @@ pub fn run_self_test(args: &SelfTestArgs) -> i32 {
                 println!("  sensors: unavailable (null)");
             }
             println!(
-                "  selftest: leaves={} dual_hits={} geometries={} cancel_probe_ms={:?} l2_persist_bytes={:?} ({} ms)",
+                "  selftest: leaves={} dual_hits={} geometries={} dense_8x16_hits={} basis_hits={} compact128_hits={} cancel_probe_ms={:?} l2_persist_bytes={:?} ({} ms)",
                 rep.merkle_leaves_verified,
                 rep.dual_hits_found,
                 rep.geometries_verified,
+                rep.dense_8x16_verified_hits,
+                rep.rdna2_basis_verified_hits,
+                rep.compact128_verified_hits,
                 rep.cancel_probe_ms,
                 rep.l2_persist_tested_bytes,
                 rep.selftest_ms
@@ -234,9 +251,11 @@ fn execute_gpu_self_test(
     vram_check_mib: u64,
     run_challenge: bool,
 ) -> Result<SelfTestGpuReport, Box<(SelfTestGpuReport, String)>> {
+    let (drv_maj, drv_min) = backend.driver_version();
     let mut rep = SelfTestGpuReport {
         index,
         vendor: id.vendor.to_string(),
+        driver_version: format!("{drv_maj}.{drv_min}"),
         name: id.name.clone(),
         pci_bus_id: id.pci_bdf.to_string(),
         uuid: id.uuid.clone(),
@@ -250,11 +269,18 @@ fn execute_gpu_self_test(
         artifact_id: String::new(),
         gemm_symbol: String::new(),
         profile: String::new(),
+        compact128_artifact_id: None,
+        supports_basis_gather: false,
+        smem_carveout_pct: None,
+        auto_geometry: None,
         requires_extended_selftest: false,
         l2_persist_tested_bytes: None,
         merkle_leaves_verified: 0,
         dual_hits_found: 0,
         geometries_verified: 0,
+        dense_8x16_verified_hits: 0,
+        rdna2_basis_verified_hits: 0,
+        compact128_verified_hits: 0,
         cancel_probe_ms: None,
         selftest_ms: 0,
         vram_check_mib,
@@ -297,10 +323,45 @@ fn execute_gpu_self_test(
         let lane = dev
             .load_lane(bundle, clock, None)
             .map_err(|e| format!("load_lane failed: {e}"))?;
+        let compact128_mod = dev.load_compact128_module(bundle).unwrap_or(None);
         rep.artifact_id = lane.artifact_id().to_string();
         rep.gemm_symbol = lane.gemm_symbol().to_string();
         rep.profile = lane.profile().to_string();
+        rep.compact128_artifact_id = compact128_mod.as_ref().map(|(id, _)| id.clone());
+        rep.supports_basis_gather = lane.supports_basis_gather();
+        rep.smem_carveout_pct = lane.smem_carveout_pct();
         rep.requires_extended_selftest = lane.requires_extended_selftest();
+
+        let probe_job = tominer_core::protocol::ActiveJob {
+            job_generation: 0,
+            job_id: "probe".into(),
+            header_76b: [0u8; 76],
+            target_be: [0u8; 32],
+            clean_jobs: true,
+            cert_version: 3,
+            height: None,
+            diff: None,
+            params: tominer_core::protocol::PearlMiningParams::default_arch(),
+        };
+        let free_bytes = rep.vram_free_mib.saturating_mul(1024 * 1024);
+        let auto_disp = resolve_job_dispatch(
+            id.arch,
+            free_bytes,
+            None,
+            compact128_mod.is_some(),
+            lane.supports_basis_gather(),
+            &probe_job,
+        );
+        let ap = auto_disp.config.params;
+        rep.auto_geometry = Some(format!(
+            "{} ({}x{}x{}, {}x{})",
+            auto_disp.mode.as_str(),
+            ap.m,
+            ap.n,
+            ap.k,
+            ap.rows_pattern,
+            ap.cols_pattern
+        ));
 
         // Exercise L2 persistence API with a tiny <= 4 MiB buffer when supported.
         if id.max_l2_persist_bytes > 0 {
@@ -324,10 +385,24 @@ fn execute_gpu_self_test(
             SelfTestFaultInjection::None,
         )
         .map_err(|e| format!("run_startup_selftest failed: {e}"))?;
+        let spec_report = qualify_specialized_lanes(
+            dev.as_ref(),
+            lane.as_ref(),
+            compact128_mod.as_ref(),
+            shadow_stream,
+            active_stream,
+        )
+        .map_err(|e| format!("specialized lane qualification failed: {e}"))?;
         rep.selftest_ms = t_st.elapsed().as_millis() as u64;
         rep.merkle_leaves_verified = st_report.merkle_leaves_verified;
         rep.dual_hits_found = st_report.dual_hits_found;
-        rep.geometries_verified = st_report.geometries_verified;
+        rep.geometries_verified = st_report.geometries_verified
+            + usize::from(spec_report.dense_8x16_verified_hits > 0)
+            + usize::from(spec_report.rdna2_basis_verified_hits > 0)
+            + usize::from(spec_report.compact128_verified_hits > 0);
+        rep.dense_8x16_verified_hits = spec_report.dense_8x16_verified_hits;
+        rep.rdna2_basis_verified_hits = spec_report.rdna2_basis_verified_hits;
+        rep.compact128_verified_hits = spec_report.compact128_verified_hits;
         rep.cancel_probe_ms = st_report.cancel_probe_ms;
 
         if vram_check_mib > 0 {

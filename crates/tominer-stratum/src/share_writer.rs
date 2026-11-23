@@ -1,16 +1,17 @@
 //! Dedicated bounded outbound writer, stale share filter, `300 s` unacked share tracker,
 //! write-stall detector, and strict no-replay teardown for Pearl Stratum.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::{interval, timeout, MissedTickBehavior};
 use tominer_core::protocol::{ProofEncoding, VerifiedShare};
 use tominer_core::share_lifecycle::{ShareCounters, UNACK_WARN_SECS};
+use tominer_core::types::PciBusId;
 use tracing::{debug, error, info, warn};
 
 use crate::codec::{encode_plain_proof, encode_submit_v1, encode_submit_v2};
@@ -26,6 +27,9 @@ pub const DEFAULT_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Default consecutive unacknowledged/timed-out submits before forcing reconnect (`10`).
 pub const DEFAULT_MAX_NO_SUBMIT_RESPONSES: u32 = 10;
+
+/// Default consecutive pool rejects before triggering failover (`5`).
+pub const DEFAULT_MAX_REJECTS: u32 = 5;
 
 /// Active Stratum wire dialect negotiated on the current connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -52,6 +56,7 @@ pub struct ShareWriterConfig {
     pub write_stall_timeout: Duration,
     pub unack_warn_secs: u64,
     pub max_no_submit_responses: u32,
+    pub max_rejects: u32,
     pub send_stales: bool,
     pub dry_run: bool,
 }
@@ -64,9 +69,37 @@ impl Default for ShareWriterConfig {
             write_stall_timeout: DEFAULT_WRITE_STALL_TIMEOUT,
             unack_warn_secs: UNACK_WARN_SECS,
             max_no_submit_responses: DEFAULT_MAX_NO_SUBMIT_RESPONSES,
+            max_rejects: DEFAULT_MAX_REJECTS,
             send_stales: false,
             dry_run: false,
         }
+    }
+}
+
+/// Per-GPU share outcome attributed via exact `req_id` lookup in `share_writer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShareOutcome {
+    Accepted,
+    Rejected { reason: Option<String> },
+    StaleDroppedLocal,
+    UnackedExpired,
+    AbortedNoReplay,
+}
+
+/// Emitted `(PciBusId, ShareOutcome)` event for exact out-of-order-safe GPU attribution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareOutcomeEvent {
+    pub req_id: Option<u64>,
+    pub pci_bus_id: PciBusId,
+    pub job_id: String,
+    pub job_generation: u64,
+    pub outcome: ShareOutcome,
+}
+
+impl ShareOutcomeEvent {
+    /// Extracts the canonical `(PciBusId, ShareOutcome)` attribution pair.
+    pub fn into_pair(self) -> (PciBusId, ShareOutcome) {
+        (self.pci_bus_id, self.outcome)
     }
 }
 
@@ -85,6 +118,7 @@ pub enum ShareWriterExit {
     WriteStall,
     IoError(String),
     UnackLimitExceeded,
+    MaxRejectsExceeded,
     ChannelClosed,
 }
 
@@ -136,7 +170,9 @@ impl ShareWriterHandle {
 }
 
 struct UnackedEntry {
+    pci_bus_id: PciBusId,
     job_id: String,
+    job_generation: u64,
     submitted_at: Instant,
 }
 
@@ -148,6 +184,34 @@ pub fn spawn_share_writer<W>(
     active_job_gen: Arc<AtomicU64>,
     next_req_id: Arc<AtomicU64>,
     share_counters: Arc<Mutex<ShareCounters>>,
+    config: ShareWriterConfig,
+) -> (ShareWriterHandle, tokio::task::JoinHandle<ShareWriterExit>)
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    spawn_share_writer_with_outcomes(
+        writer,
+        dialect,
+        effective_wallet,
+        active_job_gen,
+        next_req_id,
+        share_counters,
+        None,
+        config,
+    )
+}
+
+/// Spawns `share_writer` with an optional `(PciBusId, ShareOutcome)` broadcast channel for exact
+/// `req_id`-keyed GPU attribution.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_share_writer_with_outcomes<W>(
+    writer: W,
+    dialect: StratumDialect,
+    effective_wallet: String,
+    active_job_gen: Arc<AtomicU64>,
+    next_req_id: Arc<AtomicU64>,
+    share_counters: Arc<Mutex<ShareCounters>>,
+    share_outcome_tx: Option<broadcast::Sender<ShareOutcomeEvent>>,
     config: ShareWriterConfig,
 ) -> (ShareWriterHandle, tokio::task::JoinHandle<ShareWriterExit>)
 where
@@ -172,6 +236,7 @@ where
         active_job_gen,
         next_req_id,
         share_counters,
+        share_outcome_tx,
         config,
         control_rx,
         share_rx,
@@ -190,6 +255,7 @@ async fn run_share_writer<W>(
     active_job_gen: Arc<AtomicU64>,
     next_req_id: Arc<AtomicU64>,
     share_counters: Arc<Mutex<ShareCounters>>,
+    share_outcome_tx: Option<broadcast::Sender<ShareOutcomeEvent>>,
     config: ShareWriterConfig,
     mut control_rx: mpsc::Receiver<String>,
     mut share_rx: mpsc::Receiver<VerifiedShare>,
@@ -200,7 +266,9 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let mut unacked: BTreeMap<u64, UnackedEntry> = BTreeMap::new();
+    let mut inflight_pci: HashMap<u64, PciBusId> = HashMap::new();
     let mut consecutive_unacked: u32 = 0;
+    let mut consecutive_rejects: u32 = 0;
 
     let tick_secs = config.unack_warn_secs.clamp(1, 10);
     let mut unack_tick = interval(Duration::from_secs(tick_secs));
@@ -236,11 +304,13 @@ where
                         &active_job_gen,
                         &next_req_id,
                         &share_counters,
+                        share_outcome_tx.as_ref(),
                         &config,
                         &mut unacked,
+                        &mut inflight_pci,
                         share,
                     ).await {
-                        log_no_replay(&mut unacked);
+                        log_no_replay(&mut unacked, &mut inflight_pci, share_outcome_tx.as_ref());
                         return exit;
                     }
                 }
@@ -261,10 +331,12 @@ where
                 }
             }
 
-            // 3. Submit ACKs from session reader.
+            // 3. Submit ACKs from session reader (`req_id` keyed in `inflight_pci`).
             maybe_ack = ack_rx.recv() => {
                 if let Some(ack) = maybe_ack {
-                    if unacked.remove(&ack.req_id).is_some() {
+                    let pci_opt = inflight_pci.remove(&ack.req_id);
+                    if let Some(entry) = unacked.remove(&ack.req_id) {
+                        let pci_bus_id = pci_opt.unwrap_or(entry.pci_bus_id);
                         consecutive_unacked = 0;
                         let mut counts = None;
                         if let Ok(mut c) = share_counters.lock() {
@@ -276,21 +348,52 @@ where
                             counts = Some((c.accepted, c.rejected));
                         }
                         let (accepted, rejected) = counts.unwrap_or((0, 0));
-                        if ack.accepted {
+                        let outcome = if ack.accepted {
+                            consecutive_rejects = 0;
                             info!(
                                 req_id = ack.req_id,
+                                pci = %pci_bus_id,
                                 accepted,
                                 rejected,
                                 "share ACCEPTED by pool"
                             );
+                            ShareOutcome::Accepted
                         } else {
+                            consecutive_rejects = consecutive_rejects.saturating_add(1);
                             warn!(
                                 req_id = ack.req_id,
+                                pci = %pci_bus_id,
                                 accepted,
                                 rejected,
+                                consecutive_rejects,
+                                max_rejects = config.max_rejects,
                                 reason = ?ack.reason,
                                 "share REJECTED by pool"
                             );
+                            ShareOutcome::Rejected {
+                                reason: ack.reason.clone(),
+                            }
+                        };
+                        emit_share_outcome(
+                            share_outcome_tx.as_ref(),
+                            ShareOutcomeEvent {
+                                req_id: Some(ack.req_id),
+                                pci_bus_id,
+                                job_id: entry.job_id,
+                                job_generation: entry.job_generation,
+                                outcome,
+                            },
+                        );
+                        if !ack.accepted
+                            && config.max_rejects > 0
+                            && consecutive_rejects >= config.max_rejects
+                        {
+                            warn!(
+                                consecutive_rejects,
+                                limit = config.max_rejects,
+                                "consecutive rejected shares exceeded --max-rejects limit; triggering failover"
+                            );
+                            break ShareWriterExit::MaxRejectsExceeded;
                         }
                     }
                 }
@@ -307,8 +410,10 @@ where
                             &active_job_gen,
                             &next_req_id,
                             &share_counters,
+                            share_outcome_tx.as_ref(),
                             &config,
                             &mut unacked,
+                            &mut inflight_pci,
                             share,
                         ).await {
                             break exit;
@@ -331,8 +436,19 @@ where
                 if !expired_ids.is_empty() {
                     let count = expired_ids.len();
                     for id in expired_ids {
+                        inflight_pci.remove(&id);
                         if let Some(entry) = unacked.remove(&id) {
                             debug!(req_id = id, job_id = %entry.job_id, "expired unacknowledged share");
+                            emit_share_outcome(
+                                share_outcome_tx.as_ref(),
+                                ShareOutcomeEvent {
+                                    req_id: Some(id),
+                                    pci_bus_id: entry.pci_bus_id,
+                                    job_id: entry.job_id,
+                                    job_generation: entry.job_generation,
+                                    outcome: ShareOutcome::UnackedExpired,
+                                },
+                            );
                         }
                     }
                     warn!(
@@ -360,7 +476,7 @@ where
         }
     };
 
-    log_no_replay(&mut unacked);
+    log_no_replay(&mut unacked, &mut inflight_pci, share_outcome_tx.as_ref());
     let _ = writer.shutdown().await;
     exit_reason
 }
@@ -373,8 +489,10 @@ async fn write_verified_share<W: AsyncWrite + Unpin>(
     active_job_gen: &AtomicU64,
     next_req_id: &AtomicU64,
     share_counters: &Mutex<ShareCounters>,
+    share_outcome_tx: Option<&broadcast::Sender<ShareOutcomeEvent>>,
     config: &ShareWriterConfig,
     unacked: &mut BTreeMap<u64, UnackedEntry>,
+    inflight_pci: &mut HashMap<u64, PciBusId>,
     share: VerifiedShare,
 ) -> Result<(), ShareWriterExit> {
     let current_gen = active_job_gen.load(Ordering::Acquire);
@@ -383,6 +501,7 @@ async fn write_verified_share<W: AsyncWrite + Unpin>(
     if is_stale && !config.send_stales {
         debug!(
             job_id = %share.job_id,
+            pci = %share.pci_bus_id,
             share_gen = share.job_generation,
             active_gen = current_gen,
             "built share for job {} became stale while waiting; dropping locally",
@@ -391,6 +510,16 @@ async fn write_verified_share<W: AsyncWrite + Unpin>(
         if let Ok(mut c) = share_counters.lock() {
             c.record_stale_dropped();
         }
+        emit_share_outcome(
+            share_outcome_tx,
+            ShareOutcomeEvent {
+                req_id: None,
+                pci_bus_id: share.pci_bus_id,
+                job_id: share.job_id,
+                job_generation: share.job_generation,
+                outcome: ShareOutcome::StaleDroppedLocal,
+            },
+        );
         return Ok(());
     }
 
@@ -424,10 +553,13 @@ async fn write_verified_share<W: AsyncWrite + Unpin>(
     }
 
     // Record before write so partial flush is still treated as outcome-unknown / no-replay.
+    inflight_pci.insert(req_id, share.pci_bus_id.clone());
     unacked.insert(
         req_id,
         UnackedEntry {
+            pci_bus_id: share.pci_bus_id,
             job_id: share.job_id,
+            job_generation: share.job_generation,
             submitted_at: Instant::now(),
         },
     );
@@ -460,15 +592,41 @@ async fn write_frame_with_stall<W: AsyncWrite + Unpin>(
     }
 }
 
-fn log_no_replay(unacked: &mut BTreeMap<u64, UnackedEntry>) {
+fn emit_share_outcome(
+    tx: Option<&broadcast::Sender<ShareOutcomeEvent>>,
+    event: ShareOutcomeEvent,
+) {
+    if let Some(sender) = tx {
+        let _ = sender.send(event);
+    }
+}
+
+fn log_no_replay(
+    unacked: &mut BTreeMap<u64, UnackedEntry>,
+    inflight_pci: &mut HashMap<u64, PciBusId>,
+    tx: Option<&broadcast::Sender<ShareOutcomeEvent>>,
+) {
     let remaining = unacked.len();
     if remaining > 0 {
         warn!(
             remaining,
             "outcome unknown for {remaining} submitted share(s); closing old connection without replay"
         );
-        unacked.clear();
+        for (req_id, entry) in std::mem::take(unacked) {
+            inflight_pci.remove(&req_id);
+            emit_share_outcome(
+                tx,
+                ShareOutcomeEvent {
+                    req_id: Some(req_id),
+                    pci_bus_id: entry.pci_bus_id,
+                    job_id: entry.job_id,
+                    job_generation: entry.job_generation,
+                    outcome: ShareOutcome::AbortedNoReplay,
+                },
+            );
+        }
     }
+    inflight_pci.clear();
 }
 
 fn unix_now_secs() -> u64 {

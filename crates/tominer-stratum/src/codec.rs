@@ -14,15 +14,17 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tominer_core::protocol::{
     nbits_to_target_be, ActiveJob, ChallengeSolution, ChallengeTask, PearlMiningParams, PlainProof,
-    PoolIdentity, ProofEncoding, ProtocolError,
+    PoolIdentity, ProofEncoding, ProtocolError, MAX_SUPPORTED_CERT_VERSION,
 };
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// Hard maximum inbound NDJSON line size (`1 MiB`) to prevent OOM DoS.
 pub const MAX_INBOUND_LINE_BYTES: usize = 1_048_576;
 
-/// Hard maximum compressed `PlainProof` payload size (`512 KiB`) before base64 encoding.
-pub const MAX_SUBMIT_BYTES: usize = 512 * 1024;
+/// Hard maximum wire `PlainProof` payload size (`4 MiB`) before base64 encoding.
+/// Accommodates uncompressed (`ProofEncoding::Raw`) `K=32768` proofs (`~934 KiB`) as well as
+/// compressed (`zstd`/`gzip`) proofs while still bounding memory allocation.
+pub const MAX_SUBMIT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum consecutive unparseable JSON lines before tearing down a Stratum session.
 pub const MAX_CONSECUTIVE_JSON_ERRORS: usize = 3;
@@ -352,11 +354,17 @@ pub fn parse_notify(params: &Value) -> Result<ParsedNotify, String> {
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
 
-            let cert_version = map
-                .get("cert_version")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or(3);
+            let cert_version = match map.get("cert_version") {
+                None | Some(Value::Null) => 3,
+                Some(v) => {
+                    let raw = v
+                        .as_u64()
+                        .ok_or_else(|| "invalid cert_version in notify".to_string())?;
+                    u32::try_from(raw)
+                        .map_err(|_| format!("cert_version {raw} overflows u32"))?
+                }
+            };
+            validate_cert_version(cert_version)?;
             let height = map.get("height").and_then(Value::as_u64);
             let diff = map
                 .get("diff")
@@ -375,38 +383,89 @@ pub fn parse_notify(params: &Value) -> Result<ParsedNotify, String> {
             })
         }
         Value::Array(arr) => {
-            if arr.len() < 9 {
-                return Err(format!(
-                    "V1 notify array has {} elements (need at least 9)",
+            if arr.len() >= 9 {
+                let job_id = arr[0]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing job_id".to_string())?
+                    .to_string();
+
+                let header_hex = arr[2]
+                    .as_str()
+                    .ok_or_else(|| "missing coinbase1/header in V1 notify".to_string())?;
+                let header_76b = decode_strict_header(header_hex)?;
+
+                let target_be = parse_v1_target_or_nbits(&arr[6])?;
+                let clean_jobs = arr[8].as_bool().unwrap_or(false);
+
+                Ok(ParsedNotify {
+                    job_id,
+                    header_76b,
+                    target_be,
+                    clean_jobs,
+                    cert_version: 3,
+                    height: None,
+                    diff: None,
+                })
+            } else if arr.len() >= 3 {
+                // Compact Pearl Stratum array (`[job_id, header_hex, target_hex, clean_jobs?, cert_version?]`).
+                let job_id = arr[0]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing job_id".to_string())?
+                    .to_string();
+
+                let header_hex = arr[1]
+                    .as_str()
+                    .ok_or_else(|| "missing header in compact Pearl notify".to_string())?;
+                let header_76b = decode_strict_header(header_hex)?;
+
+                let target_be = parse_v1_target_or_nbits(&arr[2])?;
+                let clean_jobs = arr.get(3).and_then(Value::as_bool).unwrap_or(true);
+                let cert_version = match arr.get(4) {
+                    None | Some(Value::Null) => 3,
+                    Some(v) => {
+                        let raw = v.as_u64().ok_or_else(|| {
+                            "invalid cert_version in compact notify".to_string()
+                        })?;
+                        u32::try_from(raw)
+                            .map_err(|_| format!("cert_version {raw} overflows u32"))?
+                    }
+                };
+                validate_cert_version(cert_version)?;
+
+                Ok(ParsedNotify {
+                    job_id,
+                    header_76b,
+                    target_be,
+                    clean_jobs,
+                    cert_version,
+                    height: None,
+                    diff: None,
+                })
+            } else {
+                Err(format!(
+                    "notify array has {} elements (need >= 3 for compact Pearl or >= 9 for V1)",
                     arr.len()
-                ));
+                ))
             }
-            let job_id = arr[0]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "missing job_id".to_string())?
-                .to_string();
-
-            let header_hex = arr[2]
-                .as_str()
-                .ok_or_else(|| "missing coinbase1/header in V1 notify".to_string())?;
-            let header_76b = decode_strict_header(header_hex)?;
-
-            let target_be = parse_v1_target_or_nbits(&arr[6])?;
-            let clean_jobs = arr[8].as_bool().unwrap_or(false);
-
-            Ok(ParsedNotify {
-                job_id,
-                header_76b,
-                target_be,
-                clean_jobs,
-                cert_version: 3,
-                height: None,
-                diff: None,
-            })
         }
-        _ => Err("notify params must be a JSON object or 9-element array".to_string()),
+        _ => Err("notify params must be a JSON object or array".to_string()),
     }
+}
+
+fn validate_cert_version(cert_version: u32) -> Result<(), String> {
+    if cert_version > MAX_SUPPORTED_CERT_VERSION {
+        warn!(
+            cert_version,
+            max_supported = MAX_SUPPORTED_CERT_VERSION,
+            "ignoring unsupported PearlHash cert_version {cert_version} > {MAX_SUPPORTED_CERT_VERSION}"
+        );
+        return Err(format!(
+            "unsupported PearlHash cert_version {cert_version} > {MAX_SUPPORTED_CERT_VERSION}"
+        ));
+    }
+    Ok(())
 }
 
 fn decode_strict_header(header_hex: &str) -> Result<[u8; 76], String> {
@@ -774,6 +833,23 @@ mod tests {
         assert!(parse_notify(&json!({"job_id": "j", "header": "aa".repeat(4), "target": tgt})).is_err());
         assert!(parse_notify(&json!({"job_id": "j", "header": "aa".repeat(80), "target": tgt})).is_err());
         assert!(parse_notify(&json!({"job_id": "j", "header": hdr})).is_err());
+
+        // Compact 3..5-element Pearl Stratum arrays (`[job_id, header_hex, target_hex, clean_jobs?, cert_version?]`).
+        let c3 = parse_notify(&json!(["jc3", hdr, tgt])).unwrap();
+        assert_eq!(c3.job_id, "jc3");
+        assert!(c3.clean_jobs);
+        assert_eq!(c3.cert_version, 3);
+
+        let c5 = parse_notify(&json!(["jc5", hdr, "1d00ffff", false, 2])).unwrap();
+        assert_eq!(c5.job_id, "jc5");
+        assert!(!c5.clean_jobs);
+        assert_eq!(c5.cert_version, 2);
+
+        // cert_version > 3 must be rejected explicitly (both object and compact array).
+        assert!(parse_notify(&json!({"job_id": "j4", "header": hdr, "target": tgt, "cert_version": 4})).is_err());
+        assert!(parse_notify(&json!(["j4", hdr, tgt, true, 4])).is_err());
+        // < 3 array elements rejected.
+        assert!(parse_notify(&json!(["j2", hdr])).is_err());
     }
 
     #[test]

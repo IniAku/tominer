@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use tominer_core::config::{OverlayFanSetting, PowerLimit, ResolvedConfig};
+use tominer_core::exit_codes::EXIT_OK;
 use tominer_core::pause_mask::RigPauseTable;
 use tominer_core::schedule::GpuSchedule;
 use tominer_core::types::{GpuRuntimeSnapshot, PciBusId, RigRuntimeSnapshot};
@@ -248,19 +249,26 @@ impl ActiveOcManager {
                 #[cfg(not(unix))]
                 {
                     let _ = (sock, pin_vec);
-                    Arc::new(InProcessOcBackend::open(InProcessOcConfig {
-                        no_internal_nvml,
-                        drm_sysfs_root: None,
-                    }))
+                    Arc::new(InProcessOcBackend::open_with_options(
+                        InProcessOcConfig {
+                            no_internal_nvml,
+                            drm_sysfs_root: None,
+                        },
+                        cfg.force_mclock_810,
+                    ))
                 }
             }
-            None => Arc::new(InProcessOcBackend::open(InProcessOcConfig {
-                no_internal_nvml,
-                drm_sysfs_root: None,
-            })),
+            None => Arc::new(InProcessOcBackend::open_with_options(
+                InProcessOcConfig {
+                    no_internal_nvml,
+                    drm_sysfs_root: None,
+                },
+                cfg.force_mclock_810,
+            )),
         };
 
         let mut controller = OcController::with_state_dir(backend, &cfg.state_dir);
+        controller.set_no_reset_on_exit(cfg.no_reset_on_exit);
         let mut applied_any = false;
 
         for (pci, spec) in &specs {
@@ -342,6 +350,21 @@ impl ActiveOcManager {
             return;
         }
         for (pci, res) in self.controller.rollback_all() {
+            if let Err(err) = res {
+                tracing::warn!(pci = %pci, error = %err, "OC rollback failed");
+            }
+        }
+        self.applied_any = false;
+    }
+
+    /// Exit-code-aware rollback respecting `--no-reset-on-exit` ONLY on clean `EXIT_OK` (`0`),
+    /// while unconditionally rolling back on fault (`72`), freeze (`74`), thermal emergency, or error.
+    pub fn rollback_for_exit(&mut self, exit_code: i32) {
+        if self.dry_run || !self.applied_any {
+            return;
+        }
+        let clean_exit = exit_code == EXIT_OK;
+        for (pci, res) in self.controller.rollback_for_exit(clean_exit) {
             if let Err(err) = res {
                 tracing::warn!(pci = %pci, error = %err, "OC rollback failed");
             }

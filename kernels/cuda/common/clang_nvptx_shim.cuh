@@ -72,4 +72,28 @@ __device__ __forceinline__ uint64_t __cvta_generic_to_shared(const void* ptr) {
     return out;
 }
 
+__device__ __forceinline__ unsigned int __byte_perm(
+    unsigned int x,
+    unsigned int y,
+    unsigned int s
+) {
+    unsigned int out;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(x), "r"(y), "r"(s));
+    return out;
+}
+
+__device__ __forceinline__ unsigned int __ldg(const unsigned int* ptr) {
+    unsigned int out;
+    asm("ld.global.nc.u32 %0, [%1];" : "=r"(out) : "l"(ptr));
+    return out;
+}
+
+__device__ __forceinline__ uint4 __ldg(const uint4* ptr) {
+    uint4 out;
+    asm("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+        : "l"(ptr));
+    return out;
+}
+
 #endif  // TOMINER_CLANG_NVPTX_SHIM_CUH

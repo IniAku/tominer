@@ -30,6 +30,9 @@ pub struct EnvConfig {
     pub retry_time: Option<String>,
     pub main_pool_reconnect: Option<String>,
     pub report_stats: Option<bool>,
+    pub max_rejects: Option<u32>,
+    pub max_difficulty: Option<f64>,
+    pub diff_factor: Option<f64>,
 
     pub dns_over_https: Option<String>,
     pub doh_urls: Option<Vec<String>>,
@@ -83,6 +86,12 @@ pub struct EnvConfig {
 
     pub startup_script: Option<PathBuf>,
     pub reboot_script: Option<PathBuf>,
+    pub watchdog_script: Option<PathBuf>,
+    pub vram_budget_mib: Option<u64>,
+    pub devices_pci: Option<Vec<String>>,
+    pub no_reset_on_exit: Option<bool>,
+    pub iter_profile: Option<bool>,
+    pub force_mclock_810: Option<bool>,
 }
 
 impl EnvConfig {
@@ -116,6 +125,9 @@ impl EnvConfig {
             retry_time: get_non_empty(vars, "TOMINER_RETRY_TIME"),
             main_pool_reconnect: get_non_empty(vars, "TOMINER_MAIN_POOL_RECONNECT"),
             report_stats: parse_opt_bool(vars, "TOMINER_REPORT_STATS")?,
+            max_rejects: parse_opt_num(vars, "TOMINER_MAX_REJECTS")?,
+            max_difficulty: parse_opt_num(vars, "TOMINER_MAX_DIFFICULTY")?,
+            diff_factor: parse_opt_num(vars, "TOMINER_DIFF_FACTOR")?,
             dns_over_https: get_non_empty(vars, "TOMINER_DNS_OVER_HTTPS"),
             doh_urls: get_csv(vars, "TOMINER_DOH_URL"),
             proxy: get_non_empty(vars, "TOMINER_PROXY"),
@@ -164,6 +176,12 @@ impl EnvConfig {
             tune_loss_pct: parse_opt_num(vars, "TOMINER_TUNE_LOSS")?,
             startup_script: get_non_empty(vars, "TOMINER_STARTUP_SCRIPT").map(PathBuf::from),
             reboot_script: get_non_empty(vars, "TOMINER_REBOOT_SCRIPT").map(PathBuf::from),
+            watchdog_script: get_non_empty(vars, "TOMINER_WATCHDOG_SCRIPT").map(PathBuf::from),
+            vram_budget_mib: parse_opt_num(vars, "TOMINER_VRAM_BUDGET_MIB")?,
+            devices_pci: get_csv(vars, "TOMINER_DEVICES_PCI"),
+            no_reset_on_exit: parse_opt_bool(vars, "TOMINER_NO_RESET_ON_EXIT")?,
+            iter_profile: parse_opt_bool(vars, "TOMINER_ITER_PROFILE")?,
+            force_mclock_810: parse_opt_bool(vars, "TOMINER_FORCE_MCLOCK_810")?,
         };
 
         if let Some(ref nc) = cfg.env_no_color {

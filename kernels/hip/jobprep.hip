@@ -262,3 +262,237 @@ extern "C" __global__ void prl_jobprep_expand_noise(
         );
     }
 }
+
+// -----------------------------------------------------------------------------
+// Rank-128 Basis-Gather & Fused Packing Kernels (P1-1 / P1-2)
+// -----------------------------------------------------------------------------
+
+// Generates rank-128 (or any multiple-of-32 rank) column basis `U_B` (`num_cols x rank` `int8_t`
+// in `[-32, 31]`), fitting `N = 262,144` into `32 MiB` inside RDNA2's `96 MiB` Infinity Cache.
+// Launch: grid=(ceil(num_cols * (rank / 32) / 256), 1, 1), block=(256, 1, 1).
+extern "C" __global__ void prl_hip_gen_basis_b(
+    const uint32_t* __restrict__ b_key_words,
+    uint32_t                     num_cols,
+    uint32_t                     rank,
+    int8_t*         __restrict__ out_basis_b
+) {
+    if (rank == 0u || (rank & 31u) != 0u) {
+        return;
+    }
+    __shared__ uint32_t s_key[8];
+    if (threadIdx.x < 8u) {
+        s_key[threadIdx.x] = b_key_words[threadIdx.x];
+    }
+    __syncthreads();
+
+    uint64_t hashes_per_col = static_cast<uint64_t>(rank >> 5);
+    uint64_t total_blocks   = static_cast<uint64_t>(num_cols) * hashes_per_col;
+    uint64_t blk            = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (blk >= total_blocks) {
+        return;
+    }
+
+    uint32_t digest[8];
+    get_random_hash_words(static_cast<uint32_t>(blk), 1u, s_key, 0u, digest);
+
+    uint4 v0 = {
+        pack_uniform_i8x4(digest[0]),
+        pack_uniform_i8x4(digest[1]),
+        pack_uniform_i8x4(digest[2]),
+        pack_uniform_i8x4(digest[3])
+    };
+    uint4 v1 = {
+        pack_uniform_i8x4(digest[4]),
+        pack_uniform_i8x4(digest[5]),
+        pack_uniform_i8x4(digest[6]),
+        pack_uniform_i8x4(digest[7])
+    };
+
+    uint4* dst = reinterpret_cast<uint4*>(out_basis_b + (blk << 5));
+    dst[0] = v0;
+    dst[1] = v1;
+}
+
+// Generates compact `K x 2` `uint8_t` sparse difference pairs packed as `uint16_t`
+// (`low byte = pos_idx`, `high byte = neg_idx`) for `rank <= 256` (typically `rank == 128`).
+// Launch: grid=(ceil(ceil(k / 8) / 256), 1, 1), block=(256, 1, 1).
+extern "C" __global__ void prl_hip_gen_pairs(
+    const uint32_t* __restrict__ key_words,
+    uint32_t                     is_b,
+    uint32_t                     k,
+    uint32_t                     rank,
+    uint16_t*       __restrict__ out_pairs_u8
+) {
+    if (rank == 0u || rank > 256u) {
+        return;
+    }
+    __shared__ uint32_t s_key[8];
+    if (threadIdx.x < 8u) {
+        s_key[threadIdx.x] = key_words[threadIdx.x];
+    }
+    __syncthreads();
+
+    uint32_t num_hashes = (k + 7u) >> 3;
+    uint32_t idx        = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_hashes) {
+        return;
+    }
+
+    uint32_t digest[8];
+    get_random_hash_words(idx, is_b, s_key, 1u, digest);
+
+    uint32_t rank_mask = rank - 1u;
+    uint32_t c_base    = idx << 3;
+    if (c_base + 8u <= k) {
+        uint32_t packed[4];
+        #pragma unroll
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            uint32_t r0 = digest[p * 2u + 0u];
+            uint32_t f0 = r0 & rank_mask;
+            uint32_t s0 = f0 ^ (1u + mul_hi_u32(rank_mask, r0));
+            uint32_t pair0 = (f0 & 0xFFu) | ((s0 & 0xFFu) << 8);
+
+            uint32_t r1 = digest[p * 2u + 1u];
+            uint32_t f1 = r1 & rank_mask;
+            uint32_t s1 = f1 ^ (1u + mul_hi_u32(rank_mask, r1));
+            uint32_t pair1 = (f1 & 0xFFu) | ((s1 & 0xFFu) << 8);
+
+            packed[p] = pair0 | (pair1 << 16);
+        }
+        *reinterpret_cast<uint4*>(out_pairs_u8 + c_base) =
+            uint4{packed[0], packed[1], packed[2], packed[3]};
+    } else {
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            uint32_t c = c_base + j;
+            if (c < k) {
+                uint32_t r = digest[j];
+                uint32_t f = r & rank_mask;
+                uint32_t s = f ^ (1u + mul_hi_u32(rank_mask, r));
+                out_pairs_u8[c] = static_cast<uint16_t>((f & 0xFFu) | ((s & 0xFFu) << 8));
+            }
+        }
+    }
+}
+
+// Fused per-nonce `A` basis (`U_A`, `search_m x rank` `int8_t`) and compact pair table (`pairs_a`,
+// `k` packed `uint16_t`) generator in a single kernel launch.
+// Either `out_basis_a` or `out_pairs_a` may be null to skip that output.
+// Launch: total_work = (out_basis_a ? search_m*(rank/32) : 0) + (out_pairs_a ? ceil(k/8) : 0),
+//         grid=(ceil(total_work / 256), 1, 1), block=(256, 1, 1).
+extern "C" __global__ void prl_hip_seeds_pack_a(
+    const uint32_t* __restrict__ a_key_words,
+    uint32_t                     search_m,
+    uint32_t                     k,
+    uint32_t                     rank,
+    int8_t*         __restrict__ out_basis_a,
+    uint16_t*       __restrict__ out_pairs_a
+) {
+    if (rank == 0u || rank > 256u || (rank & 31u) != 0u) {
+        return;
+    }
+    __shared__ uint32_t s_key[8];
+    if (threadIdx.x < 8u) {
+        s_key[threadIdx.x] = a_key_words[threadIdx.x];
+    }
+    __syncthreads();
+
+    uint64_t a_blocks = (out_basis_a != nullptr)
+        ? (static_cast<uint64_t>(search_m) * static_cast<uint64_t>(rank >> 5))
+        : 0ull;
+    uint64_t p_blocks = (out_pairs_a != nullptr)
+        ? static_cast<uint64_t>((k + 7u) >> 3)
+        : 0ull;
+    uint64_t gid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+    if (gid < a_blocks) {
+        uint32_t digest[8];
+        get_random_hash_words(static_cast<uint32_t>(gid), 0u, s_key, 0u, digest);
+        uint4 v0 = {
+            pack_uniform_i8x4(digest[0]),
+            pack_uniform_i8x4(digest[1]),
+            pack_uniform_i8x4(digest[2]),
+            pack_uniform_i8x4(digest[3])
+        };
+        uint4 v1 = {
+            pack_uniform_i8x4(digest[4]),
+            pack_uniform_i8x4(digest[5]),
+            pack_uniform_i8x4(digest[6]),
+            pack_uniform_i8x4(digest[7])
+        };
+        uint4* dst = reinterpret_cast<uint4*>(out_basis_a + (gid << 5));
+        dst[0] = v0;
+        dst[1] = v1;
+        return;
+    }
+
+    uint64_t p_idx = gid - a_blocks;
+    if (p_idx < p_blocks) {
+        uint32_t digest[8];
+        get_random_hash_words(static_cast<uint32_t>(p_idx), 0u, s_key, 1u, digest);
+        uint32_t rank_mask = rank - 1u;
+        uint32_t c_base    = static_cast<uint32_t>(p_idx) << 3;
+        if (c_base + 8u <= k) {
+            uint32_t packed[4];
+            #pragma unroll
+            for (uint32_t p = 0u; p < 4u; ++p) {
+                uint32_t r0 = digest[p * 2u + 0u];
+                uint32_t f0 = r0 & rank_mask;
+                uint32_t s0 = f0 ^ (1u + mul_hi_u32(rank_mask, r0));
+                uint32_t pair0 = (f0 & 0xFFu) | ((s0 & 0xFFu) << 8);
+
+                uint32_t r1 = digest[p * 2u + 1u];
+                uint32_t f1 = r1 & rank_mask;
+                uint32_t s1 = f1 ^ (1u + mul_hi_u32(rank_mask, r1));
+                uint32_t pair1 = (f1 & 0xFFu) | ((s1 & 0xFFu) << 8);
+
+                packed[p] = pair0 | (pair1 << 16);
+            }
+            *reinterpret_cast<uint4*>(out_pairs_a + c_base) =
+                uint4{packed[0], packed[1], packed[2], packed[3]};
+        } else {
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                uint32_t c = c_base + j;
+                if (c < k) {
+                    uint32_t r = digest[j];
+                    uint32_t f = r & rank_mask;
+                    uint32_t s = f ^ (1u + mul_hi_u32(rank_mask, r));
+                    out_pairs_a[c] = static_cast<uint16_t>((f & 0xFFu) | ((s & 0xFFu) << 8));
+                }
+            }
+        }
+    }
+}
+
+// Pre-packs dense `noise_b_t` (`n x k`) once per job into K-major GFX12 Wave32 WMMA panels:
+//   panel[(k16 * (n / 16) + n16) * 32 + (half * 16 + col16)] = 8 contiguous K-bytes (`int32x2_t`)
+// allowing RDNA4 Variant A (`prl_gemm_rdna4_wmma_lean_slice`) to issue coalesced `global_load_b64`
+// directly into WMMA operands with zero B-LDS footprint.
+// Launch: grid=(n / 16, k / 16, 1), block=(32, 1, 1).
+extern "C" __global__ void prl_hip_pack_b_kmajor(
+    const int8_t* __restrict__ noise_b_t,
+    uint32_t                   n,
+    uint32_t                   k,
+    int8_t*       __restrict__ out_b_packed
+) {
+    uint32_t n16    = blockIdx.x;
+    uint32_t k16    = blockIdx.y;
+    uint32_t num_n  = n >> 4;
+    uint32_t num_k  = k >> 4;
+    if (n16 >= num_n || k16 >= num_k) {
+        return;
+    }
+    uint32_t lane   = threadIdx.x & 31u;
+    uint32_t col16  = lane & 15u;
+    uint32_t half   = lane >> 4;
+    uint32_t col    = (n16 << 4) + col16;
+    uint32_t k_off  = (k16 << 4) + (half << 3);
+
+    uint64_t src_off = static_cast<uint64_t>(col) * static_cast<uint64_t>(k) + k_off;
+    uint2 val = *reinterpret_cast<const uint2*>(noise_b_t + src_off);
+
+    uint64_t panel_idx = static_cast<uint64_t>(k16) * static_cast<uint64_t>(num_n) + n16;
+    uint64_t dst_off   = ((panel_idx << 5) + lane) << 3;
+    *reinterpret_cast<uint2*>(out_b_packed + dst_off) = val;
+}

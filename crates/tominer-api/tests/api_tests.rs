@@ -1217,3 +1217,84 @@ async fn control_oc_gates_validation_roundtrip_and_overlay_persistence() {
     assert_eq!(loaded_end.config.as_ref(), Some(&seeded_cfg));
     assert!(loaded_end.oc.is_none());
 }
+
+#[tokio::test]
+async fn metrics_summary_and_opt_in_iter_profile_telemetry() {
+    use tominer_core::types::{
+        ActiveGeometrySnapshot, GpuExtendedTelemetry, IterProfileSnapshot,
+    };
+
+    let (srv, _) = spawn_test_server(
+        RuntimeStage::Mining,
+        None,
+        None,
+        None,
+        true,
+        0,
+        None,
+    )
+    .await;
+
+    // 1. Verify opt-out /stats does NOT render Iter Profile Breakdown when iter_profile is unset.
+    let (status, _, body) = send_request(srv.addr, Method::GET, "/stats", &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+    let html_no_prof = String::from_utf8(body).unwrap();
+    assert!(!html_no_prof.contains("Iter Profile Breakdown"));
+
+    // 2. Attach per-GPU extended telemetry (`nonces_per_sec`, active `16x12` geometry, and `iter_profile`).
+    let mut updated = (*srv.state.snapshot.load_full()).clone();
+    updated.set_gpu_telemetry(
+        0,
+        GpuExtendedTelemetry {
+            nonces_per_sec: 3.12,
+            geometry: Some(ActiveGeometrySnapshot {
+                m: 5_121,
+                n: 261_120,
+                k: 32_768,
+                tile_h: 16,
+                tile_w: 12,
+            }),
+            iter_profile: Some(IterProfileSnapshot {
+                samples: 4,
+                prep_ms: 1.25,
+                gemm_ms: 142.5,
+                d2h_ms: 0.35,
+                sync_wait_ms: 0.15,
+                blake3_hits: 9,
+            }),
+        },
+    );
+    srv.state.snapshot.store(Arc::new(updated));
+
+    // 3. `/metrics` documents `tominer_rig_hashrate_hs` as 1x protocol MACs/s (`tiles/s * DAF`).
+    let (status, _, body) = send_request(srv.addr, Method::GET, "/metrics", &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+    let prom = String::from_utf8(body).unwrap();
+    assert!(prom.contains(
+        "# HELP tominer_rig_hashrate_hs Rig-wide PearlHash rate in 1x protocol MACs/s (tiles/s * DAF)."
+    ));
+    assert!(prom.contains("tominer_rig_hashrate_hs "));
+
+    // 4. `/summary` enriches per-GPU `nonces_per_sec` & `geometry`.
+    let (status, _, body) = send_request(srv.addr, Method::GET, "/summary", &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+    let sum: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(sum["gpus"][0]["nonces_per_sec"], 3.12);
+    assert_eq!(sum["gpus"][0]["geometry"]["m"], 5_121);
+    assert_eq!(sum["gpus"][0]["geometry"]["n"], 261_120);
+    assert_eq!(sum["gpus"][0]["geometry"]["k"], 32_768);
+    assert_eq!(sum["gpus"][0]["geometry"]["tile_h"], 16);
+    assert_eq!(sum["gpus"][0]["geometry"]["tile_w"], 12);
+    assert_eq!(sum["gpus"][1]["nonces_per_sec"], 0.0);
+    assert_eq!(sum["gpus"][1]["geometry"], Value::Null);
+
+    // 5. `/stats` renders opt-in `iter_profile` stage breakdown table.
+    let (status, _, body) = send_request(srv.addr, Method::GET, "/stats", &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+    let html_prof = String::from_utf8(body).unwrap();
+    assert!(html_prof.contains("Iter Profile Breakdown"));
+    assert!(html_prof.contains("prep_ms"));
+    assert!(html_prof.contains("gemm_ms"));
+    assert!(html_prof.contains("142.500"));
+    assert!(html_prof.contains("blake3_hits"));
+}

@@ -61,6 +61,7 @@ pub struct HipApi {
     pub hip_graph_create: Option<FnHipGraphCreate>,
     pub hip_graph_instantiate: Option<FnHipGraphInstantiate>,
     pub hip_graph_launch: Option<FnHipGraphLaunch>,
+    pub hip_graph_upload: Option<FnHipGraphUpload>,
     pub hip_graph_exec_destroy: Option<FnHipGraphExecDestroy>,
     pub hip_graph_destroy: Option<FnHipGraphDestroy>,
     pub hip_stream_begin_capture: Option<FnHipStreamBeginCapture>,
@@ -201,6 +202,7 @@ impl HipApi {
             hip_graph_create: load_opt_sym!("hipGraphCreate", FnHipGraphCreate),
             hip_graph_instantiate: load_opt_sym!("hipGraphInstantiate", FnHipGraphInstantiate),
             hip_graph_launch: load_opt_sym!("hipGraphLaunch", FnHipGraphLaunch),
+            hip_graph_upload: load_opt_sym!("hipGraphUpload", FnHipGraphUpload),
             hip_graph_exec_destroy: load_opt_sym!("hipGraphExecDestroy", FnHipGraphExecDestroy),
             hip_graph_destroy: load_opt_sym!("hipGraphDestroy", FnHipGraphDestroy),
             hip_stream_begin_capture: load_opt_sym!(

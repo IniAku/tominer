@@ -19,8 +19,7 @@ static constexpr uint32_t SEED_LABEL_B_WORDS[8] = {
 };
 
 __device__ __forceinline__ uint32_t rotl32(uint32_t v, uint32_t s) {
-    s &= 31u;
-    return s ? ((v << s) | (v >> (32u - s))) : v;
+    return blake3::rotl32_hw(v, s);
 }
 
 __device__ __forceinline__ uint32_t mul_hi_u32(uint32_t a, uint32_t b) {
@@ -39,6 +38,16 @@ __device__ __forceinline__ uint32_t mix32(uint32_t x) {
 
 __device__ __forceinline__ uint32_t shfl_xor_u32(uint32_t /*mask*/, uint32_t val, int lane_mask) {
     return static_cast<uint32_t>(__shfl_xor(static_cast<int>(val), lane_mask, 32));
+}
+
+__device__ __forceinline__ uint32_t shfl_xor_u32_w64(uint32_t val, int lane_mask) {
+    return static_cast<uint32_t>(__shfl_xor(static_cast<int>(val), lane_mask, 64));
+}
+
+// Branchless 4-byte uniform noise packing: maps each byte `b` in `raw` to `(int8_t)((b & 63) - 32)`.
+__device__ __forceinline__ uint32_t pack_uniform_i8x4(uint32_t raw) {
+    uint32_t neg_bit = (~raw) & 0x20202020u;
+    return (raw & 0x1F1F1F1Fu) | (neg_bit * 7u);
 }
 
 __device__ __forceinline__ void sync_warp(uint32_t /*mask*/ = 0xFFFFFFFFu) {

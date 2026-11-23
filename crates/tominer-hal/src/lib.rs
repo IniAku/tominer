@@ -33,11 +33,15 @@ pub use error::HalError;
 pub use ffi_seam::{verify_abi_version, PrlDeviceDesc, PrlGraphSpec, PrlPciBdf, PrlSliceArgs, PrlStatus, PRL_HAL_ABI_V1};
 pub use mock::{MockBackend, MockDevice};
 pub use quarantine::{QuarantineConfig, QuarantineOps, QuarantineReport, VramQuarantineManager};
-pub use router::{resolve_role_entry, select_gemm_route, LaneRoute};
+pub use router::{
+    is_non_tensor_turing_pci_device, resolve_compact128_entry, resolve_role_entry,
+    select_gemm_route, specialized_lane_hint, LaneRoute, SpecializedDispatchKind,
+    SpecializedLaneHint,
+};
 pub use sync::{calibrate_os_wakeup_margin, AdaptiveEventSync, EventBackendOps};
 pub use traits::{
     CompiledLane, ComputeBackend, DiscoveredGpu, EventSync, ExecutionGraph, GpuDevice,
-    VramQuarantine,
+    PingPongGraphs, VramQuarantine,
 };
 
 /// Unified PCI-BDF-ordered GPU inventory across enabled vendor backends.

@@ -9,7 +9,7 @@ use arc_swap::ArcSwap;
 use rand::Rng;
 use serde_json::Value;
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tominer_core::config::ResolvedConfig;
 use tominer_core::protocol::{ActiveJob, PoolIdentity, PoolUri, VerifiedShare};
 use tominer_core::share_lifecycle::{ShareCounters, UNACK_WARN_SECS};
@@ -24,8 +24,9 @@ use crate::session::{
     DEFAULT_AUTH_TIMEOUT, DEFAULT_JOB_TIMEOUT, DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_STATS_INTERVAL,
 };
 use crate::share_writer::{
-    ShareWriterConfig, ShareWriterHandle, StratumDialect, DEFAULT_CONTROL_CAPACITY,
-    DEFAULT_MAX_NO_SUBMIT_RESPONSES, DEFAULT_SHARE_CAPACITY, DEFAULT_WRITE_STALL_TIMEOUT,
+    ShareOutcomeEvent, ShareWriterConfig, ShareWriterHandle, StratumDialect,
+    DEFAULT_CONTROL_CAPACITY, DEFAULT_MAX_NO_SUBMIT_RESPONSES, DEFAULT_MAX_REJECTS,
+    DEFAULT_SHARE_CAPACITY, DEFAULT_WRITE_STALL_TIMEOUT,
 };
 
 /// Default backoff ceiling (`60 s`).
@@ -84,6 +85,9 @@ pub struct PoolManagerConfig {
     pub write_stall_timeout: Duration,
     pub unack_warn_secs: u64,
     pub max_no_submit_responses: u32,
+    pub max_rejects: u32,
+    pub max_difficulty: Option<f64>,
+    pub diff_factor: Option<f64>,
     pub connector: ConnectorConfig,
 }
 
@@ -111,6 +115,9 @@ impl PoolManagerConfig {
             write_stall_timeout: DEFAULT_WRITE_STALL_TIMEOUT,
             unack_warn_secs: UNACK_WARN_SECS,
             max_no_submit_responses: DEFAULT_MAX_NO_SUBMIT_RESPONSES,
+            max_rejects: cfg.max_rejects,
+            max_difficulty: cfg.max_difficulty,
+            diff_factor: cfg.diff_factor,
             connector: ConnectorConfig {
                 proxy: cfg.proxy.clone(),
                 doh_mode: cfg.dns_over_https,
@@ -143,6 +150,9 @@ impl PoolManagerConfig {
             write_stall_timeout: DEFAULT_WRITE_STALL_TIMEOUT,
             unack_warn_secs: UNACK_WARN_SECS,
             max_no_submit_responses: DEFAULT_MAX_NO_SUBMIT_RESPONSES,
+            max_rejects: DEFAULT_MAX_REJECTS,
+            max_difficulty: None,
+            diff_factor: None,
             connector: ConnectorConfig::default(),
         }
     }
@@ -160,12 +170,15 @@ impl PoolManagerConfig {
             report_stats: self.report_stats,
             stats_interval: self.stats_interval,
             auth_timeout: self.auth_timeout,
+            max_difficulty: self.max_difficulty,
+            diff_factor: self.diff_factor,
             share_writer: ShareWriterConfig {
                 control_capacity: DEFAULT_CONTROL_CAPACITY,
                 share_capacity: DEFAULT_SHARE_CAPACITY,
                 write_stall_timeout: self.write_stall_timeout,
                 unack_warn_secs: self.unack_warn_secs,
                 max_no_submit_responses: self.max_no_submit_responses,
+                max_rejects: self.max_rejects,
                 send_stales: self.send_stales,
                 dry_run: self.dry_run,
             },
@@ -190,9 +203,16 @@ pub struct PoolManagerHandle {
     scheduled_off_tx: Arc<watch::Sender<bool>>,
     paused_tx: Arc<watch::Sender<bool>>,
     stats_payload: Arc<Mutex<Value>>,
+    share_outcome_tx: broadcast::Sender<ShareOutcomeEvent>,
 }
 
 impl PoolManagerHandle {
+    /// Subscribes to exact `req_id`-attributed `(PciBusId, ShareOutcome)` events emitted by
+    /// `share_writer`.
+    pub fn subscribe_share_outcomes(&self) -> broadcast::Receiver<ShareOutcomeEvent> {
+        self.share_outcome_tx.subscribe()
+    }
+
     /// Shared lock-free pool runtime snapshot for `GET /summary` and `GET /control/state`.
     pub fn runtime_snapshot(&self) -> Arc<ArcSwap<PoolRuntimeSnapshot>> {
         Arc::clone(&self.runtime_snapshot)
@@ -340,6 +360,7 @@ impl PoolManager {
         let (scheduled_off_tx, scheduled_off_rx) = watch::channel(false);
         let (paused_tx, paused_rx) = watch::channel(false);
         let stats_payload = Arc::new(Mutex::new(Value::Object(Default::default())));
+        let (share_outcome_tx, _) = broadcast::channel(256);
 
         let handle = PoolManagerHandle {
             pools: Arc::new(config.pools.clone()),
@@ -351,6 +372,7 @@ impl PoolManager {
             scheduled_off_tx: Arc::new(scheduled_off_tx),
             paused_tx: Arc::new(paused_tx),
             stats_payload: Arc::clone(&stats_payload),
+            share_outcome_tx: share_outcome_tx.clone(),
         };
 
         let ctx = Arc::new(SessionContext {
@@ -362,6 +384,7 @@ impl PoolManager {
             all_gpus_paused_rx: paused_rx,
             stats_payload,
             challenge_solver,
+            share_outcome_tx,
         });
 
         let task = tokio::spawn(run_pool_manager(
@@ -679,6 +702,30 @@ async fn run_pool_manager(
             }
             match out.reason {
                 SessionExitReason::Drained => continue,
+                SessionExitReason::MaxRejectsExceeded
+                | SessionExitReason::MaxDifficultyExceeded { .. } => {
+                    warn!(
+                        pool = %config.pools[active_idx],
+                        reason = ?out.reason,
+                        "Stratum QoL guard triggered; failing over"
+                    );
+                    if config.pools.len() > 1 {
+                        active_idx = (active_idx + 1) % config.pools.len();
+                        consecutive_failures = 0;
+                        backup_entered_at = if active_idx > 0 {
+                            Some(Instant::now())
+                        } else {
+                            None
+                        };
+                        set_snapshot_pool(
+                            &ctx.runtime_snapshot,
+                            active_idx,
+                            &config.pools[active_idx],
+                            false,
+                        );
+                        continue;
+                    }
+                }
                 other => {
                     warn!(pool = %config.pools[active_idx], reason = ?other, "Stratum session ended; scheduling reconnect");
                 }

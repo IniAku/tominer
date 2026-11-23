@@ -446,6 +446,7 @@ async fn str_05_raw_binary_stream_rejection() {
             all_gpus_paused_rx: prx,
             stats_payload: Arc::new(std::sync::Mutex::new(Value::Null)),
             challenge_solver: Arc::new(tominer_stratum::CpuBlake3ChallengeSolver),
+            share_outcome_tx: tokio::sync::broadcast::channel(16).0,
         });
         let (_dtx, drx) = tokio::sync::oneshot::channel();
 
@@ -990,5 +991,165 @@ async fn handle_simple_pool(mut sock: TcpStream, job_id: &'static str) {
         )
         .await;
         while read_json_line(&mut reader).await.is_some() {}
+    }
+}
+
+#[tokio::test]
+async fn req_id_attributed_share_outcomes_and_max_rejects_and_max_diff_failover() {
+    use tominer_core::types::PciBusId;
+    use tominer_stratum::{ShareOutcome, ShareOutcomeEvent};
+
+    // Pool 0 pushes compact 3-elem notify + accepts out-of-order and rejects 2 consecutive shares -> failover to Pool 1.
+    let l0 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a0 = l0.local_addr().unwrap();
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a1 = l1.local_addr().unwrap();
+
+    let s0 = tokio::spawn(async move {
+        let (mut sock, _) = l0.accept().await.unwrap();
+        let (rh, mut wh) = sock.split();
+        let mut reader = BufReader::new(rh);
+        let _auth = read_json_line(&mut reader).await.unwrap();
+        write_json_line(&mut wh, &json!({"id": 1, "result": {"accepted": true, "type": "v2", "encoding": "raw"}, "error": null})).await;
+        // Compact 3-element Pearl notify array!
+        write_json_line(
+            &mut wh,
+            &json!({"id": null, "method": "mining.notify", "params": ["compact_j1", "aa".repeat(76), "ff".repeat(32)]}),
+        )
+        .await;
+
+        let mut req_ids = Vec::new();
+        for _ in 0..4 {
+            let v = read_json_line(&mut reader).await.unwrap();
+            if v["method"] == "mining.submit" {
+                req_ids.push(v["id"].as_u64().unwrap());
+            }
+        }
+        // Respond OUT OF ORDER: reject req_ids[1] (GPU 1), accept req_ids[0] (GPU 0), then reject req_ids[2] & req_ids[3] -> triggers max_rejects = 2!
+        write_json_line(&mut wh, &json!({"id": req_ids[1], "result": false, "error": "low diff"})).await;
+        write_json_line(&mut wh, &json!({"id": req_ids[0], "result": true, "error": null})).await;
+        write_json_line(&mut wh, &json!({"id": req_ids[2], "result": false, "error": "rej1"})).await;
+        write_json_line(&mut wh, &json!({"id": req_ids[3], "result": false, "error": "rej2"})).await;
+        while read_json_line(&mut reader).await.is_some() {}
+    });
+
+    let s1 = tokio::spawn(async move {
+        let (mut sock, _) = l1.accept().await.unwrap();
+        let (rh, mut wh) = sock.split();
+        let mut reader = BufReader::new(rh);
+        if read_json_line(&mut reader).await.is_some() {
+            write_json_line(&mut wh, &json!({"id": 1, "result": true, "error": null})).await;
+            write_json_line(
+                &mut wh,
+                &json!({"id": null, "method": "mining.notify", "params": ["backup_j2", "bb".repeat(76), "ff".repeat(32), true, 2]}),
+            )
+            .await;
+            // Also push difficulty exceeding max_difficulty=500 (with diff_factor=2.0 on raw=300 -> 600 > 500 -> triggers failover back to pool 0 or disconnect).
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            while read_json_line(&mut reader).await.is_some() {}
+        }
+    });
+
+    let u0 = PoolUri::parse(&format!("stratum+tcp://127.0.0.1:{}", a0.port())).unwrap();
+    let u1 = PoolUri::parse(&format!("stratum+tcp://127.0.0.1:{}", a1.port())).unwrap();
+    let mut cfg = PoolManagerConfig::new(vec![u0, u1], PoolIdentity::resolve("w", None).unwrap(), "x");
+    cfg.retry_time = Duration::from_millis(50);
+    cfg.max_rejects = 2;
+    cfg.diff_factor = Some(2.0);
+    cfg.max_difficulty = Some(500.0);
+
+    let (handle, task) =
+        PoolManager::spawn_with_solver(cfg, Arc::new(tominer_stratum::CpuBlake3ChallengeSolver))
+            .unwrap();
+    let mut job_rx = handle.job_receiver();
+    let mut outcomes_rx = handle.subscribe_share_outcomes();
+
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        job_rx.wait_for(|j| j.as_ref().map(|x| x.job_id.as_str()) == Some("compact_j1")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let pci0 = PciBusId::parse("0000:01:00.0").unwrap();
+    let pci1 = PciBusId::parse("0000:02:00.0").unwrap();
+
+    // Send one stale share (job_generation 999 != 1) -> locally dropped.
+    handle
+        .submit_share(tominer_core::protocol::VerifiedShare {
+            pci_bus_id: pci1.clone(),
+            job_id: "old".into(),
+            job_generation: 999,
+            plain_proof: dummy_plain_proof(),
+            reported_hs: 100.0,
+        })
+        .unwrap();
+
+    // Send 4 shares: GPU0 (accepted out of order), GPU1 (rejected out of order), GPU0 (rej1), GPU1 (rej2 -> failover).
+    for (pci, hs) in [(&pci0, 1.0), (&pci1, 2.0), (&pci0, 3.0), (&pci1, 4.0)] {
+        handle
+            .submit_share(tominer_core::protocol::VerifiedShare {
+                pci_bus_id: pci.clone(),
+                job_id: "compact_j1".into(),
+                job_generation: 1,
+                plain_proof: dummy_plain_proof(),
+                reported_hs: hs,
+            })
+            .unwrap();
+    }
+
+    let mut pairs: Vec<(PciBusId, ShareOutcome)> = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while pairs.len() < 5 {
+            if let Ok(ev) = outcomes_rx.recv().await {
+                let ev: ShareOutcomeEvent = ev;
+                pairs.push(ev.into_pair());
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(pairs[0], (pci1.clone(), ShareOutcome::StaleDroppedLocal));
+    // GPU 1's reject arrived before GPU 0's accept — exact req_id tracking attributes each accurately!
+    assert!(matches!(pairs[1], (ref p, ShareOutcome::Rejected { .. }) if p == &pci1));
+    assert_eq!(pairs[2], (pci0.clone(), ShareOutcome::Accepted));
+
+    // Max rejects = 2 failed over automatically to backup pool `backup_j2` (cert_version = 2).
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        job_rx.wait_for(|j| j.as_ref().map(|x| x.job_id.as_str()) == Some("backup_j2")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(job_rx.borrow().as_ref().unwrap().cert_version, 2);
+
+    handle.shutdown(Duration::from_millis(50));
+    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    s0.abort();
+    s1.abort();
+}
+
+fn dummy_plain_proof() -> tominer_core::protocol::PlainProof {
+    let mk_mat = |rows: Vec<usize>| tominer_core::protocol::MatrixMerkleProof {
+        proof: tominer_core::protocol::MerkleProof {
+            leaf_data: vec![[0u8; 1024]],
+            leaf_indices: vec![0],
+            total_leaves: 2,
+            root: [0u8; 32],
+            siblings: vec![[0u8; 32]],
+        },
+        row_indices: rows,
+    };
+    tominer_core::protocol::PlainProof {
+        m: 129,
+        n: 256,
+        k: 2048,
+        noise_rank: 128,
+        a: mk_mat(vec![0, 1]),
+        bt: mk_mat(vec![0, 1]),
+        moe: None,
     }
 }

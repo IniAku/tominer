@@ -28,6 +28,10 @@ pub async fn metrics(State(state): State<Arc<ApiState>>) -> Response {
     out.push_str("# TYPE prl_miner_uptime_seconds gauge\n");
     let _ = writeln!(out, "prl_miner_uptime_seconds {}", snap.uptime);
 
+    out.push_str("# HELP tominer_rig_hashrate_hs Rig-wide PearlHash rate in 1x protocol MACs/s (tiles/s * DAF).\n");
+    out.push_str("# TYPE tominer_rig_hashrate_hs gauge\n");
+    let _ = writeln!(out, "tominer_rig_hashrate_hs {:.2}", snap.hashrate);
+
     // 2. Pool state
     out.push_str("# HELP prl_pool_connected 1 when connected and authorized to the active pool.\n");
     out.push_str("# TYPE prl_pool_connected gauge\n");
@@ -53,7 +57,7 @@ pub async fn metrics(State(state): State<Arc<ApiState>>) -> Response {
 
     if !snap.gpus.is_empty() {
         // 3. Per-GPU hashrate
-        out.push_str("# HELP prl_gpu_hashrate_hs Instant/EWMA PearlHash rate in H/s.\n");
+        out.push_str("# HELP prl_gpu_hashrate_hs Instant/EWMA PearlHash rate in 1x protocol MACs/s (tiles/s * DAF).\n");
         out.push_str("# TYPE prl_gpu_hashrate_hs gauge\n");
         for g in &snap.gpus {
             let _ = writeln!(

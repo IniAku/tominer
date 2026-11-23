@@ -841,6 +841,21 @@ pub struct CliOverrides {
     pub reboot_script: Option<PathBuf>,
 }
 
+/// Optional Wave-2 CLI overrides kept separate from [`CliOverrides`] so legacy callers constructing
+/// full `CliOverrides` struct literals keep compiling cleanly.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ExtendedCliOverrides {
+    pub vram_budget_mib: Option<u64>,
+    pub max_rejects: Option<u32>,
+    pub max_difficulty: Option<f64>,
+    pub diff_factor: Option<f64>,
+    pub watchdog_script: Option<PathBuf>,
+    pub devices_pci: Option<Vec<String>>,
+    pub no_reset_on_exit: Option<bool>,
+    pub iter_profile: Option<bool>,
+    pub force_mclock_810: Option<bool>,
+}
+
 /// Fully resolved and validated runtime configuration produced by [`resolve_config`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedConfig {
@@ -855,6 +870,9 @@ pub struct ResolvedConfig {
     pub retry_time_secs: u64,
     pub main_pool_reconnect_secs: u64,
     pub report_stats: bool,
+    pub max_rejects: u32,
+    pub max_difficulty: Option<f64>,
+    pub diff_factor: Option<f64>,
 
     pub dns_over_https: DnsOverHttpsMode,
     pub doh_urls: Vec<String>,
@@ -912,6 +930,12 @@ pub struct ResolvedConfig {
 
     pub startup_script: Option<PathBuf>,
     pub reboot_script: Option<PathBuf>,
+    pub watchdog_script: Option<PathBuf>,
+    pub vram_budget_mib: Option<u64>,
+    pub devices_pci: Option<Vec<String>>,
+    pub no_reset_on_exit: bool,
+    pub iter_profile: bool,
+    pub force_mclock_810: bool,
 
     pub provenance: ConfigProvenance,
     pub active_overlay_oc: Option<std::collections::BTreeMap<String, OverlayGpuOc>>,
@@ -926,6 +950,19 @@ pub fn resolve_config(
     toml_cfg: Option<&TomlConfig>,
     env: &EnvConfig,
 ) -> Result<ResolvedConfig, ConfigError> {
+    resolve_config_with_ext(cli, None, overlay, toml_cfg, env)
+}
+
+/// Extended version of [`resolve_config`] accepting optional [`ExtendedCliOverrides`].
+pub fn resolve_config_with_ext(
+    cli: &CliOverrides,
+    ext_cli: Option<&ExtendedCliOverrides>,
+    overlay: Option<&ConfigOverlay>,
+    toml_cfg: Option<&TomlConfig>,
+    env: &EnvConfig,
+) -> Result<ResolvedConfig, ConfigError> {
+    let default_ext = ExtendedCliOverrides::default();
+    let ext = ext_cli.unwrap_or(&default_ext);
     let mut prov = ConfigProvenance::new();
 
     // 1. Resolve API bind, key, and control flags first so we can gate overlay sections.
@@ -1178,6 +1215,53 @@ pub fn resolve_config(
         false,
     );
     prov.set("report_stats", src);
+
+    let (max_rejects, src) = pick4_default(
+        ext.max_rejects,
+        None,
+        toml_cfg.and_then(|t| t.pool.max_rejects),
+        env.max_rejects,
+        5,
+    );
+    if max_rejects > 10_000 {
+        return Err(ConfigError::SyntaxOrRange {
+            field: "max_rejects".to_string(),
+            detail: format!("{max_rejects} exceeds max 10000"),
+        });
+    }
+    prov.set("max_rejects", src);
+
+    let (max_difficulty, src) = pick4(
+        ext.max_difficulty,
+        None,
+        toml_cfg.and_then(|t| t.pool.max_difficulty),
+        env.max_difficulty,
+    );
+    if let Some(md) = max_difficulty {
+        if !md.is_finite() || md <= 0.0 {
+            return Err(ConfigError::SyntaxOrRange {
+                field: "max_difficulty".to_string(),
+                detail: format!("{md} must be finite and > 0"),
+            });
+        }
+    }
+    prov.set("max_difficulty", src);
+
+    let (diff_factor, src) = pick4(
+        ext.diff_factor,
+        None,
+        toml_cfg.and_then(|t| t.pool.diff_factor),
+        env.diff_factor,
+    );
+    if let Some(df) = diff_factor {
+        if !df.is_finite() || df <= 0.0 {
+            return Err(ConfigError::SyntaxOrRange {
+                field: "diff_factor".to_string(),
+                detail: format!("{df} must be finite and > 0"),
+            });
+        }
+    }
+    prov.set("diff_factor", src);
 
     // 4. Network (DoH & SOCKS5).
     let (doh_mode_raw, src) = pick4_default(
@@ -1728,6 +1812,92 @@ pub fn resolve_config(
         })?;
     }
 
+    let (watchdog_script, src) = pick4(
+        ext.watchdog_script.clone(),
+        None,
+        toml_cfg
+            .and_then(|t| t.tuning.watchdog_script.clone())
+            .filter(|p| !p.as_os_str().is_empty()),
+        env.watchdog_script.clone(),
+    );
+    if let Some(ref p) = watchdog_script {
+        validate_hook_path(p).map_err(|e| ConfigError::HookError {
+            detail: e.to_string(),
+        })?;
+    }
+    prov.set("watchdog_script", src);
+
+    let (vram_budget_mib, src) = pick4(
+        ext.vram_budget_mib,
+        None,
+        toml_cfg.and_then(|t| t.tuning.vram_budget_mib),
+        env.vram_budget_mib,
+    );
+    if let Some(0) = vram_budget_mib {
+        return Err(ConfigError::SyntaxOrRange {
+            field: "vram_budget_mib".to_string(),
+            detail: "vram_budget_mib must be > 0 MiB".to_string(),
+        });
+    }
+    prov.set("vram_budget_mib", src);
+
+    let (devices_pci_raw, src) = pick4(
+        ext.devices_pci.clone(),
+        None,
+        toml_cfg.and_then(|t| t.tuning.devices_pci.clone()),
+        env.devices_pci.clone(),
+    );
+    let devices_pci = match devices_pci_raw {
+        Some(list) => {
+            if list.is_empty() {
+                return Err(ConfigError::SyntaxOrRange {
+                    field: "devices_pci".to_string(),
+                    detail: "devices_pci must contain at least one PCI bus ID".to_string(),
+                });
+            }
+            let mut normalized = Vec::with_capacity(list.len());
+            for raw in list {
+                let pci = crate::types::PciBusId::parse(&raw).map_err(|e| {
+                    ConfigError::SyntaxOrRange {
+                        field: "devices_pci".to_string(),
+                        detail: e.to_string(),
+                    }
+                })?;
+                normalized.push(pci.to_string());
+            }
+            Some(normalized)
+        }
+        None => None,
+    };
+    prov.set("devices_pci", src);
+
+    let (no_reset_on_exit, src) = pick4_default(
+        ext.no_reset_on_exit,
+        None,
+        toml_cfg.and_then(|t| t.tuning.no_reset_on_exit),
+        env.no_reset_on_exit,
+        false,
+    );
+    prov.set("no_reset_on_exit", src);
+
+    let (iter_profile, src) = pick4_default(
+        ext.iter_profile,
+        None,
+        toml_cfg.and_then(|t| t.tuning.iter_profile),
+        env.iter_profile,
+        false,
+    );
+    prov.set("iter_profile", src);
+
+    let (force_mclock_810, src) = pick4_default(
+        ext.force_mclock_810,
+        None,
+        toml_cfg.and_then(|t| t.tuning.force_mclock_810),
+        env.force_mclock_810,
+        false,
+    );
+    prov.set("force_mclock_810", src);
+
     Ok(ResolvedConfig {
         pools,
         identity,
@@ -1740,6 +1910,9 @@ pub fn resolve_config(
         retry_time_secs,
         main_pool_reconnect_secs,
         report_stats,
+        max_rejects,
+        max_difficulty,
+        diff_factor,
         dns_over_https,
         doh_urls,
         proxy,
@@ -1790,6 +1963,12 @@ pub fn resolve_config(
         tune_loss_pct,
         startup_script,
         reboot_script,
+        watchdog_script,
+        vram_budget_mib,
+        devices_pci,
+        no_reset_on_exit,
+        iter_profile,
+        force_mclock_810,
         provenance: prov,
         active_overlay_oc,
     })
@@ -2177,6 +2356,61 @@ mod tests {
         c.gpu_vddc_offset = Some("50".into());
         assert_eq!(
             resolve_config(&c, None, None, &env).unwrap_err().exit_code(),
+            EXIT_CLI_ERROR
+        );
+    }
+
+    #[test]
+    fn extended_config_defaults_validation_and_env_override() {
+        let env = EnvConfig::default();
+        let c = base_cli();
+        let resolved = resolve_config(&c, None, None, &env).unwrap();
+        assert_eq!(resolved.max_rejects, 5);
+        assert_eq!(resolved.vram_budget_mib, None);
+        assert_eq!(resolved.max_difficulty, None);
+        assert_eq!(resolved.diff_factor, None);
+        assert_eq!(resolved.watchdog_script, None);
+        assert_eq!(resolved.devices_pci, None);
+        assert!(!resolved.no_reset_on_exit);
+        assert!(!resolved.iter_profile);
+        assert!(!resolved.force_mclock_810);
+
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("TOMINER_VRAM_BUDGET_MIB".into(), "4096".into());
+        vars.insert("TOMINER_MAX_REJECTS".into(), "8".into());
+        vars.insert("TOMINER_MAX_DIFFICULTY".into(), "1e6".into());
+        vars.insert("TOMINER_DIFF_FACTOR".into(), "0.5".into());
+        vars.insert("TOMINER_DEVICES_PCI".into(), "09:00.0,0000:0A:00.1".into());
+        vars.insert("TOMINER_NO_RESET_ON_EXIT".into(), "true".into());
+        vars.insert("TOMINER_ITER_PROFILE".into(), "1".into());
+        vars.insert("TOMINER_FORCE_MCLOCK_810".into(), "yes".into());
+        let env2 = EnvConfig::from_env_map(&vars).unwrap();
+
+        let ext = ExtendedCliOverrides {
+            max_rejects: Some(3),
+            ..Default::default()
+        };
+        let resolved2 = resolve_config_with_ext(&c, Some(&ext), None, None, &env2).unwrap();
+        assert_eq!(resolved2.vram_budget_mib, Some(4096));
+        assert_eq!(resolved2.max_rejects, 3);
+        assert_eq!(resolved2.max_difficulty, Some(1e6));
+        assert_eq!(resolved2.diff_factor, Some(0.5));
+        assert_eq!(
+            resolved2.devices_pci,
+            Some(vec!["0000:09:00.0".to_string(), "0000:0a:00.1".to_string()])
+        );
+        assert!(resolved2.no_reset_on_exit);
+        assert!(resolved2.iter_profile);
+        assert!(resolved2.force_mclock_810);
+
+        let bad_ext = ExtendedCliOverrides {
+            devices_pci: Some(vec!["not_a_pci".into()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_config_with_ext(&c, Some(&bad_ext), None, None, &env)
+                .unwrap_err()
+                .exit_code(),
             EXIT_CLI_ERROR
         );
     }

@@ -1,7 +1,11 @@
 //! PearlHash / NoisyGEMM geometry validation and qualified pool profiles.
 
-use tominer_core::protocol::{PearlMiningParams, ProtocolError};
-use tominer_hal::PearlGeometry;
+use tominer_core::protocol::{PearlMiningConfig, PearlMiningParams, ProtocolError};
+use tominer_hal::{GpuArch, PearlGeometry};
+
+/// Minimum VRAM headroom reserved for the driver, display server, and pinned host/graph staging
+/// when running `vram-guard` auto-geometry selection (`512 MiB`).
+pub const VRAM_GUARD_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Constant zero-seed prefix region length (`8,192 B` = `8 * 1,024 B` BLAKE3 chunks).
 pub const ZERO_SEED_REGION_BYTES: usize = 8_192;
@@ -23,7 +27,7 @@ pub const PEARL_MAX_K: u32 = 65_536;
 pub enum QualifiedProfile {
     /// Canonical default architecture (`4097 x 32768 x 4096`, `h=16, w=16`).
     DefaultArch,
-    /// Deep-K mainnet pool geometry (`m=5121`, `searchM=5120`, `N=261120`, `K=32768`, `h=8, w=16`).
+    /// Deep-K strided `16x12` compact128 geometry (`m=5121`, `searchM=5120`, `N=261120`, `K=32768`, `h=16, w=12`).
     Gen16x12,
     /// Standard mainnet K=8192 (`m=4097`, `searchM=4096`, `N=262144`, `K=8192`, `h=8, w=16`).
     Main8192,
@@ -45,8 +49,8 @@ impl QualifiedProfile {
                 n: 261_120,
                 k: 32_768,
                 rank: PEARL_RANK,
-                rows_pattern: 8,
-                cols_pattern: 16,
+                rows_pattern: 16,
+                cols_pattern: 12,
             },
             Self::Main8192 => PearlMiningParams {
                 m: 4_097,
@@ -86,6 +90,217 @@ impl QualifiedProfile {
     /// Searchable row count `0..search_m()` (multiple of `rows_pattern`, keeping row `m - 1` disjoint).
     pub const fn search_m(self) -> u32 {
         self.params().search_m()
+    }
+
+    /// Returns the full [`PearlMiningConfig`] including canonical strided pattern specs for
+    /// [`Self::Gen16x12`] and contiguous defaults for all other profiles.
+    pub fn mining_config(self) -> PearlMiningConfig {
+        let p = self.params();
+        match self {
+            Self::Gen16x12 => PearlMiningConfig::with_strided_16x12(p),
+            _ => PearlMiningConfig::from_params(p),
+        }
+    }
+}
+
+/// Output of `vram-guard` per-GPU geometry selection ([`select_auto_geometry`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoGeometrySelection {
+    pub config: PearlMiningConfig,
+    pub compact128: bool,
+    pub estimated_vram_bytes: u64,
+    pub effective_budget_bytes: u64,
+}
+
+impl AutoGeometrySelection {
+    /// Returns the scalar [`PearlMiningParams`] of the selected geometry.
+    pub const fn params(&self) -> PearlMiningParams {
+        self.config.params
+    }
+}
+
+/// Estimates total GPU VRAM footprint (basis/dense matrices + streaming Merkle buffers) for
+/// `params` under either `compact128` basis storage or dense `A`/`B_T` materialization.
+pub const fn estimate_vram_bytes(params: &PearlMiningParams, compact128: bool) -> u64 {
+    let search_m = params.search_m() as u64;
+    let n = params.n as u64;
+    let k = params.k as u64;
+    let rank = params.rank as u64;
+
+    if compact128 {
+        // U_B (N * 128) + up to 4 in-flight nonce U_A slots + pair tables/schedules + bounded 64 MiB
+        // streaming Merkle workspace (48 MiB on smaller K).
+        let u_b = n.saturating_mul(rank);
+        let u_a_slots = 4u64.saturating_mul(search_m).saturating_mul(rank);
+        let pair_tables = 16u64.saturating_mul(k);
+        let merkle_stream_ws = if k >= 16_384 {
+            64 * 1024 * 1024
+        } else {
+            32 * 1024 * 1024
+        };
+        u_b.saturating_add(u_a_slots)
+            .saturating_add(pair_tables)
+            .saturating_add(merkle_stream_ws)
+    } else {
+        // Dense noise_a (search_m * K) + noise_b_t (N * K) + 2x leaf CV folding buffer + 16 MiB overhead.
+        let noise_a = search_m.saturating_mul(k);
+        let noise_b_t = n.saturating_mul(k);
+        let a_leaves = a_leaf_count(params);
+        let b_leaves = b_leaf_count(params);
+        let max_leaves = if a_leaves > b_leaves {
+            a_leaves
+        } else {
+            b_leaves
+        };
+        let merkle_buf = max_leaves.saturating_mul(64);
+        noise_a
+            .saturating_add(noise_b_t)
+            .saturating_add(merkle_buf)
+            .saturating_add(16 * 1024 * 1024)
+    }
+}
+
+/// Computes effective VRAM budget in bytes after reserving `VRAM_GUARD_HEADROOM_BYTES` (`512 MiB`)
+/// and capping by optional user `--vram-budget` (`MiB`).
+pub const fn effective_vram_budget_bytes(
+    free_vram_bytes: u64,
+    vram_budget_mib: Option<u64>,
+) -> u64 {
+    let free_after_headroom = free_vram_bytes.saturating_sub(VRAM_GUARD_HEADROOM_BYTES);
+    match vram_budget_mib {
+        Some(mib) => {
+            let user_cap = mib.saturating_mul(1024 * 1024);
+            if free_after_headroom < user_cap {
+                free_after_headroom
+            } else {
+                user_cap
+            }
+        }
+        None => free_after_headroom,
+    }
+}
+
+const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+const fn lcm_u32(a: u32, b: u32) -> u32 {
+    if a == 0 || b == 0 {
+        0
+    } else {
+        (a / gcd_u32(a, b)).saturating_mul(b)
+    }
+}
+
+fn try_scale_n_to_fit(
+    mut base: PearlMiningParams,
+    n_min: u32,
+    compact128: bool,
+    budget: u64,
+) -> Option<(PearlMiningParams, u64)> {
+    let step = lcm_u32(256, base.cols_pattern).max(256);
+    // Walk downward monotonically from base.n to n_min keeping divisibility by lcm(256, cols_pattern).
+    let mut n = (base.n / step) * step;
+    while n >= n_min.max(step) {
+        base.n = n;
+        if base.validate().is_ok() {
+            let est = estimate_vram_bytes(&base, compact128);
+            if est <= budget {
+                return Some((base, est));
+            }
+        }
+        if n == step || n <= n_min {
+            break;
+        }
+        n = n.saturating_sub(step);
+    }
+    None
+}
+
+/// `vram-guard` auto-geometry selector per spec §4 `P0-2`.
+///
+/// When the pool has not pushed `pearl.set_mining_params`, selects the highest-efficiency qualified
+/// `(M, N, K, rows_pattern, cols_pattern)` geometry for `(arch, free_vram_bytes, vram_budget_mib,
+/// has_compact128_lane)` after reserving `512 MiB` driver/display headroom.
+pub fn select_auto_geometry(
+    arch: GpuArch,
+    free_vram_bytes: u64,
+    vram_budget_mib: Option<u64>,
+    has_compact128_lane: bool,
+) -> AutoGeometrySelection {
+    let budget = effective_vram_budget_bytes(free_vram_bytes, vram_budget_mib);
+
+    match arch {
+        GpuArch::CudaSm(sm) if sm == 86 || sm == 89 || sm >= 120 => {
+            if has_compact128_lane {
+                // Step 384 (strided 16x12 period) & 256 -> lcm(384, 256) = 768.
+                let preferred = QualifiedProfile::Gen16x12.params();
+                if let Some((params, est)) = try_scale_n_to_fit(preferred, 768, true, budget) {
+                    return AutoGeometrySelection {
+                        config: PearlMiningConfig::with_strided_16x12(params),
+                        compact128: true,
+                        estimated_vram_bytes: est,
+                        effective_budget_bytes: budget,
+                    };
+                }
+            }
+            // Fallback to Main8192 -> DefaultArch -> SelfTestCompact when compact128 is absent or budget is extreme.
+            select_standard_fallback(budget, has_compact128_lane)
+        }
+        GpuArch::CudaSm(sm) if sm == 90 || sm == 100 || sm == 103 => {
+            // TMA 2x64 lane: try 393216 first, then 262144 scaling N down in 256-col steps.
+            let tma_wide = PearlMiningParams {
+                m: 4_097,
+                n: 393_216,
+                k: 4_096,
+                rank: PEARL_RANK,
+                rows_pattern: 2,
+                cols_pattern: 64,
+            };
+            if let Some((params, est)) =
+                try_scale_n_to_fit(tma_wide, 32_768, has_compact128_lane, budget)
+            {
+                return AutoGeometrySelection {
+                    config: PearlMiningConfig::from_params(params),
+                    compact128: has_compact128_lane,
+                    estimated_vram_bytes: est,
+                    effective_budget_bytes: budget,
+                };
+            }
+            select_standard_fallback(budget, has_compact128_lane)
+        }
+        _ => select_standard_fallback(budget, has_compact128_lane),
+    }
+}
+
+fn select_standard_fallback(budget: u64, has_compact128_lane: bool) -> AutoGeometrySelection {
+    let candidates = [
+        QualifiedProfile::Main8192.params(),
+        QualifiedProfile::DefaultArch.params(),
+        QualifiedProfile::SelfTestCompact.params(),
+    ];
+    for base in candidates {
+        let min_n = if base.n >= 32_768 { 16_384 } else { 256 };
+        if let Some((params, est)) = try_scale_n_to_fit(base, min_n, has_compact128_lane, budget) {
+            return AutoGeometrySelection {
+                config: PearlMiningConfig::from_params(params),
+                compact128: has_compact128_lane,
+                estimated_vram_bytes: est,
+                effective_budget_bytes: budget,
+            };
+        }
+    }
+    let fallback = QualifiedProfile::SelfTestCompact.params();
+    AutoGeometrySelection {
+        config: PearlMiningConfig::from_params(fallback),
+        compact128: has_compact128_lane,
+        estimated_vram_bytes: estimate_vram_bytes(&fallback, has_compact128_lane),
+        effective_budget_bytes: budget,
     }
 }
 
@@ -177,5 +392,57 @@ mod tests {
             assert!(a_leaf_count(&p) > 0);
             assert!(b_leaf_count(&p) > 0);
         }
+        let gen16 = QualifiedProfile::Gen16x12.params();
+        assert_eq!(gen16.rows_pattern, 16);
+        assert_eq!(gen16.cols_pattern, 12);
+        let cfg16 = QualifiedProfile::Gen16x12.mining_config();
+        assert!(cfg16.validate().is_ok());
+        assert!(cfg16.rows_pattern_spec.is_some());
+        assert!(cfg16.cols_pattern_spec.is_some());
+    }
+
+    #[test]
+    fn vram_guard_auto_geometry_selection_fits_profiles_and_scales_budget() {
+        // sm_89 / sm_120 with compact128 picks Gen16x12 strided 16x12 (< 120 MiB VRAM).
+        let rtx5070 = select_auto_geometry(GpuArch::CudaSm(120), 12 * 1024 * 1024 * 1024, None, true);
+        assert_eq!(rtx5070.params(), QualifiedProfile::Gen16x12.params());
+        assert!(rtx5070.compact128);
+        assert!(rtx5070.estimated_vram_bytes < 120 * 1024 * 1024);
+        assert!(rtx5070.config.rows_pattern_spec.is_some());
+
+        // sm_90 TMA lane picks 2x64 wide profile on large VRAM.
+        let h100 = select_auto_geometry(GpuArch::CudaSm(90), 24 * 1024 * 1024 * 1024, None, false);
+        assert_eq!(h100.params().rows_pattern, 2);
+        assert_eq!(h100.params().cols_pattern, 64);
+        assert_eq!(h100.params().n, 393_216);
+
+        // AMD RDNA2 (RX 6700 XT, 12 GiB) dense path fits Main8192 (4097 x 262144 x 8192, 8x16).
+        let rx6700xt = select_auto_geometry(
+            GpuArch::AmdGfx {
+                major: 10,
+                minor: 3,
+                stepping: 1,
+            },
+            12 * 1024 * 1024 * 1024,
+            None,
+            false,
+        );
+        assert_eq!(rx6700xt.params(), QualifiedProfile::Main8192.params());
+        assert!(!rx6700xt.compact128);
+
+        // Tight vram_budget_mib (1200 MiB) on dense path scales N down below 262144 while fitting budget.
+        let constrained = select_auto_geometry(
+            GpuArch::AmdGfx {
+                major: 10,
+                minor: 3,
+                stepping: 1,
+            },
+            12 * 1024 * 1024 * 1024,
+            Some(1_200),
+            false,
+        );
+        assert!(constrained.params().validate().is_ok());
+        assert!(constrained.params().n < 262_144);
+        assert!(constrained.estimated_vram_bytes <= 1_200 * 1024 * 1024);
     }
 }

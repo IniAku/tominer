@@ -33,7 +33,7 @@ const fn default_schema_version() -> u32 {
 }
 
 /// `[pool]` table in `config.toml`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TomlPoolConfig {
     pub urls: Option<Vec<String>>,
@@ -48,6 +48,9 @@ pub struct TomlPoolConfig {
     pub retry_time: Option<String>,
     pub main_pool_reconnect: Option<String>,
     pub report_stats: Option<bool>,
+    pub max_rejects: Option<u32>,
+    pub max_difficulty: Option<f64>,
+    pub diff_factor: Option<f64>,
 }
 
 /// `[network]` table in `config.toml`.
@@ -112,6 +115,12 @@ pub struct TomlTuningConfig {
     pub gpu_sensors_disable: Option<bool>,
     pub startup_script: Option<PathBuf>,
     pub reboot_script: Option<PathBuf>,
+    pub watchdog_script: Option<PathBuf>,
+    pub vram_budget_mib: Option<u64>,
+    pub devices_pci: Option<Vec<String>>,
+    pub no_reset_on_exit: Option<bool>,
+    pub iter_profile: Option<bool>,
+    pub force_mclock_810: Option<bool>,
     #[serde(default)]
     pub logging: TomlLoggingConfig,
 }

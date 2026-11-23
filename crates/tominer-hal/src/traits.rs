@@ -110,6 +110,38 @@ pub trait GpuDevice: Send {
         override_profile: Option<LaneProfile>,
     ) -> Result<Box<dyn CompiledLane>, HalError>;
     fn vram_quarantine(&self) -> &dyn VramQuarantine;
+
+    /// Creates a calibrated adaptive event synchronizer bound to a new GPU event (`P0-4`).
+    fn create_event_sync(&self, policy: SyncPolicy) -> Result<Box<dyn EventSync>, HalError>;
+
+    /// Creates a reusable 2-slot ping-pong `(chunk, slot)` execution graph pool (`P0-4`).
+    fn create_ping_pong_graphs(
+        &self,
+        num_chunks: usize,
+    ) -> Result<Option<Box<dyn PingPongGraphs>>, HalError> {
+        let _ = num_chunks;
+        Ok(None)
+    }
+
+    /// Loads an optional `compact128` CUDA module (`cuda-sm{86,89,120}-compact128-v1` or
+    /// `cuda-ptx-compute80-compact128-v1`) if supported and present in `bundle` (`P0-1`).
+    fn load_compact128_module(
+        &self,
+        bundle: &VerifiedBundle,
+    ) -> Result<Option<(String, ModuleHandle)>, HalError> {
+        let _ = bundle;
+        Ok(None)
+    }
+
+    /// Pins compact128 `U_A` (`640 KiB * batch`) into the persisting L2 cache window on `stream`.
+    fn pin_basis_a_l2(
+        &self,
+        stream: StreamHandle,
+        u_a_base_ptr: u64,
+        u_a_bytes: usize,
+    ) -> Result<usize, HalError> {
+        self.configure_l2_persistence(stream, u_a_base_ptr, u_a_bytes, 1.0)
+    }
 }
 
 /// 3. Authenticated, architecture-routed GPU kernel bundle loaded into a GPU context.
@@ -127,10 +159,42 @@ pub trait CompiledLane: Send {
     fn macro_tile_dims(&self, tile_h: u32, tile_w: u32) -> (u32, u32) {
         (tile_h, tile_w)
     }
+    /// Returns `true` when this lane exposes the RDNA2 rank-128 basis-gather kernel (`P1-1`).
+    fn supports_basis_gather(&self) -> bool {
+        false
+    }
+    /// Returns `true` when this lane exposes RDNA4 WMMA variants (`Lean`/`Wave64`) (`P1-2`).
+    fn supports_rdna4_variants(&self) -> bool {
+        false
+    }
+    /// Optional preferred shared-memory / LDS carveout percentage for startup diagnostics.
+    fn smem_carveout_pct(&self) -> Option<u32> {
+        None
+    }
     fn build_execution_graph(
         &self,
         spec: &GraphBuildSpec,
     ) -> Result<Box<dyn ExecutionGraph>, HalError>;
+}
+
+/// 4b. Reusable 2-slot double-buffered `(chunk, slot)` CUDA/HIP execution graph pool (`P0-4`).
+pub trait PingPongGraphs: Send {
+    fn supports_graphs(&self) -> bool;
+    fn is_slot_captured(&self, chunk: usize, slot: usize) -> bool;
+    fn capture_and_upload_slot(
+        &mut self,
+        chunk: usize,
+        slot: usize,
+        stream: StreamHandle,
+        record_ops: &mut dyn FnMut() -> Result<(), HalError>,
+    ) -> Result<(), HalError>;
+    fn launch_slot(
+        &self,
+        chunk: usize,
+        slot: usize,
+        stream: StreamHandle,
+    ) -> Result<(), HalError>;
+    fn invalidate_all(&mut self);
 }
 
 /// 4. Pre-instantiated CUDA/HIP Graph with cooperative device-side cancellation.

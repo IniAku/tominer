@@ -9,7 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rayon::prelude::*;
 use thiserror::Error;
-use tominer_core::protocol::{ActiveJob, MerkleProof, PearlMiningParams, PlainProof, SeedDerivation};
+use tominer_core::protocol::{
+    ActiveJob, MerkleProof, PearlMiningConfig, PearlMiningParams, PeriodicPatternSpec, PlainProof,
+    SeedDerivation,
+};
 
 use crate::params::{MERKLE_CHUNK_BYTES, ZERO_SEED_CHUNKS, ZERO_SEED_REGION_BYTES};
 
@@ -160,6 +163,75 @@ impl PeriodicPattern {
         }
         let list: Vec<u32> = (0..len).collect();
         Self::from_list(&list).map_err(|e| VerifyError::InvalidParams(e))
+    }
+
+    /// Canonical hardware-aligned strided 16-row pattern for `128x384` compact128 CTAs:
+    /// `shape = [(1, 2), (8, 2), (32, 4)]` (period `128`, indices
+    /// `[0, 1, 8, 9, 32, 33, 40, 41, 64, 65, 72, 73, 96, 97, 104, 105]`).
+    pub const fn strided_16_rows() -> Self {
+        Self {
+            shape: [(1, 2), (8, 2), (32, 4)],
+        }
+    }
+
+    /// Canonical hardware-aligned strided 12-col pattern for `128x384` compact128 CTAs:
+    /// `shape = [(1, 2), (64, 6), (384, 1)]` (period `384`, indices
+    /// `[0, 1, 64, 65, 128, 129, 192, 193, 256, 257, 320, 321]`).
+    pub const fn strided_12_cols() -> Self {
+        Self {
+            shape: [(1, 2), (64, 6), (384, 1)],
+        }
+    }
+
+    /// Returns the canonical `(rows_pattern, cols_pattern)` pair for hardware-aligned `16x12`.
+    pub const fn strided_16x12() -> (Self, Self) {
+        (Self::strided_16_rows(), Self::strided_12_cols())
+    }
+
+    /// Converts a serializable [`PeriodicPatternSpec`] into a validated 3D [`PeriodicPattern`].
+    pub fn from_spec(spec: &PeriodicPatternSpec) -> Result<Self, VerifyError> {
+        spec.validate()
+            .map_err(|e| VerifyError::InvalidParams(e.to_string()))?;
+        if spec.strides.len() > Self::NUM_DIMS {
+            return Err(VerifyError::InvalidParams(format!(
+                "PeriodicPatternSpec has {} dims, expected <= {}",
+                spec.strides.len(),
+                Self::NUM_DIMS
+            )));
+        }
+        let mut shape = [(1u32, 1u32); Self::NUM_DIMS];
+        let mut period = 1u32;
+        for (i, &(stride, count)) in spec.strides.iter().enumerate() {
+            shape[i] = (stride, count);
+            period = stride.saturating_mul(count);
+        }
+        for slot in &mut shape[spec.strides.len()..] {
+            *slot = (period, 1);
+        }
+        let pat = Self { shape };
+        if !pat.is_valid() {
+            return Err(VerifyError::InvalidParams(format!(
+                "PeriodicPatternSpec {:?} is not canonical",
+                spec.strides
+            )));
+        }
+        Ok(pat)
+    }
+
+    /// Exports this [`PeriodicPattern`] to a serializable [`PeriodicPatternSpec`].
+    pub fn to_spec(&self) -> PeriodicPatternSpec {
+        PeriodicPatternSpec {
+            strides: self.shape.to_vec(),
+        }
+    }
+
+    /// Returns all valid base offsets `offset` within `[0, limit)` such that
+    /// `offset_is_valid(offset)` and every generated index `offset + max < limit`.
+    pub fn valid_offsets_in(&self, limit: u32) -> Vec<u32> {
+        let max_rel = self.max();
+        (0..limit)
+            .filter(|&off| off.saturating_add(max_rel) < limit && self.offset_is_valid(off))
+            .collect()
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
@@ -344,22 +416,88 @@ impl MiningConfiguration {
     pub const RESERVED_SIZE: usize = 32;
     pub const SERIALIZED_SIZE: usize = 52;
 
-    /// Builds a dense (`moe = None`) `MiningConfiguration` for contiguous tile `(rows_pattern, cols_pattern)`.
+    /// Builds a dense (`moe = None`) `MiningConfiguration` defaulting to contiguous tiles
+    /// `(rows_pattern, cols_pattern)` when only scalar dimensions are provided, while enforcing the
+    /// `rank >= 128` consensus guard.
     pub fn from_params(params: &PearlMiningParams) -> Result<Self, VerifyError> {
+        Self::from_explicit_patterns(params, None, None)
+    }
+
+    /// Builds a dense `MiningConfiguration` with optional explicit [`PeriodicPattern`] overrides,
+    /// defaulting each omitted side to [`PeriodicPattern::contiguous`].
+    pub fn from_explicit_patterns(
+        params: &PearlMiningParams,
+        rows_pattern: Option<PeriodicPattern>,
+        cols_pattern: Option<PeriodicPattern>,
+    ) -> Result<Self, VerifyError> {
         let rank: u16 = params
             .rank
             .try_into()
             .map_err(|_| VerifyError::InvalidParams(format!("rank {} overflows u16", params.rank)))?;
-        if rank == 0 {
-            return Err(VerifyError::InvalidParams("rank must be > 0".to_string()));
+        if (rank as usize) < PEARL_BASE_RANK || !rank.is_power_of_two() || (rank as usize) > 1024 {
+            return Err(VerifyError::InvalidParams(format!(
+                "rank {} violates consensus guard (must be power of two in {}..=1024)",
+                rank, PEARL_BASE_RANK
+            )));
         }
+        let rows_pattern = match rows_pattern {
+            Some(p) => {
+                if !p.is_valid() || p.size() != params.rows_pattern {
+                    return Err(VerifyError::InvalidParams(format!(
+                        "explicit rows_pattern size {} != params.rows_pattern {}",
+                        p.size(),
+                        params.rows_pattern
+                    )));
+                }
+                p
+            }
+            None => PeriodicPattern::contiguous(params.rows_pattern)?,
+        };
+        let cols_pattern = match cols_pattern {
+            Some(p) => {
+                if !p.is_valid() || p.size() != params.cols_pattern {
+                    return Err(VerifyError::InvalidParams(format!(
+                        "explicit cols_pattern size {} != params.cols_pattern {}",
+                        p.size(),
+                        params.cols_pattern
+                    )));
+                }
+                p
+            }
+            None => PeriodicPattern::contiguous(params.cols_pattern)?,
+        };
         Ok(Self {
             common_dim: params.k,
             rank,
             mma_type: 0, // Int7xInt7ToInt32
-            rows_pattern: PeriodicPattern::contiguous(params.rows_pattern)?,
-            cols_pattern: PeriodicPattern::contiguous(params.cols_pattern)?,
+            rows_pattern,
+            cols_pattern,
         })
+    }
+
+    /// Builds a dense `MiningConfiguration` from scalar params and optional serializable
+    /// [`PeriodicPatternSpec`] overrides.
+    pub fn from_params_with_patterns(
+        params: &PearlMiningParams,
+        rows_pattern_spec: Option<&PeriodicPatternSpec>,
+        cols_pattern_spec: Option<&PeriodicPatternSpec>,
+    ) -> Result<Self, VerifyError> {
+        let rows = rows_pattern_spec
+            .map(PeriodicPattern::from_spec)
+            .transpose()?;
+        let cols = cols_pattern_spec
+            .map(PeriodicPattern::from_spec)
+            .transpose()?;
+        Self::from_explicit_patterns(params, rows, cols)
+    }
+
+    /// Builds a dense `MiningConfiguration` from a [`PearlMiningConfig`].
+    pub fn from_mining_config(cfg: &PearlMiningConfig) -> Result<Self, VerifyError> {
+        Self::from_params_with_patterns(
+            &cfg.params,
+            cfg.rows_pattern_spec.as_ref(),
+            cfg.cols_pattern_spec.as_ref(),
+        )
     }
 
     pub fn to_bytes(&self) -> [u8; Self::SERIALIZED_SIZE] {
@@ -716,16 +854,157 @@ pub fn compute_leaf_indices_from_rows(row_indices: &[usize], row_len: usize) -> 
     indices.into_iter().collect()
 }
 
+/// Compact O(log N) (`<= 24` sibling CVs = `<= 768 B` payload) spine cache for patching a single
+/// nonce leaf (`nonce_leaf_idx`) without keeping `64–267 MiB` of matrix leaves on the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NonceSpineCache {
+    pub key: [u8; 32],
+    pub total_leaves: usize,
+    pub leaf_idx: usize,
+    pub unpatched_root: [u8; 32],
+    /// `siblings[lvl]` holds the sibling CV at tree level `lvl`, or `None` if the spine node at
+    /// `lvl` is an odd trailing node promoted unchanged.
+    pub siblings: Vec<Option<[u8; 32]>>,
+}
+
+impl NonceSpineCache {
+    /// Returns the number of parent-folding transitions in a tree with `total_leaves` leaves.
+    pub fn num_transitions(total_leaves: usize) -> usize {
+        let mut len = total_leaves;
+        let mut transitions = 0usize;
+        while len > 1 {
+            len = len.div_ceil(2);
+            transitions += 1;
+        }
+        transitions
+    }
+
+    /// Computes `(cur_idx, cur_hash)` at every tree level `0..=siblings.len()` when leaf
+    /// `self.leaf_idx` is patched with `patched_cv`. Runs in O(log N) (`<= 24` compressions).
+    pub fn compute_patched_spine(&self, patched_cv: [u8; 32]) -> Vec<(usize, [u8; 32])> {
+        let mut out = Vec::with_capacity(self.siblings.len() + 1);
+        let mut cur_idx = self.leaf_idx;
+        let mut cur_hash = patched_cv;
+        out.push((cur_idx, cur_hash));
+
+        for (lvl, sib_opt) in self.siblings.iter().enumerate() {
+            let is_root = lvl + 1 == self.siblings.len();
+            if let Some(sib) = sib_opt {
+                cur_hash = if cur_idx % 2 == 0 {
+                    blake3_keyed_parent_cv(&self.key, &cur_hash, sib, is_root)
+                } else {
+                    blake3_keyed_parent_cv(&self.key, sib, &cur_hash, is_root)
+                };
+            }
+            cur_idx /= 2;
+            out.push((cur_idx, cur_hash));
+        }
+
+        out
+    }
+
+    /// Computes the updated Merkle root when leaf `self.leaf_idx` is patched with `patched_cv`
+    /// in O(log N) compressions (< 2 us).
+    pub fn root_with_patched_leaf(&self, patched_cv: [u8; 32]) -> [u8; 32] {
+        self.compute_patched_spine(patched_cv)
+            .last()
+            .map(|&(_, h)| h)
+            .unwrap_or([0u8; 32])
+    }
+}
+
+/// Number of nodes at tree level `lvl` for a Merkle tree with `total_leaves` leaves.
+#[inline]
+pub fn merkle_level_len(total_leaves: usize, lvl: usize) -> usize {
+    if total_leaves == 0 {
+        return 0;
+    }
+    if lvl >= usize::BITS as usize {
+        return 1;
+    }
+    ((total_leaves - 1) >> lvl) + 1
+}
+
+/// Computes the exact all-zero `pearl-blake3` subtree node at `(target_lvl, target_idx)` on demand
+/// without materializing the full tree on the host.
+///
+/// Correctly sets `is_root = false` for all subtrees strictly below the full tree's single root
+/// level even when a partial odd-tail block happens to contain 2 leaves.
+pub fn compute_zero_subtree_node(
+    key: &[u8; 32],
+    total_leaves: usize,
+    target_lvl: usize,
+    target_idx: usize,
+) -> [u8; 32] {
+    if target_lvl == 0 {
+        return blake3_keyed_zero_chunk_cv(key, target_idx as u64);
+    }
+
+    let shift = target_lvl.min(usize::BITS as usize - 1);
+    let start_leaf = target_idx.saturating_mul(1usize << shift);
+    let end_leaf = ((target_idx + 1).saturating_mul(1usize << shift)).min(total_leaves);
+
+    let count = end_leaf.saturating_sub(start_leaf);
+    let mut cur: Vec<[u8; 32]> = if count >= 128 {
+        (start_leaf..end_leaf)
+            .into_par_iter()
+            .map(|idx| blake3_keyed_zero_chunk_cv(key, idx as u64))
+            .collect()
+    } else {
+        (start_leaf..end_leaf)
+            .map(|idx| blake3_keyed_zero_chunk_cv(key, idx as u64))
+            .collect()
+    };
+
+    for step in 0..target_lvl {
+        if cur.len() <= 1 {
+            continue;
+        }
+        let next_global_len = merkle_level_len(total_leaves, step + 1);
+        let is_root = next_global_len == 1 && (step + 1) == target_lvl;
+        let next: Vec<[u8; 32]> = if cur.len() >= 256 {
+            cur.par_chunks(2)
+                .map(|pair| {
+                    if pair.len() == 2 {
+                        blake3_keyed_parent_cv(key, &pair[0], &pair[1], is_root)
+                    } else {
+                        pair[0]
+                    }
+                })
+                .collect()
+        } else {
+            cur.chunks(2)
+                .map(|pair| {
+                    if pair.len() == 2 {
+                        blake3_keyed_parent_cv(key, &pair[0], &pair[1], is_root)
+                    } else {
+                        pair[0]
+                    }
+                })
+                .collect()
+        };
+        cur = next;
+    }
+
+    cur.first().copied().unwrap_or([0u8; 32])
+}
+
 /// Precomputed all-zero matrix Merkle tree allowing sub-microsecond single-leaf nonce patching and proofs.
+///
+/// Supports both full level storage (`cut_level == 0`) and compact sparse storage (`cut_level > 0`,
+/// keeping only top levels `cut_level..=top` plus an optional O(log N) [`NonceSpineCache`]) with
+/// lazy on-demand subtree opening inside [`Self::open_multileaf_proof`].
 #[derive(Debug, Clone)]
 pub struct ZeroMatrixMerkleTree {
     pub key: [u8; 32],
     pub total_leaves: usize,
     pub levels: Vec<Vec<[u8; 32]>>,
+    cut_level: usize,
+    nonce_spine: Option<NonceSpineCache>,
 }
 
 impl ZeroMatrixMerkleTree {
-    /// Wraps GPU-computed or CPU-computed Merkle levels.
+    /// Wraps full GPU-computed or CPU-computed Merkle levels (`cut_level = 0`).
     pub fn from_levels(key: [u8; 32], levels: Vec<Vec<[u8; 32]>>) -> Result<Self, String> {
         if levels.is_empty() || levels[0].len() < 2 {
             return Err("ZeroMatrixMerkleTree requires >= 2 leaves".to_string());
@@ -735,7 +1014,64 @@ impl ZeroMatrixMerkleTree {
             key,
             total_leaves,
             levels,
+            cut_level: 0,
+            nonce_spine: None,
         })
+    }
+
+    /// Wraps compact top-level Merkle hashes (`cut_level..=top`) and an optional O(log N)
+    /// [`NonceSpineCache`], avoiding keeping `total_leaves` (`64–267 MiB`) on host memory.
+    pub fn from_top_levels_and_spine(
+        key: [u8; 32],
+        total_leaves: usize,
+        cut_level: usize,
+        top_levels: Vec<Vec<[u8; 32]>>,
+        nonce_spine: Option<NonceSpineCache>,
+    ) -> Result<Self, String> {
+        if total_leaves < 2 {
+            return Err("ZeroMatrixMerkleTree requires >= 2 leaves".to_string());
+        }
+        if top_levels.is_empty() || top_levels.last().map(|l| l.len()) != Some(1) {
+            return Err("top_levels must terminate in single root level".to_string());
+        }
+        let expected_cut_len = merkle_level_len(total_leaves, cut_level);
+        if top_levels[0].len() != expected_cut_len {
+            return Err(format!(
+                "top_levels[0] len {} != expected {} at cut_level {}",
+                top_levels[0].len(),
+                expected_cut_len,
+                cut_level
+            ));
+        }
+        if let Some(ref spine) = nonce_spine {
+            if spine.key != key || spine.total_leaves != total_leaves {
+                return Err("NonceSpineCache key/total_leaves mismatch".to_string());
+            }
+            if spine.unpatched_root != top_levels.last().unwrap()[0] {
+                return Err("NonceSpineCache unpatched_root mismatch".to_string());
+            }
+        }
+        Ok(Self {
+            key,
+            total_leaves,
+            levels: top_levels,
+            cut_level,
+            nonce_spine,
+        })
+    }
+
+    /// Constructs a minimal sparse tree backed solely by an O(log N) [`NonceSpineCache`]
+    /// (`<= 768 B` payload + `32 B` root) and lazy CPU subtree computation on share hits.
+    pub fn from_nonce_spine(spine: NonceSpineCache) -> Result<Self, String> {
+        let cut_level = NonceSpineCache::num_transitions(spine.total_leaves);
+        let root_vec = vec![vec![spine.unpatched_root]];
+        Self::from_top_levels_and_spine(
+            spine.key,
+            spine.total_leaves,
+            cut_level,
+            root_vec,
+            Some(spine),
+        )
     }
 
     /// Reference CPU builder (useful in unit tests and verification).
@@ -749,7 +1085,49 @@ impl ZeroMatrixMerkleTree {
             key,
             total_leaves,
             levels,
+            cut_level: 0,
+            nonce_spine: None,
         }
+    }
+
+    /// Extracts an O(log N) [`NonceSpineCache`] for `leaf_idx` from this tree.
+    pub fn extract_nonce_spine(&self, leaf_idx: usize) -> Option<NonceSpineCache> {
+        if leaf_idx >= self.total_leaves {
+            return None;
+        }
+        let transitions = NonceSpineCache::num_transitions(self.total_leaves);
+        let mut siblings = Vec::with_capacity(transitions);
+        let mut cur = leaf_idx;
+        let mut len = self.total_leaves;
+        for lvl in 0..transitions {
+            let sib = if cur % 2 == 1 {
+                Some(self.unpatched_node_at(lvl, cur - 1))
+            } else if cur + 1 < len {
+                Some(self.unpatched_node_at(lvl, cur + 1))
+            } else {
+                None
+            };
+            siblings.push(sib);
+            cur /= 2;
+            len = len.div_ceil(2);
+        }
+        Some(NonceSpineCache {
+            key: self.key,
+            total_leaves: self.total_leaves,
+            leaf_idx,
+            unpatched_root: self.root(),
+            siblings,
+        })
+    }
+
+    /// Returns a reference to the optional cached [`NonceSpineCache`].
+    pub fn nonce_spine(&self) -> Option<&NonceSpineCache> {
+        self.nonce_spine.as_ref()
+    }
+
+    /// Returns the first level index materialized in `self.levels` (`0` for full trees).
+    pub const fn cut_level(&self) -> usize {
+        self.cut_level
     }
 
     /// Unpatched all-zero Merkle root.
@@ -757,37 +1135,48 @@ impl ZeroMatrixMerkleTree {
         self.levels.last().and_then(|l| l.first()).copied().unwrap_or([0u8; 32])
     }
 
+    fn unpatched_node_at(&self, lvl: usize, idx: usize) -> [u8; 32] {
+        if lvl >= self.cut_level {
+            if let Some(level) = self.levels.get(lvl - self.cut_level) {
+                if let Some(&val) = level.get(idx) {
+                    return val;
+                }
+            }
+        }
+        compute_zero_subtree_node(&self.key, self.total_leaves, lvl, idx)
+    }
+
     fn compute_patched_spine(
         &self,
         leaf_idx: usize,
         patched_cv: [u8; 32],
     ) -> Vec<(usize, [u8; 32])> {
-        let mut spine = Vec::with_capacity(self.levels.len());
+        if let Some(ref cached) = self.nonce_spine {
+            if cached.leaf_idx == leaf_idx {
+                return cached.compute_patched_spine(patched_cv);
+            }
+        }
+
+        let transitions = NonceSpineCache::num_transitions(self.total_leaves);
+        let mut spine = Vec::with_capacity(transitions + 1);
         let mut cur_idx = leaf_idx;
         let mut cur_hash = patched_cv;
+        let mut len = self.total_leaves;
         spine.push((cur_idx, cur_hash));
 
-        for lvl in 0..self.levels.len().saturating_sub(1) {
-            let len = self.levels[lvl].len();
-            let is_root = lvl + 2 == self.levels.len();
+        for lvl in 0..transitions {
+            let is_root = lvl + 1 == transitions;
             if cur_idx % 2 == 0 {
                 if cur_idx + 1 < len {
-                    cur_hash = blake3_keyed_parent_cv(
-                        &self.key,
-                        &cur_hash,
-                        &self.levels[lvl][cur_idx + 1],
-                        is_root,
-                    );
+                    let sib = self.unpatched_node_at(lvl, cur_idx + 1);
+                    cur_hash = blake3_keyed_parent_cv(&self.key, &cur_hash, &sib, is_root);
                 }
             } else {
-                cur_hash = blake3_keyed_parent_cv(
-                    &self.key,
-                    &self.levels[lvl][cur_idx - 1],
-                    &cur_hash,
-                    is_root,
-                );
+                let sib = self.unpatched_node_at(lvl, cur_idx - 1);
+                cur_hash = blake3_keyed_parent_cv(&self.key, &sib, &cur_hash, is_root);
             }
             cur_idx /= 2;
+            len = len.div_ceil(2);
             spine.push((cur_idx, cur_hash));
         }
 
@@ -828,7 +1217,7 @@ impl ZeroMatrixMerkleTree {
                     return p_hash;
                 }
             }
-            self.levels[lvl][idx]
+            self.unpatched_node_at(lvl, idx)
         };
 
         let root = if let Some(&(_, r)) = spine.last() {
@@ -1279,9 +1668,12 @@ pub fn meets_bound_le(hash_jackpot: &[u8; 32], bound_le: &[u32; 8]) -> bool {
 // ── Full Pearl Proof Builder (Zero Matrices + Nonce Leaf) & Verifier Gate ───
 
 /// Assembles a dense zero-matrix [`PlainProof`] by patching `nonce` at `nonce_leaf_idx` of `A`
-/// and opening `tile_row..tile_row+h` in `A` and `tile_col..tile_col+w` in `B^T`.
-pub fn build_dense_zero_plain_proof(
-    params: &PearlMiningParams,
+/// and opening `config.rows_pattern.indices_with_offset(tile_row)` in `A` and
+/// `config.cols_pattern.indices_with_offset(tile_col)` in `B^T`.
+pub fn build_dense_zero_plain_proof_with_config(
+    config: &MiningConfiguration,
+    m: u32,
+    n: u32,
     a_tree: &ZeroMatrixMerkleTree,
     b_tree: &ZeroMatrixMerkleTree,
     nonce_leaf_idx: usize,
@@ -1289,14 +1681,52 @@ pub fn build_dense_zero_plain_proof(
     tile_row: u32,
     tile_col: u32,
 ) -> Result<PlainProof, VerifyError> {
-    let h = params.rows_pattern as usize;
-    let w = params.cols_pattern as usize;
-    let k = params.k as usize;
-    let m = params.m as usize;
-    let n = params.n as usize;
+    if (config.rank as usize) < PEARL_BASE_RANK {
+        return Err(VerifyError::InvalidParams(format!(
+            "rank {} violates consensus minimum >= {}",
+            config.rank, PEARL_BASE_RANK
+        )));
+    }
+    let h = config.rows_pattern.size();
+    let w = config.cols_pattern.size();
+    if tile_row.saturating_add(config.rows_pattern.max()) >= m
+        || !config.rows_pattern.offset_is_valid(tile_row)
+    {
+        return Err(VerifyError::OutOfBoundsCheckerCoord {
+            row: tile_row,
+            col: tile_col,
+            max_row: m,
+            max_col: n,
+            tile_h: h,
+            tile_w: w,
+        });
+    }
+    if tile_col.saturating_add(config.cols_pattern.max()) >= n
+        || !config.cols_pattern.offset_is_valid(tile_col)
+    {
+        return Err(VerifyError::OutOfBoundsCheckerCoord {
+            row: tile_row,
+            col: tile_col,
+            max_row: m,
+            max_col: n,
+            tile_h: h,
+            tile_w: w,
+        });
+    }
 
-    let a_rows: Vec<usize> = (tile_row as usize..tile_row as usize + h).collect();
-    let b_cols: Vec<usize> = (tile_col as usize..tile_col as usize + w).collect();
+    let k = config.common_dim as usize;
+    let a_rows: Vec<usize> = config
+        .rows_pattern
+        .indices_with_offset(tile_row)
+        .into_iter()
+        .map(|r| r as usize)
+        .collect();
+    let b_cols: Vec<usize> = config
+        .cols_pattern
+        .indices_with_offset(tile_col)
+        .into_iter()
+        .map(|c| c as usize)
+        .collect();
 
     let nonce_chunk = encode_nonce_leaf(nonce);
     let nonce_cv = blake3_keyed_chunk_cv(&a_tree.key, &nonce_chunk, nonce_leaf_idx as u64);
@@ -1311,10 +1741,10 @@ pub fn build_dense_zero_plain_proof(
     let b_proof = b_tree.open_multileaf_proof(&b_leaf_indices, None);
 
     Ok(PlainProof {
-        m,
-        n,
+        m: m as usize,
+        n: n as usize,
         k,
-        noise_rank: params.rank as usize,
+        noise_rank: config.rank as usize,
         a: tominer_core::protocol::MatrixMerkleProof {
             proof: a_proof,
             row_indices: a_rows,
@@ -1325,6 +1755,31 @@ pub fn build_dense_zero_plain_proof(
         },
         moe: None,
     })
+}
+
+/// Assembles a dense zero-matrix [`PlainProof`] using scalar [`PearlMiningParams`] (defaulting to
+/// contiguous `rows_pattern x cols_pattern` tiles).
+pub fn build_dense_zero_plain_proof(
+    params: &PearlMiningParams,
+    a_tree: &ZeroMatrixMerkleTree,
+    b_tree: &ZeroMatrixMerkleTree,
+    nonce_leaf_idx: usize,
+    nonce: u64,
+    tile_row: u32,
+    tile_col: u32,
+) -> Result<PlainProof, VerifyError> {
+    let config = MiningConfiguration::from_params(params)?;
+    build_dense_zero_plain_proof_with_config(
+        &config,
+        params.m,
+        params.n,
+        a_tree,
+        b_tree,
+        nonce_leaf_idx,
+        nonce,
+        tile_row,
+        tile_col,
+    )
 }
 
 /// Complete Rayon CPU reference verifier matching `zk_pow::api::verify::verify_plain_proof`.
@@ -1735,5 +2190,204 @@ mod tests {
             verify_plain_proof(&legacy_job, &proof, None).unwrap(),
             digest
         );
+    }
+
+    #[test]
+    fn roundtrip_verify_plain_proof_kats_16x16_8x16_8x32_and_strided_16x12() {
+        let mut header = [0u8; 76];
+        header[..4].copy_from_slice(&0x2000_0001u32.to_le_bytes());
+        header[72..76].copy_from_slice(&0x1d00_ffffu32.to_le_bytes());
+
+        let mut easy_target = [0u8; 32];
+        easy_target[2] = 0x1f;
+        easy_target[3] = 0xff;
+
+        let cases: &[(&str, PearlMiningConfig, u32, u32)] = &[
+            (
+                "contiguous_16x16",
+                PearlMiningConfig::from_params(PearlMiningParams {
+                    m: 129,
+                    n: 256,
+                    k: 2048,
+                    rank: 128,
+                    rows_pattern: 16,
+                    cols_pattern: 16,
+                }),
+                16,
+                32,
+            ),
+            (
+                "contiguous_8x16",
+                PearlMiningConfig::from_params(PearlMiningParams {
+                    m: 129,
+                    n: 256,
+                    k: 2048,
+                    rank: 128,
+                    rows_pattern: 8,
+                    cols_pattern: 16,
+                }),
+                8,
+                32,
+            ),
+            (
+                "contiguous_8x32",
+                PearlMiningConfig::from_params(PearlMiningParams {
+                    m: 129,
+                    n: 256,
+                    k: 2048,
+                    rank: 128,
+                    rows_pattern: 8,
+                    cols_pattern: 32,
+                }),
+                16,
+                64,
+            ),
+            (
+                "strided_16x12",
+                PearlMiningConfig::with_strided_16x12(PearlMiningParams {
+                    m: 257,
+                    n: 768,
+                    k: 2048,
+                    rank: 128,
+                    rows_pattern: 16,
+                    cols_pattern: 12,
+                }),
+                18,  // valid strided row offset: 18 % 128 == 18 (< 32, %16 == 2 < 8, %2 == 0 < 1)
+                386, // valid strided col offset: 386 % 384 == 2 (< 64, %2 == 0 < 1), 386 + 321 = 707 < 768
+            ),
+        ];
+
+        for (label, cfg, tile_row, tile_col) in cases {
+            let mining_cfg = MiningConfiguration::from_mining_config(cfg).expect(label);
+            let mut case_target = easy_target;
+            if mining_cfg.tile_size() == 192 {
+                case_target[2] = 0x29;
+            }
+            let job_key = derive_job_key(&header, &mining_cfg);
+            let a_leaves = a_leaf_count(&cfg.params) as usize;
+            let b_leaves = b_leaf_count(&cfg.params) as usize;
+            let a_tree = ZeroMatrixMerkleTree::build_zero_tree(job_key, a_leaves);
+            let b_tree = ZeroMatrixMerkleTree::build_zero_tree(job_key, b_leaves);
+            let nonce_leaf = nonce_leaf_index(&cfg.params) as usize;
+
+            let proof = build_dense_zero_plain_proof_with_config(
+                &mining_cfg,
+                cfg.params.m,
+                cfg.params.n,
+                &a_tree,
+                &b_tree,
+                nonce_leaf,
+                77,
+                *tile_row,
+                *tile_col,
+            )
+            .expect(label);
+
+            let job = ActiveJob {
+                job_generation: 1,
+                job_id: (*label).into(),
+                header_76b: header,
+                target_be: case_target,
+                clean_jobs: true,
+                cert_version: 3,
+                height: Some(150_000),
+                diff: Some(1.0),
+                params: cfg.params,
+            };
+
+            let digest = verify_plain_proof(&job, &proof, None).expect(label);
+
+            // Also verify sparse spine-cached tree yields bit-exact identical proof & root!
+            let spine = a_tree.extract_nonce_spine(nonce_leaf).unwrap();
+            let sparse_a = ZeroMatrixMerkleTree::from_nonce_spine(spine).unwrap();
+            let sparse_b = ZeroMatrixMerkleTree::from_top_levels_and_spine(
+                job_key,
+                b_leaves,
+                b_tree.levels.len() - 1,
+                vec![b_tree.levels.last().unwrap().clone()],
+                None,
+            )
+            .unwrap();
+            let sparse_proof = build_dense_zero_plain_proof_with_config(
+                &mining_cfg,
+                cfg.params.m,
+                cfg.params.n,
+                &sparse_a,
+                &sparse_b,
+                nonce_leaf,
+                77,
+                *tile_row,
+                *tile_col,
+            )
+            .expect(label);
+            assert_eq!(proof, sparse_proof, "{label}: sparse proof mismatch");
+            assert_eq!(
+                verify_plain_proof(&job, &sparse_proof, None).expect(label),
+                digest
+            );
+        }
+    }
+
+    #[test]
+    fn spine_cache_bit_exact_parity_across_even_and_odd_leaf_counts() {
+        let key = [0x5Au8; 32];
+        for total_leaves in [2usize, 3, 5, 6, 7, 13, 17, 65, 129, 257] {
+            let full = ZeroMatrixMerkleTree::build_zero_tree(key, total_leaves);
+            for nonce_leaf in [0usize, total_leaves / 2, total_leaves - 1] {
+                let spine = full.extract_nonce_spine(nonce_leaf).unwrap();
+                assert!(spine.siblings.len() <= 24);
+                let sparse = ZeroMatrixMerkleTree::from_nonce_spine(spine.clone()).unwrap();
+
+                let patched_chunk = encode_nonce_leaf(0xDEAD_BEEF_CAFE_0042);
+                let patched_cv =
+                    blake3_keyed_chunk_cv(&key, &patched_chunk, nonce_leaf as u64);
+
+                assert_eq!(
+                    full.root_with_patched_leaf(nonce_leaf, patched_cv),
+                    spine.root_with_patched_leaf(patched_cv),
+                    "patched root parity failed for leaves={total_leaves}, idx={nonce_leaf}"
+                );
+                assert_eq!(
+                    full.root_with_patched_leaf(nonce_leaf, patched_cv),
+                    sparse.root_with_patched_leaf(nonce_leaf, patched_cv),
+                );
+
+                // Partial top levels (cut_level where len <= 4)
+                let cut = full
+                    .levels
+                    .iter()
+                    .position(|l| l.len() <= 4)
+                    .unwrap_or(0);
+                let cut_tree = ZeroMatrixMerkleTree::from_top_levels_and_spine(
+                    key,
+                    total_leaves,
+                    cut,
+                    full.levels[cut..].to_vec(),
+                    Some(spine),
+                )
+                .unwrap();
+
+                let open_indices: Vec<usize> =
+                    [0usize, total_leaves - 1, nonce_leaf].into_iter().collect();
+                let p_full = full.open_multileaf_proof(
+                    &open_indices,
+                    Some((nonce_leaf, patched_cv, patched_chunk)),
+                );
+                let p_sparse = sparse.open_multileaf_proof(
+                    &open_indices,
+                    Some((nonce_leaf, patched_cv, patched_chunk)),
+                );
+                let p_cut = cut_tree.open_multileaf_proof(
+                    &open_indices,
+                    Some((nonce_leaf, patched_cv, patched_chunk)),
+                );
+                assert_eq!(p_full, p_sparse);
+                assert_eq!(p_full, p_cut);
+                assert_eq!(
+                    merkle_proof_compute_root(&p_sparse, &key),
+                    Some(p_full.root)
+                );
+            }
+        }
     }
 }

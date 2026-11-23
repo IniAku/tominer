@@ -127,7 +127,41 @@ pub async fn stats_html(State(state): State<Arc<ApiState>>) -> Response {
         );
     }
 
-    html.push_str("</tbody></table></body></html>");
+    html.push_str("</tbody></table>");
+
+    let has_any_profile = snap
+        .gpus
+        .iter()
+        .any(|g| snap.gpu_extended_telemetry(g.id).and_then(|e| e.iter_profile).is_some());
+
+    if state.config.iter_profile || has_any_profile {
+        html.push_str(
+            "<h2 style=\"margin:1.25rem 0 .5rem;font-size:1rem\">Iter Profile Breakdown (--iter-profile)</h2>\
+             <table><thead><tr>\
+             <th>GPU</th><th>Samples</th><th>prep_ms</th><th>gemm_ms</th><th>d2h_ms</th><th>sync_wait_ms</th><th>blake3_hits</th>\
+             </tr></thead><tbody>",
+        );
+        for gpu in &snap.gpus {
+            let prof = snap
+                .gpu_extended_telemetry(gpu.id)
+                .and_then(|e| e.iter_profile)
+                .unwrap_or_default();
+            let _ = write!(
+                html,
+                "<tr><td>{}</td><td>{}</td><td>{:.3}</td><td>{:.3}</td><td>{:.3}</td><td>{:.3}</td><td>{}</td></tr>",
+                gpu.id,
+                prof.samples,
+                prof.prep_ms,
+                prof.gemm_ms,
+                prof.d2h_ms,
+                prof.sync_wait_ms,
+                prof.blake3_hits,
+            );
+        }
+        html.push_str("</tbody></table>");
+    }
+
+    html.push_str("</body></html>");
 
     Response::builder()
         .status(StatusCode::OK)

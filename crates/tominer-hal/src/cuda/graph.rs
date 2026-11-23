@@ -18,7 +18,7 @@ use crate::device::{
     GraphBuildSpec, HitRecord, JobDeviceBindings, LaunchDims, SliceLaunchArgs, StreamHandle,
 };
 use crate::error::HalError;
-use crate::traits::ExecutionGraph;
+use crate::traits::{ExecutionGraph, PingPongGraphs};
 
 /// Minimum CUDA Driver API version (`12.4` = `12040`) required for `CU_GRAPH_COND_TYPE_WHILE`.
 pub const CUDA_MIN_CONDITIONAL_GRAPH_DRIVER: i32 = 12_040;
@@ -486,6 +486,29 @@ impl CudaExecutionGraph {
         Ok(())
     }
 
+    /// Pre-uploads the instantiated `CUgraphExec` to the GPU via `cuGraphUpload` so the first
+    /// `cuGraphLaunch` avoids lazy upload stalls (`P0-4`). No-op if `cuGraphUpload` is unavailable.
+    pub fn upload(&self, stream: StreamHandle) -> Result<(), HalError> {
+        let Some(exec) = self.graph_exec else {
+            return Err(HalError::InvalidArg(
+                "CudaExecutionGraph::upload called before graph instantiation".into(),
+            ));
+        };
+        let Some(upload_fn) = self.api.cu_graph_upload else {
+            return Ok(());
+        };
+        // SAFETY: Bind owning CUDA context before `cuGraphUpload`.
+        cu_check(
+            unsafe { (self.api.cu_ctx_set_current)(self.ctx) },
+            "cuCtxSetCurrent",
+        )?;
+        // SAFETY: `exec` is a valid instantiated `CUgraphExec` and `stream` is a valid `CUstream`.
+        cu_check(
+            unsafe { upload_fn(exec, stream.0 as usize as CUstream) },
+            "cuGraphUpload",
+        )
+    }
+
     fn destroy_graphs_if_present(&mut self) {
         if let Some(exec) = self.graph_exec.take() {
             if let Some(destroy_exec) = self.api.cu_graph_exec_destroy {
@@ -581,6 +604,249 @@ impl ExecutionGraph for CudaExecutionGraph {
     fn teardown(mut self: Box<Self>) -> Result<(), HalError> {
         self.cleanup();
         Ok(())
+    }
+}
+
+/// Number of double-buffered ping-pong pipeline slots (`slot in 0..2`).
+pub const CUDA_PING_PONG_SLOTS: usize = 2;
+
+/// Reusable 2-slot ping-pong `(chunk, slot)` CUDA Graph pool (`P0-4`).
+///
+/// Pre-captures and uploads (`cuGraphUpload`) one `CUgraphExec` per `(chunk, slot)` pair
+/// (`slot in {0, 1}`), allowing `< 3 us` zero-allocation `launch_slot` dispatch while
+/// overlapping slot `s` compute with slot `s ^ 1` preparation.
+pub struct CudaPingPongGraphPool {
+    api: Arc<CudaApi>,
+    ctx: CUcontext,
+    num_chunks: usize,
+    execs: Vec<[Option<CUgraphExec>; CUDA_PING_PONG_SLOTS]>,
+}
+
+// SAFETY: `CudaPingPongGraphPool` is owned exclusively by one GPU worker thread (`Send`), and
+// every captured `CUgraphExec` is destroyed on `invalidate_all` / `Drop`.
+unsafe impl Send for CudaPingPongGraphPool {}
+
+impl CudaPingPongGraphPool {
+    /// Creates an empty 2-slot ping-pong graph pool sized for `num_chunks` chunk steps.
+    ///
+    /// # Safety
+    /// `ctx` must be a valid retained `CUcontext` that outlives the returned pool.
+    pub unsafe fn new(
+        api: Arc<CudaApi>,
+        ctx: CUcontext,
+        num_chunks: usize,
+    ) -> Result<Self, HalError> {
+        if num_chunks == 0 {
+            return Err(HalError::InvalidArg(
+                "CudaPingPongGraphPool requires num_chunks >= 1".into(),
+            ));
+        }
+        Ok(Self {
+            api,
+            ctx,
+            num_chunks,
+            execs: vec![[None, None]; num_chunks],
+        })
+    }
+
+    /// Returns the configured number of chunk steps in this pool.
+    pub fn num_chunks(&self) -> usize {
+        self.num_chunks
+    }
+
+    /// Returns `true` if `(chunk, slot)` already has a captured `CUgraphExec`.
+    pub fn is_slot_captured(&self, chunk: usize, slot: usize) -> bool {
+        chunk < self.num_chunks
+            && slot < CUDA_PING_PONG_SLOTS
+            && self.execs[chunk][slot].is_some()
+    }
+
+    /// Captures stream operations recorded by `record_ops` on `stream` into `(chunk, slot)`,
+    /// instantiates the `CUgraphExec`, and immediately pre-uploads it via `cuGraphUpload`.
+    pub fn capture_and_upload_slot<F>(
+        &mut self,
+        chunk: usize,
+        slot: usize,
+        stream: StreamHandle,
+        record_ops: F,
+    ) -> Result<(), HalError>
+    where
+        F: FnOnce() -> Result<(), HalError>,
+    {
+        if chunk >= self.num_chunks || slot >= CUDA_PING_PONG_SLOTS {
+            return Err(HalError::InvalidArg(format!(
+                "ping-pong graph index ({chunk}, {slot}) out of bounds ({}, {CUDA_PING_PONG_SLOTS})",
+                self.num_chunks
+            )));
+        }
+        let (Some(begin_cap), Some(end_cap), Some(instantiate), Some(destroy_graph)) = (
+            self.api.cu_stream_begin_capture,
+            self.api.cu_stream_end_capture,
+            self.api.cu_graph_instantiate_with_flags,
+            self.api.cu_graph_destroy,
+        ) else {
+            return Err(HalError::UnsupportedArch(
+                "loaded CUDA driver lacks CUDA Graph capture symbols".into(),
+            ));
+        };
+
+        // SAFETY: Bind owning CUDA primary context before stream capture.
+        cu_check(
+            unsafe { (self.api.cu_ctx_set_current)(self.ctx) },
+            "cuCtxSetCurrent",
+        )?;
+
+        let cu_stream = stream.0 as usize as CUstream;
+        // SAFETY: `cu_stream` is a valid non-blocking `CUstream` on `self.ctx`.
+        cu_check(
+            unsafe { begin_cap(cu_stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) },
+            "cuStreamBeginCapture(ping_pong)",
+        )?;
+
+        let record_res = record_ops();
+
+        let mut captured: CUgraph = ptr::null_mut();
+        // SAFETY: Always end capture to restore `cu_stream` to normal mode.
+        let end_res = cu_check(
+            unsafe { end_cap(cu_stream, &mut captured) },
+            "cuStreamEndCapture(ping_pong)",
+        );
+
+        record_res?;
+        end_res?;
+
+        let mut exec: CUgraphExec = ptr::null_mut();
+        // SAFETY: `captured` is a valid `CUgraph` returned by `cuStreamEndCapture`.
+        let inst_res = cu_check(
+            unsafe { instantiate(&mut exec, captured, 0) },
+            "cuGraphInstantiateWithFlags(ping_pong)",
+        );
+        // SAFETY: Release temporary `CUgraph` template immediately after instantiation.
+        unsafe {
+            let _ = destroy_graph(captured);
+        }
+        inst_res?;
+
+        if let Some(upload_fn) = self.api.cu_graph_upload {
+            // SAFETY: Pre-upload instantiated `CUgraphExec` on `cu_stream` for zero-jitter first launch.
+            if let Err(e) = cu_check(unsafe { upload_fn(exec, cu_stream) }, "cuGraphUpload(ping_pong)") {
+                if let Some(destroy_exec) = self.api.cu_graph_exec_destroy {
+                    // SAFETY: Destroy `exec` on upload failure to avoid leaking CUDA handles.
+                    unsafe {
+                        let _ = destroy_exec(exec);
+                    }
+                }
+                return Err(e);
+            }
+        }
+
+        if let Some(old_exec) = self.execs[chunk][slot].replace(exec) {
+            if let Some(destroy_exec) = self.api.cu_graph_exec_destroy {
+                // SAFETY: Destroy replaced `CUgraphExec` owned exclusively by `self`.
+                unsafe {
+                    let _ = destroy_exec(old_exec);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Launches the pre-captured `CUgraphExec` for `(chunk, slot)` on `stream` with zero heap
+    /// allocations in the hot dispatch path.
+    pub fn launch_slot(
+        &self,
+        chunk: usize,
+        slot: usize,
+        stream: StreamHandle,
+    ) -> Result<(), HalError> {
+        if chunk >= self.num_chunks || slot >= CUDA_PING_PONG_SLOTS {
+            return Err(HalError::InvalidArg(format!(
+                "ping-pong graph index ({chunk}, {slot}) out of bounds"
+            )));
+        }
+        let Some(exec) = self.execs[chunk][slot] else {
+            return Err(HalError::InvalidArg(format!(
+                "ping-pong graph slot ({chunk}, {slot}) has not been captured"
+            )));
+        };
+        let Some(launch_fn) = self.api.cu_graph_launch else {
+            return Err(HalError::UnsupportedArch(
+                "loaded CUDA driver lacks cuGraphLaunch".into(),
+            ));
+        };
+        // SAFETY: Bind owning CUDA context before launching graph.
+        cu_check(
+            unsafe { (self.api.cu_ctx_set_current)(self.ctx) },
+            "cuCtxSetCurrent",
+        )?;
+        // SAFETY: `exec` is a valid instantiated `CUgraphExec` and `stream` is a valid `CUstream`.
+        cu_check(
+            unsafe { launch_fn(exec, stream.0 as usize as CUstream) },
+            "cuGraphLaunch(ping_pong)",
+        )
+    }
+
+    /// Destroys all captured `CUgraphExec` instances (e.g., on job geometry switch).
+    pub fn invalidate_all(&mut self) {
+        if let Some(destroy_exec) = self.api.cu_graph_exec_destroy {
+            for pair in &mut self.execs {
+                for slot in pair.iter_mut() {
+                    if let Some(exec) = slot.take() {
+                        // SAFETY: `exec` is owned exclusively by `self` and destroyed once here.
+                        unsafe {
+                            let _ = destroy_exec(exec);
+                        }
+                    }
+                }
+            }
+        } else {
+            for pair in &mut self.execs {
+                pair[0] = None;
+                pair[1] = None;
+            }
+        }
+    }
+}
+
+impl Drop for CudaPingPongGraphPool {
+    fn drop(&mut self) {
+        self.invalidate_all();
+    }
+}
+
+impl PingPongGraphs for CudaPingPongGraphPool {
+    fn supports_graphs(&self) -> bool {
+        self.api.cu_stream_begin_capture.is_some()
+            && self.api.cu_stream_end_capture.is_some()
+            && self.api.cu_graph_instantiate_with_flags.is_some()
+            && self.api.cu_graph_launch.is_some()
+    }
+
+    fn is_slot_captured(&self, chunk: usize, slot: usize) -> bool {
+        CudaPingPongGraphPool::is_slot_captured(self, chunk, slot)
+    }
+
+    fn capture_and_upload_slot(
+        &mut self,
+        chunk: usize,
+        slot: usize,
+        stream: StreamHandle,
+        record_ops: &mut dyn FnMut() -> Result<(), HalError>,
+    ) -> Result<(), HalError> {
+        CudaPingPongGraphPool::capture_and_upload_slot(self, chunk, slot, stream, record_ops)
+    }
+
+    fn launch_slot(
+        &self,
+        chunk: usize,
+        slot: usize,
+        stream: StreamHandle,
+    ) -> Result<(), HalError> {
+        CudaPingPongGraphPool::launch_slot(self, chunk, slot, stream)
+    }
+
+    fn invalidate_all(&mut self) {
+        CudaPingPongGraphPool::invalidate_all(self);
     }
 }
 

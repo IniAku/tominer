@@ -23,6 +23,17 @@ pub enum MeterOverflowError {
     TotalOverflow,
 }
 
+/// Opt-in `--iter-profile` per-stage GPU iteration timing averages (`ms`) and hit counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct IterProfileStats {
+    pub samples: u64,
+    pub prep_ms: f64,
+    pub gemm_ms: f64,
+    pub d2h_ms: f64,
+    pub sync_wait_ms: f64,
+    pub blake3_hits: u64,
+}
+
 /// Atomic telemetry snapshot exported to `tominer-api`, `tominer-hwmon`, and console status.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GpuMeterSnapshot {
@@ -31,10 +42,12 @@ pub struct GpuMeterSnapshot {
     pub hashrate_15m_hs: f64,
     pub hashrate_1h_hs: f64,
     pub hashrate_6h_hs: f64,
+    pub nonces_per_sec: f64,
     pub total_hashes: u128,
     pub completed_slices: u64,
     pub completed_tiles: u64,
     pub avg_slice_ms: f64,
+    pub iter_profile: Option<IterProfileStats>,
     pub accepted_shares: u64,
     pub rejected_shares: u64,
     pub stale_dropped_local: u64,
@@ -97,6 +110,14 @@ pub struct GpuHashrateMeter {
     compute_errors: u64,
     consecutive_compute_errors: u32,
     paused: bool,
+    work_per_nonce: u128,
+    iter_profile_enabled: bool,
+    prof_samples: u64,
+    prof_prep_ms_sum: f64,
+    prof_gemm_ms_sum: f64,
+    prof_d2h_ms_sum: f64,
+    prof_sync_wait_ms_sum: f64,
+    prof_blake3_hits: u64,
     instant_ring: VecDeque<(Instant, u128, Duration)>,
     ewma_1m: EwmaWindow,
     ewma_15m: EwmaWindow,
@@ -125,6 +146,14 @@ impl GpuHashrateMeter {
             compute_errors: 0,
             consecutive_compute_errors: 0,
             paused: false,
+            work_per_nonce: 0,
+            iter_profile_enabled: false,
+            prof_samples: 0,
+            prof_prep_ms_sum: 0.0,
+            prof_gemm_ms_sum: 0.0,
+            prof_d2h_ms_sum: 0.0,
+            prof_sync_wait_ms_sum: 0.0,
+            prof_blake3_hits: 0,
             instant_ring: VecDeque::new(),
             ewma_1m: EwmaWindow::new(TAU_1M_SECS),
             ewma_15m: EwmaWindow::new(TAU_15M_SECS),
@@ -223,6 +252,45 @@ impl GpuHashrateMeter {
         self.last_progress_epoch_ms.load(Ordering::Acquire)
     }
 
+    /// Sets total `1x` protocol work units (`tiles_per_nonce * work_per_tile`) for the active
+    /// geometry so [`GpuMeterSnapshot::nonces_per_sec`] can be derived cleanly.
+    pub fn set_work_per_nonce(&mut self, work_per_nonce: u128) {
+        self.work_per_nonce = work_per_nonce;
+    }
+
+    /// Enables or disables `--iter-profile` per-stage iteration breakdown tracking.
+    pub fn set_iter_profile_enabled(&mut self, enabled: bool) {
+        self.iter_profile_enabled = enabled;
+    }
+
+    /// Records one completed iteration's timing breakdown (no-op unless `--iter-profile` is enabled).
+    pub fn record_iter_stage(
+        &mut self,
+        prep_ms: f64,
+        gemm_ms: f64,
+        d2h_ms: f64,
+        sync_wait_ms: f64,
+        blake3_hits: u64,
+    ) {
+        if !self.iter_profile_enabled {
+            return;
+        }
+        self.prof_samples = self.prof_samples.saturating_add(1);
+        if prep_ms.is_finite() && prep_ms >= 0.0 {
+            self.prof_prep_ms_sum += prep_ms;
+        }
+        if gemm_ms.is_finite() && gemm_ms >= 0.0 {
+            self.prof_gemm_ms_sum += gemm_ms;
+        }
+        if d2h_ms.is_finite() && d2h_ms >= 0.0 {
+            self.prof_d2h_ms_sum += d2h_ms;
+        }
+        if sync_wait_ms.is_finite() && sync_wait_ms >= 0.0 {
+            self.prof_sync_wait_ms_sum += sync_wait_ms;
+        }
+        self.prof_blake3_hits = self.prof_blake3_hits.saturating_add(blake3_hits);
+    }
+
     /// Returns seconds elapsed since the last strictly positive GPU work delta.
     pub fn secs_since_last_progress(&self) -> u64 {
         let now = now_epoch_ms();
@@ -254,16 +322,38 @@ impl GpuHashrateMeter {
             0.0
         };
 
+        let nonces_per_sec = if !self.paused && self.work_per_nonce > 0 {
+            hashrate_instant_hs / (self.work_per_nonce as f64)
+        } else {
+            0.0
+        };
+
+        let iter_profile = if self.iter_profile_enabled {
+            let denom = self.prof_samples.max(1) as f64;
+            Some(IterProfileStats {
+                samples: self.prof_samples,
+                prep_ms: self.prof_prep_ms_sum / denom,
+                gemm_ms: self.prof_gemm_ms_sum / denom,
+                d2h_ms: self.prof_d2h_ms_sum / denom,
+                sync_wait_ms: self.prof_sync_wait_ms_sum / denom,
+                blake3_hits: self.prof_blake3_hits,
+            })
+        } else {
+            None
+        };
+
         GpuMeterSnapshot {
             hashrate_instant_hs,
             hashrate_1m_hs: self.ewma_1m.value(),
             hashrate_15m_hs: self.ewma_15m.value(),
             hashrate_1h_hs: self.ewma_1h.value(),
             hashrate_6h_hs: self.ewma_6h.value(),
+            nonces_per_sec,
             total_hashes: self.total_hashes,
             completed_slices: self.completed_slices,
             completed_tiles: self.completed_tiles,
             avg_slice_ms,
+            iter_profile,
             accepted_shares: self.accepted_shares,
             rejected_shares: self.rejected_shares,
             stale_dropped_local: self.stale_dropped_local,
@@ -280,4 +370,37 @@ fn now_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meter_reports_nonces_per_sec_and_opt_in_iter_profile() {
+        let mut meter = GpuHashrateMeter::new();
+        meter.set_work_per_nonce(1_000);
+        meter
+            .record_slice(10, 500, Duration::from_secs(1))
+            .unwrap();
+        let snap = meter.snapshot();
+        assert!((snap.hashrate_instant_hs - 5_000.0).abs() < 1e-6);
+        assert!((snap.nonces_per_sec - 5.0).abs() < 1e-6);
+        assert_eq!(snap.iter_profile, None);
+
+        // Disabled iter_profile ignores samples.
+        meter.record_iter_stage(1.0, 2.0, 0.5, 0.25, 3);
+        assert_eq!(meter.snapshot().iter_profile, None);
+
+        meter.set_iter_profile_enabled(true);
+        meter.record_iter_stage(1.0, 10.0, 0.4, 0.6, 2);
+        meter.record_iter_stage(3.0, 14.0, 0.6, 0.4, 5);
+        let prof = meter.snapshot().iter_profile.unwrap();
+        assert_eq!(prof.samples, 2);
+        assert!((prof.prep_ms - 2.0).abs() < 1e-9);
+        assert!((prof.gemm_ms - 12.0).abs() < 1e-9);
+        assert!((prof.d2h_ms - 0.5).abs() < 1e-9);
+        assert!((prof.sync_wait_ms - 0.5).abs() < 1e-9);
+        assert_eq!(prof.blake3_hits, 7);
+    }
 }

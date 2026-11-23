@@ -20,7 +20,7 @@ use tominer_hal::{
 use tracing::info;
 
 use crate::jobprep::{
-    prepare_gpu_job_with_version, JobPrepError, PreparedGpuJob,
+    prepare_gpu_job_with_options, JobPrepError, JobPrepOptions, PreparedGpuJob,
 };
 use crate::params::{a_leaf_count, b_leaf_count, validate_params, QualifiedProfile};
 use crate::pow_ref::{
@@ -92,8 +92,11 @@ pub enum SelfTestError {
 /// Zero-allocation reusable GPU NoisyGEMM slice dispatcher & hit collector.
 pub struct SliceExecutor {
     gemm_fn: FunctionHandle,
-    macro_16_h: u32,
-    macro_16_w: u32,
+    macro_16x16: (u32, u32),
+    macro_8x16: (u32, u32),
+    macro_8x32: (u32, u32),
+    macro_16x12: (u32, u32),
+    macro_2x64: (u32, u32),
     block_threads: u32,
     shared_mem_bytes: u32,
     hit_ring_cap: u32,
@@ -145,15 +148,23 @@ impl SliceExecutor {
             }
         };
 
-        let (macro_16_h, macro_16_w) = lane.macro_tile_dims(16, 16);
+        let norm = |(h, w): (u32, u32)| (h.max(1), w.max(1));
+        let macro_16x16 = norm(lane.macro_tile_dims(16, 16));
+        let macro_8x16 = norm(lane.macro_tile_dims(8, 16));
+        let macro_8x32 = norm(lane.macro_tile_dims(8, 32));
+        let macro_16x12 = norm(lane.macro_tile_dims(16, 12));
+        let macro_2x64 = norm(lane.macro_tile_dims(2, 64));
         let tile_cfg = lane.default_tile_config(&crate::params::to_hal_geometry(
             &PearlMiningParams::default_arch(),
         ));
 
         Ok(Self {
             gemm_fn,
-            macro_16_h: macro_16_h.max(1),
-            macro_16_w: macro_16_w.max(1),
+            macro_16x16,
+            macro_8x16,
+            macro_8x32,
+            macro_16x12,
+            macro_2x64,
             block_threads: tile_cfg.block_threads.max(64),
             shared_mem_bytes: tile_cfg.shared_mem_bytes,
             hit_ring_cap: cap,
@@ -168,6 +179,18 @@ impl SliceExecutor {
 
     pub const fn hit_ring_cap(&self) -> u32 {
         self.hit_ring_cap
+    }
+
+    /// Returns the resolved macro-tile dimensions `(macro_h, macro_w)` for `(tile_h, tile_w)`.
+    pub const fn macro_dims_for(&self, tile_h: u32, tile_w: u32) -> (u32, u32) {
+        match (tile_h, tile_w) {
+            (16, 16) => self.macro_16x16,
+            (8, 16) => self.macro_8x16,
+            (8, 32) => self.macro_8x32,
+            (16, 12) => self.macro_16x12,
+            (2, 64) => self.macro_2x64,
+            _ => (tile_h, tile_w),
+        }
     }
 
     /// Asynchronously resets the hit counter, updates the cached penalized bound if needed,
@@ -201,9 +224,7 @@ impl SliceExecutor {
 
         let bound_key = (*target_be, p.k, p.rank, p.rows_pattern, p.cols_pattern, p.m);
         if self.cached_bound_key != Some(bound_key) {
-            let config = MiningConfiguration::from_params(&p)
-                .map_err(|e| SelfTestError::InvalidGeometry(e.to_string()))?;
-            let bound_le = penalized_target_bound_le(target_be, &config).ok_or_else(|| {
+            let bound_le = penalized_target_bound_le(target_be, &job.config).ok_or_else(|| {
                 SelfTestError::InvalidGeometry(
                     "penalized target bound overflows 256 bits for job configuration".into(),
                 )
@@ -218,11 +239,7 @@ impl SliceExecutor {
 
         dev.memset_d32_async(self.hit_count_buf, 0, 1, stream)?;
 
-        let (macro_h, macro_w) = if tile_h == 16 && tile_w == 16 {
-            (self.macro_16_h, self.macro_16_w)
-        } else {
-            (tile_h, tile_w)
-        };
+        let (macro_h, macro_w) = self.macro_dims_for(tile_h, tile_w);
         let grid_x = p.n.div_ceil(macro_w).max(1);
         let grid_y = row_count.div_ceil(macro_h).max(1);
         let dims = LaunchDims {
@@ -555,13 +572,17 @@ pub fn run_startup_selftest(
     let base_params = QualifiedProfile::SelfTestCompact.params();
 
     // Tier 1: Zero-seed CV + GPU Merkle tree parity against `pow_ref`.
-    let gpu_job = prepare_gpu_job_with_version(
+    let gpu_job = prepare_gpu_job_with_options(
         dev,
         lane.jobprep_module(),
         shadow_stream,
         &header_76b,
         base_params,
-        3,
+        JobPrepOptions {
+            cert_version: 3,
+            verify_merkle_parity: true,
+            ..Default::default()
+        },
     )?;
 
     if fault_injection == SelfTestFaultInjection::SimulateMerkleCorruption {
@@ -647,13 +668,17 @@ pub fn run_startup_selftest(
             let mut ext_params = base_params;
             ext_params.rows_pattern = th;
             ext_params.cols_pattern = tw;
-            let ext_job = prepare_gpu_job_with_version(
+            let ext_job = prepare_gpu_job_with_options(
                 dev,
                 lane.jobprep_module(),
                 shadow_stream,
                 &header_76b,
                 ext_params,
-                3,
+                JobPrepOptions {
+                    cert_version: 3,
+                    verify_merkle_parity: true,
+                    ..Default::default()
+                },
             )?;
             let r = verify_dual_hit_on_gpu(
                 dev,
@@ -671,13 +696,17 @@ pub fn run_startup_selftest(
             geometries_verified += 1;
         }
 
-        let cancel_job = prepare_gpu_job_with_version(
+        let cancel_job = prepare_gpu_job_with_options(
             dev,
             lane.jobprep_module(),
             shadow_stream,
             &header_76b,
             base_params,
-            3,
+            JobPrepOptions {
+                cert_version: 3,
+                verify_merkle_parity: true,
+                ..Default::default()
+            },
         )?;
         cancel_job.prepare_nonce_on_stream(dev, lane.jobprep_module(), active_stream, 1, 3)?;
         dev.stream_synchronize(active_stream)?;
