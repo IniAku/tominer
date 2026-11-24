@@ -21,7 +21,8 @@ use tominer_core::exit_codes::{
     EXIT_ERROR, EXIT_FREEZE_WATCHDOG, EXIT_GPU_FAULT, EXIT_OK,
 };
 use tominer_core::ipc::{
-    read_frame, write_frame, IpcEnvelope, SupervisorToWorker, WorkerToSupervisor,
+    read_frame, write_frame, IncrementalFrameReader, IpcEnvelope, SupervisorToWorker,
+    WorkerToSupervisor,
 };
 use tominer_core::logging::{init_logging, LogConfig};
 use tominer_core::pause_mask::{PauseMask, RigPauseTable, BIT_API, BIT_SCHEDULE, BIT_THERMAL};
@@ -81,9 +82,12 @@ struct HandshakeInfo {
 
 /// Entry point when `TOMINER_INTERNAL_WORKER=1`.
 pub fn run_worker(cfg: ResolvedConfig, daemon_opts: DaemonRuntimeOpts) -> i32 {
-    // Pin CUDA driver environment BEFORE spawning any Tokio or background threads.
-    std::env::set_var("CUDA_MODULE_LOADING", "LAZY");
-    std::env::set_var("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+    // Pin CUDA driver environment BEFORE spawning any Tokio or background threads
+    // (unless explicitly opted out via `TOMINER_KEEP_CUDA_ENV=1`).
+    if std::env::var("TOMINER_KEEP_CUDA_ENV").as_deref() != Ok("1") {
+        std::env::set_var("CUDA_MODULE_LOADING", "LAZY");
+        std::env::set_var("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+    }
 
     #[cfg(unix)]
     let (mut ipc_stream, handshake) = {
@@ -454,6 +458,13 @@ async fn run_isolated_worker_async(
                     error: None,
                 },
             );
+            if let Err(err) = dev.attach_vram_check_bundle(&bundle) {
+                tracing::warn!(
+                    pci = %assigned_pci,
+                    error = %err,
+                    "failed to attach vram_check kernel bundle before isolated post-fault quarantine check"
+                );
+            }
             match dev
                 .vram_quarantine()
                 .run_post_fault_check(&QuarantineConfig::default())
@@ -522,7 +533,17 @@ async fn run_isolated_worker_async(
                 return EXIT_ALL_GPUS_RETIRED;
             }
         };
-        let mut compact128_mod = dev.load_compact128_module(&bundle).unwrap_or(None);
+        let mut compact128_mod = match dev.load_compact128_module(&bundle) {
+            Ok(opt) => opt,
+            Err(err) => {
+                tracing::warn!(
+                    pci = %assigned_pci,
+                    error = %err,
+                    "failed to load compact128 kernel module in isolated worker; falling back to standard lane"
+                );
+                None
+            }
+        };
         let (drv_maj, drv_min) = backend.driver_version();
         let (free_vram, total_vram) = dev
             .free_and_total_vram()
@@ -797,9 +818,11 @@ async fn run_isolated_worker_async(
         let (gpu_chal_tx, mut gpu_chal_rx) =
             mpsc::channel::<(ChallengeTask, CancellationToken)>(8);
         let chal_ipc = Arc::clone(&ipc_write);
+        let chal_cancels_cpu = Arc::clone(&challenge_cancels);
         tokio::spawn(async move {
             while let Some((task, cancel)) = challenge_rx.recv().await {
                 if gpu_chal_tx.try_send((task.clone(), cancel.clone())).is_err() {
+                    let cid = task.challenge_id;
                     if let Some(sol) = CpuBlake3ChallengeSolver.solve(task, cancel).await {
                         send_ipc_locked(
                             &chal_ipc,
@@ -809,10 +832,14 @@ async fn run_isolated_worker_async(
                             },
                         );
                     }
+                    if let Ok(mut guard) = chal_cancels_cpu.lock() {
+                        guard.remove(&cid);
+                    }
                 }
             }
         });
 
+        let chal_cancels_gpu = Arc::clone(&challenge_cancels);
         let handle = std::thread::Builder::new()
             .name(format!("tominer-iso-{}", assigned_pci))
             .spawn(move || {
@@ -880,6 +907,13 @@ async fn run_isolated_worker_async(
 
                 while !shutdown_for_gpu.load(Ordering::Acquire) {
                     if let Ok((task, cancel)) = gpu_chal_rx.try_recv() {
+                        let cid = task.challenge_id;
+                        pipeline.cancel_and_drain_in_flight(
+                            dev.as_ref(),
+                            active_stream,
+                            shadow_stream,
+                            cancel_atomic,
+                        );
                         if let Ok(Some(sol)) = challenge_runner.solve_on_gpu(
                             dev.as_ref(),
                             lane.challenge_module(),
@@ -895,11 +929,20 @@ async fn run_isolated_worker_async(
                                 },
                             );
                         }
+                        if let Ok(mut guard) = chal_cancels_gpu.lock() {
+                            guard.remove(&cid);
+                        }
                     }
 
                     let paused = pause_for_gpu.is_paused();
                     pipeline.set_paused(paused);
                     if paused {
+                        pipeline.cancel_and_drain_in_flight(
+                            dev.as_ref(),
+                            active_stream,
+                            shadow_stream,
+                            cancel_atomic,
+                        );
                         wd_active_mining.store(false, Ordering::Release);
                         wd_last_progress.store(now_unix_ms(), Ordering::Release);
                         if last_hb.elapsed() >= Duration::from_secs(1) {
@@ -1196,9 +1239,10 @@ async fn run_isolated_worker_async(
         .name("tominer-iso-ipc".to_string())
         .spawn(move || {
             let mut stream = ipc_stream;
+            let mut frame_reader = IncrementalFrameReader::new();
             let mut mining_params = PearlMiningParams::default_arch();
             loop {
-                match read_frame::<_, SupervisorToWorker>(&mut stream) {
+                match frame_reader.read_frame::<_, SupervisorToWorker>(&mut stream) {
                     Ok((hdr, env)) => match env.body {
                         SupervisorToWorker::AssignJob {
                             job_generation,
@@ -1464,14 +1508,14 @@ async fn run_shared_worker_core(
         }
     };
 
-    let mut oc_manager = match hwmon_wiring::ActiveOcManager::initialize(
+    let oc_manager = match hwmon_wiring::ActiveOcManager::initialize(
         &cfg,
         &snapshot.load().gpus,
         &oc_plans,
         oc_specs,
         daemon_opts.no_internal_nvml,
     ) {
-        Ok(m) => m,
+        Ok(m) => Arc::new(Mutex::new(m)),
         Err(err) => {
             tracing::error!("{err}");
             if let Some(ref mut sampler) = sensor_sampler {
@@ -1499,6 +1543,7 @@ async fn run_shared_worker_core(
         daemon_opts.kernel_bundle.as_deref(),
         handshake.assigned_pci.as_deref(),
         daemon_opts.ramp_up_delay_secs,
+        handshake.vram_quarantine_required,
         Arc::clone(&snapshot),
         Arc::clone(&pause_table),
         pool_handle.clone(),
@@ -1525,8 +1570,42 @@ async fn run_shared_worker_core(
 
         let pool_handle_for_switch = pool_handle.clone();
         let trigger_reload = trigger_exit.clone();
+        let initial_oc_map = oc_manager
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|oc| oc.initial_overlay_oc_map(&snapshot.load().gpus)))
+            .unwrap_or_default();
+        let oc_for_apply = Arc::clone(&oc_manager);
+        let oc_for_reset = Arc::clone(&oc_manager);
         let bridge = DefaultControlBridge::new(Arc::clone(&snapshot))
             .with_pause_table(Arc::clone(&pause_table))
+            .with_seed_oc_map(initial_oc_map)
+            .with_oc_callbacks(
+                move |entries| {
+                    let mut guard = oc_for_apply.lock().map_err(|_| {
+                        tominer_api::ControlError::Internal("OC manager lock poisoned".into())
+                    })?;
+                    match guard.as_mut() {
+                        Some(oc) => oc.apply_api_oc(entries),
+                        None => Ok(tominer_api::OcApplyResponse {
+                            applied: Vec::new(),
+                            skipped: entries.iter().map(|(id, _, _)| *id).collect(),
+                        }),
+                    }
+                },
+                move |entries| {
+                    let mut guard = oc_for_reset.lock().map_err(|_| {
+                        tominer_api::ControlError::Internal("OC manager lock poisoned".into())
+                    })?;
+                    match guard.as_mut() {
+                        Some(oc) => oc.reset_api_oc(entries),
+                        None => Ok(tominer_api::OcApplyResponse {
+                            applied: Vec::new(),
+                            skipped: entries.iter().map(|(id, _)| *id).collect(),
+                        }),
+                    }
+                },
+            )
             .with_on_pool_switch(move |resp: PoolSwitchResponse| {
                 let _ = pool_handle_for_switch.switch_pool(PoolSwitchCommand::Index(resp.index));
             })
@@ -1564,8 +1643,9 @@ async fn run_shared_worker_core(
         let drain_clone = ipc_stream.try_clone().ok();
         std::thread::spawn(move || {
             let mut stream = ipc_stream;
+            let mut frame_reader = IncrementalFrameReader::new();
             loop {
-                match read_frame::<_, SupervisorToWorker>(&mut stream) {
+                match frame_reader.read_frame::<_, SupervisorToWorker>(&mut stream) {
                     Ok((_, env)) => match env.body {
                         SupervisorToWorker::RequestShutdown { .. } => {
                             trigger_from_ipc(EXIT_OK);
@@ -1628,6 +1708,8 @@ async fn run_shared_worker_core(
     sensor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut safety_tick = tokio::time::interval(Duration::from_secs(CONTROL_TICK_SECS));
     safety_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut oc_heartbeat_tick = tokio::time::interval(Duration::from_secs(4));
+    oc_heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut watchdog_tick = tokio::time::interval(Duration::from_secs(1));
     watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut status_tick = if cfg.status_interval_secs > 0 {
@@ -1721,6 +1803,13 @@ async fn run_shared_worker_core(
             } => {
                 log_rig_status_summary(&snapshot.load());
             }
+            _ = oc_heartbeat_tick.tick() => {
+                if let Ok(guard) = oc_manager.lock() {
+                    if let Some(ref oc) = *guard {
+                        oc.heartbeat();
+                    }
+                }
+            }
             _ = safety_tick.tick() => {
                 let sensor_snap = sensor_sampler
                     .as_ref()
@@ -1731,8 +1820,13 @@ async fn run_shared_worker_core(
                         gpus: Vec::new(),
                     }));
                 let outcome = safety_loop.tick(now_unix_secs(), &sensor_snap);
-                let emergency = if let Some(ref mut oc) = oc_manager {
-                    oc.apply_tick_outcome(&outcome, &pool_handle)
+                let emergency = if let Ok(mut guard) = oc_manager.lock() {
+                    if let Some(ref mut oc) = *guard {
+                        oc.apply_tick_outcome(&outcome, &pool_handle)
+                    } else {
+                        hwmon_wiring::apply_schedule_pool_state(&outcome, &pool_handle);
+                        outcome.emergency_shutdown.clone()
+                    }
                 } else {
                     hwmon_wiring::apply_schedule_pool_state(&outcome, &pool_handle);
                     outcome.emergency_shutdown.clone()
@@ -1746,8 +1840,10 @@ async fn run_shared_worker_core(
                         "emergency thermal shutdown triggered"
                     );
                     // Always roll back OC immediately on emergency thermal shutdown even if --no-reset-on-exit.
-                    if let Some(ref mut oc) = oc_manager {
-                        oc.rollback_all();
+                    if let Ok(mut guard) = oc_manager.lock() {
+                        if let Some(ref mut oc) = *guard {
+                            oc.rollback_all();
+                        }
                     }
                     break EXIT_OK;
                 }
@@ -1764,8 +1860,10 @@ async fn run_shared_worker_core(
     if let Some(ref mut guard) = hotkeys_guard {
         guard.stop();
     }
-    if let Some(ref mut oc) = oc_manager {
-        oc.rollback_for_exit(exit_code);
+    if let Ok(mut guard) = oc_manager.lock() {
+        if let Some(ref mut oc) = *guard {
+            oc.rollback_for_exit(exit_code);
+        }
     }
     if let Some(ref mut sampler) = sensor_sampler {
         sampler.stop();

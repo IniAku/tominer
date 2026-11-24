@@ -12,16 +12,19 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tominer_core::exit_codes::{EXIT_CLI_ERROR, EXIT_ERROR, EXIT_GPU_FAULT, EXIT_OK};
+use tominer_core::config::{load_toml_file, EnvConfig};
+use tominer_core::exit_codes::{
+    EXIT_CLI_ERROR, EXIT_ERROR, EXIT_FREEZE_WATCHDOG, EXIT_GPU_FAULT, EXIT_OK,
+};
 use tominer_core::protocol::ActiveJob;
 use tominer_core::types::{DeviceDescriptor, DeviceVendor, PciBusId};
 use tominer_hal::{HitRecord, StreamPriority};
 use tominer_hwmon::{
     checkpoint_path, default_tuned_output_path, DevicePin, GpuSensorSampler, InProcessOcBackend,
-    InProcessOcConfig, OcBackend, OcController, OcError, SamplerConfig, StepMeasurement,
-    TuneAction, TuneConfig, TuneDeviceMetadata, TuneStateMachine,
+    InProcessOcConfig, OcApplyStatus, OcBackend, OcController, OcError, SamplerConfig,
+    StepMeasurement, TuneAction, TuneConfig, TuneDeviceMetadata, TuneStateMachine,
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use tominer_hwmon::OcHelperClient;
 use tominer_pearl::{
     prepare_gpu_job_with_version, to_hal_geometry, verify_candidate, GpuHashrateMeter,
@@ -44,12 +47,56 @@ pub const ENV_INTERNAL_TUNE_MEASURE_SECS: &str = "TOMINER_INTERNAL_TUNE_MEASURE_
 /// Internal env var passing the JSON output path for `StepMeasurement`.
 pub const ENV_INTERNAL_TUNE_RESULT_PATH: &str = "TOMINER_INTERNAL_TUNE_RESULT_PATH";
 
+/// Resolves `--loss` precedence (`CLI > config.toml [tuning].tune_loss_pct > TOMINER_TUNE_LOSS > 3.0`)
+/// and optional `oc_helper_socket` / `state_dir` from `config.toml` and environment variables.
+fn resolve_tune_loss_and_defaults(
+    args: &TuneArgs,
+) -> Result<(f64, PathBuf, Option<PathBuf>), (i32, String)> {
+    let env_cfg = EnvConfig::from_env().map_err(|e| (EXIT_CLI_ERROR, e.to_string()))?;
+
+    let toml_cfg = if let Some(ref path) = args.config {
+        Some(load_toml_file(path).map_err(|e| (EXIT_ERROR, e.to_string()))?)
+    } else {
+        let default_cfg = Path::new("config.toml");
+        if default_cfg.is_file() {
+            load_toml_file(default_cfg).ok()
+        } else {
+            None
+        }
+    };
+
+    let loss = args
+        .loss
+        .or_else(|| toml_cfg.as_ref().and_then(|t| t.tuning.tune_loss_pct))
+        .or(env_cfg.tune_loss_pct)
+        .unwrap_or(3.0);
+
+    let state_dir = args
+        .state_dir
+        .clone()
+        .or_else(|| std::env::var_os("TOMINER_STATE_DIR").map(PathBuf::from))
+        .or_else(|| toml_cfg.as_ref().and_then(|t| t.api.state_dir.clone()))
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let oc_helper_socket = args
+        .oc_helper_socket
+        .clone()
+        .or_else(|| {
+            toml_cfg
+                .as_ref()
+                .and_then(|t| t.tuning.oc_helper_socket.clone())
+                .filter(|p| !p.as_os_str().is_empty())
+        })
+        .or(env_cfg.oc_helper_socket);
+
+    Ok((loss, state_dir, oc_helper_socket))
+}
+
 /// Validates `tominer tune` CLI arguments (`exit 2` on out-of-range values).
-pub fn validate_tune_args(args: &TuneArgs) -> Result<(), String> {
-    if !args.loss.is_finite() || !(1.0..=25.0).contains(&args.loss) {
+pub fn validate_tune_args(args: &TuneArgs, resolved_loss: f64) -> Result<(), String> {
+    if !resolved_loss.is_finite() || !(1.0..=25.0).contains(&resolved_loss) {
         return Err(format!(
-            "invalid --loss {}: must be in 1.0..=25.0",
-            args.loss
+            "invalid --loss {resolved_loss}: must be in 1.0..=25.0"
         ));
     }
     if !(15..=120).contains(&args.step_secs) {
@@ -69,7 +116,14 @@ pub fn validate_tune_args(args: &TuneArgs) -> Result<(), String> {
 
 /// Entry point for `tominer tune`.
 pub fn run_tune(args: &TuneArgs) -> i32 {
-    if let Err(msg) = validate_tune_args(args) {
+    let (resolved_loss, state_dir, oc_helper_socket) = match resolve_tune_loss_and_defaults(args) {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            eprintln!("error: {msg}");
+            return code;
+        }
+    };
+    if let Err(msg) = validate_tune_args(args, resolved_loss) {
         eprintln!("error: {msg}");
         return EXIT_CLI_ERROR;
     }
@@ -84,10 +138,6 @@ pub fn run_tune(args: &TuneArgs) -> i32 {
         }
     };
 
-    let state_dir = std::env::var_os("TOMINER_STATE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-
     if let Err(err) = fs::create_dir_all(&state_dir) {
         eprintln!(
             "error: failed to create state dir '{}': {err}",
@@ -98,7 +148,7 @@ pub fn run_tune(args: &TuneArgs) -> i32 {
 
     let tune_cfg = TuneConfig {
         device: args.device.clone(),
-        loss_budget_pct: args.loss,
+        loss_budget_pct: resolved_loss,
         step_secs: args.step_secs,
         temp_limit_c: f32::from(args.temp_limit),
         output_path: args.output.clone(),
@@ -112,14 +162,17 @@ pub fn run_tune(args: &TuneArgs) -> i32 {
         return EXIT_CLI_ERROR;
     }
 
-    let meta = build_device_metadata(&dev);
+    let hw = GpuSensorSampler::query_hardware_info_once(&dev.pci_bus_id);
+    let meta = build_device_metadata(&dev, &hw);
     let pin = DevicePin {
         pci_bus_id: dev.pci_bus_id.clone(),
-        uuid: (!dev.uuid.is_empty()).then(|| dev.uuid.clone()),
+        uuid: (!dev.uuid.is_empty())
+            .then(|| dev.uuid.clone())
+            .or(hw.uuid),
     };
 
     let mut oc_controller = match build_oc_controller(
-        args.oc_helper_socket.as_deref(),
+        oc_helper_socket.as_deref(),
         std::slice::from_ref(&pin),
         &state_dir,
     ) {
@@ -133,12 +186,25 @@ pub fn run_tune(args: &TuneArgs) -> i32 {
     let ckpt_file = checkpoint_path(&state_dir, &dev.pci_bus_id);
     let mut sm = if ckpt_file.exists() {
         match TuneStateMachine::load_checkpoint(&ckpt_file) {
-            Ok(loaded) => {
-                eprintln!("Resuming tune sweep from checkpoint {}", ckpt_file.display());
-                loaded
+            Ok(mut loaded) => {
+                if !matches!(loaded.next_action(), TuneAction::Done(_)) {
+                    eprintln!("Resuming tune sweep from checkpoint {}", ckpt_file.display());
+                    loaded
+                } else {
+                    // Previous sweep already completed; remove stale checkpoint and start fresh.
+                    let _ = fs::remove_file(&ckpt_file);
+                    match TuneStateMachine::new(tune_cfg, meta.clone(), env!("CARGO_PKG_VERSION")) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            return EXIT_ERROR;
+                        }
+                    }
+                }
             }
             Err(err) => {
                 eprintln!("warning: ignoring unreadable checkpoint {}: {err}", ckpt_file.display());
+                let _ = fs::remove_file(&ckpt_file);
                 match TuneStateMachine::new(tune_cfg, meta.clone(), env!("CARGO_PKG_VERSION")) {
                     Ok(m) => m,
                     Err(e) => {
@@ -177,6 +243,8 @@ pub fn run_tune(args: &TuneArgs) -> i32 {
             return EXIT_OK;
         }
 
+        let _ = oc_controller.heartbeat();
+
         match sm.next_action() {
             TuneAction::VerifyPreflight => {
                 let sampler_cfg = SamplerConfig {
@@ -209,11 +277,24 @@ pub fn run_tune(args: &TuneArgs) -> i32 {
             } => {
                 let spec = candidate.to_oc_spec();
                 if spec.has_hardware_oc() {
-                    if let Err(err) = oc_controller.apply_pinned(&pin, &spec) {
-                        eprintln!(
-                            "warning: OC apply for {:?} on {} returned: {err}",
-                            stage, dev.pci_bus_id
-                        );
+                    match oc_controller.apply_pinned(&pin, &spec) {
+                        Ok(res) if res.status == OcApplyStatus::SkippedUnprivileged => {
+                            eprintln!(
+                                "error: OC write skipped due to insufficient privileges on {} (run as root/Administrator or pass --oc-helper-socket)",
+                                dev.pci_bus_id
+                            );
+                            exit_code = EXIT_ERROR;
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            eprintln!(
+                                "error: OC apply for {:?} on {} failed: {err}",
+                                stage, dev.pci_bus_id
+                            );
+                            exit_code = EXIT_ERROR;
+                            break;
+                        }
                     }
                 }
                 if let Err(err) = sm.save_checkpoint() {
@@ -232,6 +313,7 @@ pub fn run_tune(args: &TuneArgs) -> i32 {
                     settle_secs,
                     measure_secs,
                     &result_path,
+                    &oc_controller,
                 ) {
                     TrialOutcome::Success(meas) => {
                         let _ = fs::remove_file(&result_path);
@@ -241,6 +323,13 @@ pub fn run_tune(args: &TuneArgs) -> i32 {
                             break;
                         }
                         let _ = sm.save_checkpoint();
+                    }
+                    TrialOutcome::Interrupted => {
+                        let _ = fs::remove_file(&result_path);
+                        eprintln!("Tune interrupted by signal; rolling back OC...");
+                        let _ = oc_controller.rollback_all();
+                        let _ = sm.save_checkpoint();
+                        return EXIT_OK;
                     }
                     TrialOutcome::FaultOrCrash(code) => {
                         let _ = fs::remove_file(&result_path);
@@ -286,7 +375,8 @@ pub fn run_tune(args: &TuneArgs) -> i32 {
                 }
 
                 sm.mark_completed();
-                let _ = sm.save_checkpoint();
+                // Remove completed checkpoint so subsequent `tominer tune` runs start a fresh sweep.
+                let _ = fs::remove_file(&ckpt_file);
 
                 if args.apply {
                     let final_spec = profile.to_oc_spec();
@@ -300,6 +390,7 @@ pub fn run_tune(args: &TuneArgs) -> i32 {
                 break;
             }
             TuneAction::Done(_) => {
+                let _ = fs::remove_file(&ckpt_file);
                 break;
             }
         }
@@ -770,6 +861,7 @@ pub fn run_tune_worker_subprocess() -> i32 {
 enum TrialOutcome {
     Success(StepMeasurement),
     FaultOrCrash(i32),
+    Interrupted,
 }
 
 fn spawn_isolated_trial(
@@ -778,6 +870,7 @@ fn spawn_isolated_trial(
     settle_secs: u64,
     measure_secs: u64,
     result_path: &Path,
+    oc_controller: &OcController,
 ) -> TrialOutcome {
     let mut cmd = Command::new(exe);
     cmd.env(ENV_INTERNAL_TUNE_WORKER, "1")
@@ -789,8 +882,69 @@ fn spawn_isolated_trial(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
-    let Ok(status) = cmd.status() else {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `getpid()` is safe and async-signal-safe; inside `pre_exec` ONLY async-signal-safe
+        // libc functions (`prctl`, `getppid`, `_exit`) are invoked with zero allocations or locks.
+        let expected_parent_pid = unsafe { libc::getpid() };
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != expected_parent_pid {
+                    libc::_exit(0);
+                }
+                Ok(())
+            });
+        }
+    }
+
+    #[cfg(windows)]
+    let job = crate::supervisor::JobObjectGuard::create_kill_on_close().ok();
+
+    let Ok(mut child) = cmd.spawn() else {
         return TrialOutcome::FaultOrCrash(EXIT_GPU_FAULT);
+    };
+
+    #[cfg(windows)]
+    if let Some(ref j) = job {
+        let _ = j.assign_child(&child);
+    }
+
+    let started = Instant::now();
+    let hard_deadline = Duration::from_secs(settle_secs.saturating_add(measure_secs).saturating_add(60));
+    let mut last_hb = Instant::now();
+
+    let status = loop {
+        if shutdown_requested() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return TrialOutcome::Interrupted;
+        }
+        if started.elapsed() >= hard_deadline {
+            eprintln!(
+                "warning: isolated trial on {pci} exceeded hard deadline ({}s); killing trial subprocess",
+                hard_deadline.as_secs()
+            );
+            let _ = child.kill();
+            let _ = child.wait();
+            return TrialOutcome::FaultOrCrash(EXIT_FREEZE_WATCHDOG);
+        }
+        if last_hb.elapsed() >= Duration::from_secs(4) {
+            let _ = oc_controller.heartbeat();
+            last_hb = Instant::now();
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return TrialOutcome::FaultOrCrash(EXIT_GPU_FAULT);
+            }
+        }
     };
 
     let code = status.code().unwrap_or(EXIT_GPU_FAULT);
@@ -830,17 +984,41 @@ fn resolve_target_device(selector: &str) -> Result<DeviceDescriptor, String> {
         .ok_or_else(|| format!("GPU '{selector}' not found"))
 }
 
-fn build_device_metadata(dev: &DeviceDescriptor) -> TuneDeviceMetadata {
-    let (nominal_lcore_mhz, nominal_power_w, min_power_w, supports_vddc_offset, min_vddc_offset_mv) =
-        match dev.vendor {
-            DeviceVendor::Nvidia => (1800, 250, 125, false, 0),
-            DeviceVendor::Amd => (2100, 200, 100, true, -200),
-        };
+fn build_device_metadata(
+    dev: &DeviceDescriptor,
+    hw: &tominer_hwmon::GpuHardwareInfo,
+) -> TuneDeviceMetadata {
+    let (
+        nominal_lcore_mhz,
+        fallback_nominal_power_w,
+        fallback_min_power_w,
+        supports_vddc_offset,
+        min_vddc_offset_mv,
+    ) = match dev.vendor {
+        DeviceVendor::Nvidia => (1800, 250, 125, false, 0),
+        DeviceVendor::Amd => (2100, 200, 100, true, -200),
+    };
+
+    let nominal_power_w = hw
+        .power_default_w
+        .filter(|w| w.is_finite() && *w >= 30.0 && *w <= 1500.0)
+        .map(|w| w.round() as u32)
+        .unwrap_or(fallback_nominal_power_w);
+    let min_power_w = hw
+        .power_min_w
+        .filter(|w| w.is_finite() && *w >= 20.0)
+        .map(|w| (w.round() as u32).min(nominal_power_w))
+        .unwrap_or_else(|| fallback_min_power_w.min(nominal_power_w));
+
+    let pci_vendor_device = hw
+        .pci_vendor_device
+        .map(|(v, d)| format!("{v:04x}:{d:04x}"))
+        .unwrap_or_else(|| read_pci_vendor_device(&dev.pci_bus_id));
 
     TuneDeviceMetadata {
         vendor: dev.vendor,
         gpu_model: dev.name.clone(),
-        pci_vendor_device: read_pci_vendor_device(&dev.pci_bus_id),
+        pci_vendor_device,
         pci_bus_id: dev.pci_bus_id.clone(),
         driver_version: "runtime".to_string(),
         nominal_lcore_mhz,
@@ -876,11 +1054,11 @@ fn build_oc_controller(
 ) -> Result<OcController, OcError> {
     let backend: Arc<dyn OcBackend> = match helper_socket {
         Some(sock) => {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 Arc::new(OcHelperClient::connect(sock, pins.to_vec())?)
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 let _ = (sock, pins);
                 Arc::new(InProcessOcBackend::open(InProcessOcConfig {

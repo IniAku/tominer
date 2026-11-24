@@ -25,8 +25,8 @@ use tominer_core::types::{
 use tominer_hal::cuda::CudaBackend;
 use tominer_hal::hip::HipBackend;
 use tominer_hal::{
-    ComputeBackend, GpuDevice, GpuIdentity, StreamPriority, TileDispatchConfig, Vendor,
-    VerifiedBundle,
+    ComputeBackend, GpuDevice, GpuIdentity, QuarantineConfig, StreamPriority, TileDispatchConfig,
+    Vendor, VerifiedBundle,
 };
 use tominer_pearl::{
     ramp_up_delay_for_gpu, run_startup_selftest, AbortFanout, CandidateHit, GpuChallengeRunner,
@@ -424,6 +424,7 @@ pub fn start_gpu_runtime<F>(
     cli_bundle: Option<&Path>,
     assigned_pci: Option<&str>,
     ramp_up_delay_secs: u64,
+    vram_quarantine_required: bool,
     snapshot: Arc<ArcSwap<RigRuntimeSnapshot>>,
     pause_table: Arc<RigPauseTable>,
     pool_handle: PoolManagerHandle,
@@ -603,6 +604,7 @@ where
                     session_salt,
                     vram_budget_mib,
                     iter_profile_enabled,
+                    vram_quarantine_required,
                     snapshot_for_thread,
                     pause_table_for_thread,
                     abort_fanout_for_thread,
@@ -661,6 +663,7 @@ fn run_single_gpu_loop<F>(
     session_salt: u8,
     vram_budget_mib: Option<u64>,
     iter_profile_enabled: bool,
+    vram_quarantine_required: bool,
     snapshot: Arc<ArcSwap<RigRuntimeSnapshot>>,
     pause_table: Arc<RigPauseTable>,
     abort_fanout: Arc<AbortFanout>,
@@ -718,6 +721,44 @@ fn run_single_gpu_loop<F>(
         }
     };
 
+    if vram_quarantine_required {
+        update_gpu_snapshot(&snapshot, Some(&pci_bus_id), gpu_idx, |g| {
+            g.status = GpuLifecycleState::VramChecking;
+        });
+        if let Err(err) = dev.attach_vram_check_bundle(&bundle) {
+            warn!(
+                gpu = gpu_idx,
+                pci = %identity.pci_bdf,
+                error = %err,
+                "failed to attach vram_check kernel bundle before post-fault quarantine check"
+            );
+        }
+        match dev
+            .vram_quarantine()
+            .run_post_fault_check(&QuarantineConfig::default())
+        {
+            Ok(report) => {
+                let quarantined_mib = report.quarantined_mib as u32;
+                info!(
+                    gpu = gpu_idx,
+                    pci = %identity.pci_bdf,
+                    quarantined_mib,
+                    passes = report.passes,
+                    "post-fault VRAM quarantine check completed"
+                );
+                update_gpu_snapshot(&snapshot, Some(&pci_bus_id), gpu_idx, |g| {
+                    g.quarantined_vram_mib = quarantined_mib;
+                });
+            }
+            Err(err) => {
+                let _ = dev.destroy_stream(shadow_stream);
+                let _ = dev.destroy_stream(active_stream);
+                retire_self(&format!("post-fault VRAM quarantine check failed: {err}"));
+                return;
+            }
+        }
+    }
+
     let clock = dev.probe_loaded_clocks(active_stream).unwrap_or_default();
     let lane = match dev.load_lane(&bundle, clock, None) {
         Ok(l) => l,
@@ -728,7 +769,18 @@ fn run_single_gpu_loop<F>(
             return;
         }
     };
-    let mut compact128_mod = dev.load_compact128_module(&bundle).unwrap_or(None);
+    let mut compact128_mod = match dev.load_compact128_module(&bundle) {
+        Ok(opt) => opt,
+        Err(err) => {
+            warn!(
+                gpu = gpu_idx,
+                pci = %identity.pci_bdf,
+                error = %err,
+                "failed to load compact128 kernel module; falling back to standard lane"
+            );
+            None
+        }
+    };
     let (drv_maj, drv_min) = backend.driver_version();
     let (free_vram, total_vram) = dev
         .free_and_total_vram()
@@ -894,6 +946,12 @@ fn run_single_gpu_loop<F>(
         // 1. Service any pending `pearl.challenge` task with priority preemption.
         if let Ok(mut rx) = challenge_rx.try_lock() {
             if let Ok((task, cancel, resp_tx)) = rx.try_recv() {
+                pipeline.cancel_and_drain_in_flight(
+                    dev.as_ref(),
+                    active_stream,
+                    shadow_stream,
+                    cancel_atomic,
+                );
                 match challenge_runner.solve_on_gpu(
                     dev.as_ref(),
                     lane.challenge_module(),
@@ -915,6 +973,12 @@ fn run_single_gpu_loop<F>(
         let paused = pause_mask.map(|m| m.is_paused()).unwrap_or(false);
         pipeline.set_paused(paused);
         if paused {
+            pipeline.cancel_and_drain_in_flight(
+                dev.as_ref(),
+                active_stream,
+                shadow_stream,
+                cancel_atomic,
+            );
             watchdog.active_mining.store(false, Ordering::Release);
             watchdog
                 .last_progress_epoch_ms
@@ -1376,6 +1440,7 @@ mod tests {
             bundle,
             0,
             None,
+            false,
             false,
             Arc::clone(&snapshot),
             pause_table,

@@ -4,13 +4,15 @@
 //! - `PresetCatalog` + `--oc-dry-run` table + opt-in `OcController` with guaranteed `rollback_all()`
 
 use std::collections::BTreeMap;
-#[cfg(target_os = "linux")]
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use tominer_core::config::{OverlayFanSetting, PowerLimit, ResolvedConfig};
+use tominer_api::{ControlError, OcApplyResponse};
+use tominer_core::config::{
+    OverlayFanSetting, OverlayGpuOc, PowerLimit, ResolvedConfig, ResolvedGpuOverride,
+};
 use tominer_core::exit_codes::EXIT_OK;
 use tominer_core::pause_mask::RigPauseTable;
 use tominer_core::schedule::GpuSchedule;
@@ -18,11 +20,11 @@ use tominer_core::types::{GpuRuntimeSnapshot, PciBusId, RigRuntimeSnapshot};
 use tominer_hwmon::{
     format_dry_run_table, resolve_oc_plans, DevicePin, EmergencyShutdownTrigger, GpuOcSpec,
     GpuSafetyPolicy, GpuSensorSampler, GpuTelemetrySnapshot, InProcessOcBackend, InProcessOcConfig,
-    OcBackend, OcController, OcProfileSpec, PresetCatalog, PresetTargetDevice, ResolvedGpuOcPlan,
-    RigSensorSnapshot, SafetyLoop, SafetyTickOutcome, SamplerConfig, DEFAULT_FAN_MAX_PCT,
-    DEFAULT_FAN_MIN_PCT, SAMPLER_POLL_INTERVAL,
+    OcApplyStatus, OcBackend, OcController, OcProfileSpec, PresetCatalog, PresetTargetDevice,
+    ResolvedGpuOcPlan, RigSensorSnapshot, SafetyLoop, SafetyTickOutcome, SamplerConfig,
+    TunedProfileToml, DEFAULT_FAN_MAX_PCT, DEFAULT_FAN_MIN_PCT, SAMPLER_POLL_INTERVAL,
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use tominer_hwmon::OcHelperClient;
 use tominer_stratum::PoolManagerHandle;
 
@@ -79,7 +81,8 @@ pub fn sync_sensors_into_snapshot(
     });
 }
 
-/// Resolves per-GPU OC plans from `PresetCatalog`, CLI/config overrides, and overlay OC.
+/// Resolves per-GPU OC plans from `PresetCatalog`, CLI/config overrides, `[[gpu]]` TOML overrides,
+/// Tier-2 tuned profiles (`<state_dir>/tuned/*.toml`), and API overlay OC.
 pub fn resolve_gpu_oc_plans(
     cfg: &ResolvedConfig,
     gpus: &[GpuRuntimeSnapshot],
@@ -98,16 +101,25 @@ pub fn resolve_gpu_oc_plans(
 
     let mut targets = Vec::with_capacity(gpus.len());
     for (idx, gpu) in gpus.iter().enumerate() {
-        let manual = build_manual_oc_spec(cfg, idx, &gpu.pci_bus_id);
+        let gpu_ov = find_gpu_override(cfg, gpu.id, &gpu.pci_bus_id);
+        let manual = build_manual_oc_spec(cfg, idx, gpu.id, &gpu.pci_bus_id);
+        let tier2_tuned = load_tier2_tuned_profile(&cfg.state_dir, &gpu.pci_bus_id);
+        let hw = GpuSensorSampler::query_hardware_info_once(&gpu.pci_bus_id);
+        let pci_vendor_device = hw
+            .pci_vendor_device
+            .unwrap_or_else(|| read_pci_vendor_device_pair(&gpu.pci_bus_id));
         targets.push(PresetTargetDevice {
             gpu_id: gpu.id,
             pci_bus_id: gpu.pci_bus_id.clone(),
             vendor: gpu.vendor,
             arch_tag: gpu.arch.clone(),
-            pci_vendor_device: read_pci_vendor_device_pair(&gpu.pci_bus_id),
-            manual_override: manual.has_hardware_oc().then_some(manual),
-            per_gpu_oc_profile: None,
-            tier2_tuned: None,
+            pci_vendor_device,
+            manual_override: (manual.has_hardware_oc()
+                || manual.fan_pct.is_some()
+                || manual.fan_target_c.is_some())
+            .then_some(manual),
+            per_gpu_oc_profile: gpu_ov.and_then(|o| o.oc_profile.clone()),
+            tier2_tuned,
         });
     }
 
@@ -122,7 +134,9 @@ pub fn resolve_gpu_oc_plans(
     Ok((plans, spec_map))
 }
 
-/// Builds `GpuSafetyPolicy` entries for each active GPU.
+/// Builds `GpuSafetyPolicy` entries for each active GPU, merging global CLI/TOML settings,
+/// per-GPU `[[gpu]]` TOML overrides, resolved `presets.toml`/Tier-2 OC fan settings,
+/// `config.overlay.json` fan settings, and queried hardware fan counts.
 pub fn build_safety_policies(
     cfg: &ResolvedConfig,
     gpus: &[GpuRuntimeSnapshot],
@@ -131,44 +145,129 @@ pub fn build_safety_policies(
     gpus.iter()
         .enumerate()
         .map(|(idx, gpu)| {
-            let has_core_oc = specs
-                .get(&gpu.pci_bus_id)
-                .is_some_and(GpuOcSpec::has_core_oc);
+            let gpu_ov = find_gpu_override(cfg, gpu.id, &gpu.pci_bus_id);
+            let spec = specs.get(&gpu.pci_bus_id);
+            let has_core_oc = spec.is_some_and(GpuOcSpec::has_core_oc);
+
+            let mut fan_pct = cfg
+                .gpu_fan
+                .as_ref()
+                .and_then(|s| s.get_for_index(idx).copied());
+            let mut fan_target_c = cfg
+                .gpu_fan_target
+                .as_ref()
+                .and_then(|s| s.get_for_index(idx).copied());
+            let mut fan_min_pct = cfg
+                .gpu_fan_min
+                .get_for_index(idx)
+                .copied()
+                .unwrap_or(DEFAULT_FAN_MIN_PCT);
+            let mut fan_max_pct = cfg
+                .gpu_fan_max
+                .get_for_index(idx)
+                .copied()
+                .unwrap_or(DEFAULT_FAN_MAX_PCT);
+            let mut temp_stop_c = cfg
+                .gpu_temp_stop
+                .as_ref()
+                .and_then(|s| s.get_for_index(idx).copied());
+            let mut temp_start_c = cfg
+                .gpu_temp_start
+                .as_ref()
+                .and_then(|s| s.get_for_index(idx).copied());
+            let mut schedule = cfg
+                .schedule
+                .get_for_index(idx)
+                .cloned()
+                .unwrap_or_else(GpuSchedule::always_active);
+
+            if let Some(ov) = gpu_ov {
+                if let Some(v) = ov.fan_pct {
+                    fan_pct = Some(v);
+                }
+                if let Some(v) = ov.fan_target_c {
+                    fan_target_c = Some(v);
+                }
+                if let Some(v) = ov.fan_min_pct {
+                    fan_min_pct = v;
+                }
+                if let Some(v) = ov.fan_max_pct {
+                    fan_max_pct = v;
+                }
+                if let Some(v) = ov.temp_stop_c {
+                    temp_stop_c = Some(v);
+                }
+                if let Some(v) = ov.temp_start_c {
+                    temp_start_c = Some(v);
+                }
+                if let Some(ref s) = ov.schedule {
+                    schedule = s.clone();
+                }
+            }
+
+            // Propagate fan target / static fan from resolved OC plan (`presets.toml`, Tier-2 tuned,
+            // or merged manual spec) when no explicit fan control was configured above.
+            if let Some(sp) = spec {
+                if fan_pct.is_none() && fan_target_c.is_none() {
+                    if let Some(pct) = sp.fan_pct {
+                        fan_pct = Some(pct);
+                    } else if let Some(tc) = sp.fan_target_c {
+                        fan_target_c = Some(tc);
+                    }
+                }
+            }
+
+            // Apply runtime API overlay fan settings (`Fixed` or `Auto { target_c, min_pct, max_pct }`).
+            if let Some(ov_fan) = cfg
+                .active_overlay_oc
+                .as_ref()
+                .and_then(|m| m.get(gpu.pci_bus_id.as_str()))
+                .and_then(|o| o.fan.as_ref())
+            {
+                match ov_fan {
+                    OverlayFanSetting::Fixed(pct) => {
+                        fan_pct = Some(*pct);
+                        fan_target_c = None;
+                    }
+                    OverlayFanSetting::Auto {
+                        target_c,
+                        min_pct,
+                        max_pct,
+                    } => {
+                        fan_pct = None;
+                        if let Some(tc) = target_c {
+                            fan_target_c = Some(*tc);
+                        }
+                        if let Some(lo) = min_pct {
+                            fan_min_pct = *lo;
+                        }
+                        if let Some(hi) = max_pct {
+                            fan_max_pct = *hi;
+                        }
+                    }
+                }
+            }
+
+            let hw = GpuSensorSampler::query_hardware_info_once(&gpu.pci_bus_id);
+            let num_fans = hw
+                .num_fans
+                .map(|n| n.min(u8::MAX as u32) as u8)
+                .unwrap_or(2);
+
             GpuSafetyPolicy {
                 gpu_id: gpu.id,
                 pci_bus_id: gpu.pci_bus_id.clone(),
                 retired: false,
-                fan_pct: cfg.gpu_fan.as_ref().and_then(|s| s.get_for_index(idx).copied()),
-                fan_target_c: cfg
-                    .gpu_fan_target
-                    .as_ref()
-                    .and_then(|s| s.get_for_index(idx).copied()),
-                fan_min_pct: cfg
-                    .gpu_fan_min
-                    .get_for_index(idx)
-                    .copied()
-                    .unwrap_or(DEFAULT_FAN_MIN_PCT),
-                fan_max_pct: cfg
-                    .gpu_fan_max
-                    .get_for_index(idx)
-                    .copied()
-                    .unwrap_or(DEFAULT_FAN_MAX_PCT),
-                num_fans: 2,
-                temp_stop_c: cfg
-                    .gpu_temp_stop
-                    .as_ref()
-                    .and_then(|s| s.get_for_index(idx).copied()),
-                temp_start_c: cfg
-                    .gpu_temp_start
-                    .as_ref()
-                    .and_then(|s| s.get_for_index(idx).copied()),
+                fan_pct,
+                fan_target_c,
+                fan_min_pct,
+                fan_max_pct,
+                num_fans,
+                temp_stop_c,
+                temp_start_c,
                 strict_thermals: cfg.strict_thermals,
                 shutdown_temperature_c: cfg.shutdown_temperature_c,
-                schedule: cfg
-                    .schedule
-                    .get_for_index(idx)
-                    .cloned()
-                    .unwrap_or_else(GpuSchedule::always_active),
+                schedule,
                 timezone: cfg.timezone,
                 core_delay_secs: cfg.gpu_core_delay_secs,
                 has_core_oc,
@@ -220,18 +319,34 @@ impl ActiveOcManager {
             return Ok(None);
         }
 
-        let needs_fan = cfg.gpu_fan.is_some() || cfg.gpu_fan_target.is_some();
+        let needs_fan = cfg.gpu_fan.is_some()
+            || cfg.gpu_fan_target.is_some()
+            || specs
+                .values()
+                .any(|s| s.fan_pct.is_some() || s.fan_target_c.is_some())
+            || cfg
+                .gpu_overrides
+                .iter()
+                .any(|o| o.fan_pct.is_some() || o.fan_target_c.is_some())
+            || cfg
+                .active_overlay_oc
+                .as_ref()
+                .is_some_and(|m| m.values().any(|o| o.fan.is_some()));
         let needs_oc = specs.values().any(GpuOcSpec::has_hardware_oc);
-        if !needs_fan && !needs_oc && cfg.oc_helper_socket.is_none() {
+        let needs_live_api = cfg.api_control.oc;
+        let needs_recovery = cfg.gpu_reset_oc;
+        if !needs_fan && !needs_oc && !needs_live_api && !needs_recovery && cfg.oc_helper_socket.is_none()
+        {
             return Ok(None);
         }
 
         let mut pins = BTreeMap::new();
         let mut pin_vec = Vec::with_capacity(gpus.len());
         for gpu in gpus {
+            let hw = GpuSensorSampler::query_hardware_info_once(&gpu.pci_bus_id);
             let pin = DevicePin {
                 pci_bus_id: gpu.pci_bus_id.clone(),
-                uuid: None,
+                uuid: hw.uuid,
             };
             pins.insert(gpu.pci_bus_id.clone(), pin.clone());
             pin_vec.push(pin);
@@ -239,14 +354,14 @@ impl ActiveOcManager {
 
         let backend: Arc<dyn OcBackend> = match cfg.oc_helper_socket.as_deref() {
             Some(sock) => {
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 {
                     Arc::new(
                         OcHelperClient::connect(sock, pin_vec)
                             .map_err(|e| format!("failed to connect to oc-helper: {e}"))?,
                     )
                 }
-                #[cfg(not(unix))]
+                #[cfg(not(any(unix, windows)))]
                 {
                     let _ = (sock, pin_vec);
                     Arc::new(InProcessOcBackend::open_with_options(
@@ -266,6 +381,29 @@ impl ActiveOcManager {
                 cfg.force_mclock_810,
             )),
         };
+
+        if cfg.gpu_reset_oc {
+            match OcController::recover_from_state_dir(backend.as_ref(), &cfg.state_dir) {
+                Ok(restored) if restored > 0 => {
+                    tracing::info!(
+                        restored,
+                        state_dir = %cfg.state_dir.display(),
+                        "restored stale OC baselines on startup (--gpu-reset-oc)"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        state_dir = %cfg.state_dir.display(),
+                        "failed to recover stale OC baselines on startup"
+                    );
+                }
+            }
+            if !needs_fan && !needs_oc && !needs_live_api && cfg.oc_helper_socket.is_none() {
+                return Ok(None);
+            }
+        }
 
         let mut controller = OcController::with_state_dir(backend, &cfg.state_dir);
         controller.set_no_reset_on_exit(cfg.no_reset_on_exit);
@@ -297,6 +435,129 @@ impl ActiveOcManager {
             dry_run: false,
             applied_any,
         }))
+    }
+
+    /// Sends a keepalive heartbeat to the OC backend (required `<= 5 s` when connected to
+    /// `tominer-oc-helper` so the helper's `10 s` dead-man watchdog does not trip).
+    pub fn heartbeat(&self) {
+        if self.dry_run {
+            return;
+        }
+        if let Err(err) = self.controller.heartbeat() {
+            tracing::warn!(error = %err, "OC backend heartbeat failed");
+        }
+    }
+
+    /// Rolls back a single GPU by PCI bus ID (used on single-GPU fault/freeze in `--isolate-gpus`).
+    pub fn rollback_device(&mut self, pci_bus_id: &str) {
+        if self.dry_run {
+            return;
+        }
+        if let Err(err) = self.controller.rollback_device_by_str(pci_bus_id) {
+            tracing::warn!(pci = pci_bus_id, error = %err, "per-GPU OC rollback failed");
+        }
+    }
+
+    /// Returns the currently resolved per-GPU OC settings keyed by GPU index for seeding
+    /// `GET /control/oc`.
+    pub fn initial_overlay_oc_map(&self, gpus: &[GpuRuntimeSnapshot]) -> BTreeMap<u32, OverlayGpuOc> {
+        let mut out = BTreeMap::new();
+        for gpu in gpus {
+            if let Some(spec) = self.specs.get(&gpu.pci_bus_id) {
+                if spec.has_hardware_oc() || spec.fan_pct.is_some() || spec.fan_target_c.is_some() {
+                    out.insert(gpu.id, gpu_oc_spec_to_overlay(spec));
+                }
+            }
+        }
+        out
+    }
+
+    /// Live hardware handler for `POST /control/oc`: applies validated OC/fan patches directly
+    /// to pinned GPUs and returns `Err(ControlError::Internal)` if any hardware write fails.
+    pub fn apply_api_oc(
+        &mut self,
+        entries: &[(u32, PciBusId, OverlayGpuOc)],
+    ) -> Result<OcApplyResponse, ControlError> {
+        if self.dry_run {
+            return Ok(OcApplyResponse {
+                applied: Vec::new(),
+                skipped: entries.iter().map(|(id, _, _)| *id).collect(),
+            });
+        }
+        let mut applied = Vec::new();
+        let mut skipped = Vec::new();
+        for (gpu_id, pci, ov) in entries {
+            let spec = overlay_to_gpu_oc_spec(ov)?;
+            let pin = self.pins.get(pci).cloned().unwrap_or_else(|| {
+                let hw = GpuSensorSampler::query_hardware_info_once(pci);
+                DevicePin {
+                    pci_bus_id: pci.clone(),
+                    uuid: hw.uuid,
+                }
+            });
+            self.pins.entry(pci.clone()).or_insert_with(|| pin.clone());
+
+            if spec.has_hardware_oc() {
+                let res = self
+                    .controller
+                    .apply_pinned(&pin, &spec)
+                    .map_err(|e| ControlError::Internal(format!("GPU {gpu_id} ({pci}): {e}")))?;
+                match res.status {
+                    OcApplyStatus::Applied => {
+                        self.applied_any = true;
+                        self.specs.insert(pci.clone(), spec);
+                        applied.push(*gpu_id);
+                    }
+                    OcApplyStatus::SkippedUnprivileged | OcApplyStatus::SkippedUnsupported => {
+                        skipped.push(*gpu_id);
+                    }
+                    OcApplyStatus::NoOp => {
+                        self.specs.insert(pci.clone(), spec);
+                        applied.push(*gpu_id);
+                    }
+                }
+            } else if let Some(duty_pct) = spec.fan_pct {
+                self.controller
+                    .set_fan_duty_pinned(&pin, duty_pct)
+                    .map_err(|e| ControlError::Internal(format!("GPU {gpu_id} ({pci}) fan: {e}")))?;
+                self.applied_any = true;
+                self.specs.insert(pci.clone(), spec);
+                applied.push(*gpu_id);
+            } else {
+                // Only fan auto target or empty patch; update tracked spec cleanly.
+                self.specs.insert(pci.clone(), spec);
+                applied.push(*gpu_id);
+            }
+        }
+        Ok(OcApplyResponse { applied, skipped })
+    }
+
+    /// Live hardware handler for `POST /control/oc/reset`: rolls back the requested GPUs to
+    /// their captured pre-mining baselines.
+    pub fn reset_api_oc(
+        &mut self,
+        entries: &[(u32, PciBusId)],
+    ) -> Result<OcApplyResponse, ControlError> {
+        if self.dry_run {
+            return Ok(OcApplyResponse {
+                applied: Vec::new(),
+                skipped: entries.iter().map(|(id, _)| *id).collect(),
+            });
+        }
+        let mut applied = Vec::new();
+        for (gpu_id, pci) in entries {
+            self.controller
+                .rollback_device_by_str(pci.as_str())
+                .map_err(|e| {
+                    ControlError::Internal(format!("GPU {gpu_id} ({pci}) rollback failed: {e}"))
+                })?;
+            self.specs.remove(pci);
+            applied.push(*gpu_id);
+        }
+        Ok(OcApplyResponse {
+            applied,
+            skipped: Vec::new(),
+        })
     }
 
     /// Applies fan commands and delayed core OC emitted by [`SafetyLoop::tick`].
@@ -391,7 +652,142 @@ pub fn apply_schedule_pool_state(
     }
 }
 
-fn build_manual_oc_spec(cfg: &ResolvedConfig, idx: usize, pci: &PciBusId) -> GpuOcSpec {
+fn find_gpu_override<'a>(
+    cfg: &'a ResolvedConfig,
+    gpu_id: u32,
+    pci: &PciBusId,
+) -> Option<&'a ResolvedGpuOverride> {
+    // Prefer an exact PCI-matched `[[gpu]]` entry over an ID-only entry when both exist.
+    cfg.gpu_overrides
+        .iter()
+        .find(|ov| ov.pci_bus_id.is_some() && ov.matches_gpu(gpu_id, pci))
+        .or_else(|| {
+            cfg.gpu_overrides
+                .iter()
+                .find(|ov| ov.matches_gpu(gpu_id, pci))
+        })
+}
+
+fn load_tier2_tuned_profile(state_dir: &Path, pci: &PciBusId) -> Option<(PathBuf, GpuOcSpec)> {
+    let pci_sanitized = pci.as_str().replace(':', "_");
+    let mut candidates = Vec::new();
+
+    // 1. Canonical `tominer tune` output directory: `<state_dir>/tuned/<vendor>_<vid>_<did>_<pci>.toml`
+    let tuned_dir = state_dir.join("tuned");
+    if let Ok(entries) = fs::read_dir(&tuned_dir) {
+        let suffix = format!("_{pci_sanitized}.toml");
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                continue;
+            }
+            let name_matches = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(&suffix));
+            if name_matches {
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok();
+                candidates.push((mtime, path));
+            }
+        }
+    }
+
+    // 2. Direct fallback path `<state_dir>/tuned-<pci_sanitized>.toml`
+    let direct = state_dir.join(format!("tuned-{pci_sanitized}.toml"));
+    if direct.is_file() {
+        let mtime = fs::metadata(&direct).and_then(|m| m.modified()).ok();
+        candidates.push((mtime, direct));
+    }
+
+    // Prefer newest matching profile if multiple exist.
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, path) in candidates {
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::warn!(path = %path.display(), error = %err, "failed to read Tier-2 tuned profile");
+                continue;
+            }
+        };
+        match toml::from_str::<TunedProfileToml>(&raw) {
+            Ok(profile) => {
+                let parsed_pci = PciBusId::parse(&profile.device.pci_bus_id).ok();
+                if parsed_pci.as_ref() == Some(pci)
+                    || profile.device.pci_bus_id.eq_ignore_ascii_case(pci.as_str())
+                {
+                    return Some((path, profile.to_oc_spec()));
+                }
+            }
+            Err(err) => {
+                tracing::warn!(path = %path.display(), error = %err, "ignoring malformed Tier-2 tuned profile");
+            }
+        }
+    }
+    None
+}
+
+fn gpu_oc_spec_to_overlay(spec: &GpuOcSpec) -> OverlayGpuOc {
+    let fan = match (spec.fan_pct, spec.fan_target_c) {
+        (Some(pct), _) => Some(OverlayFanSetting::Fixed(pct)),
+        (None, Some(tc)) => Some(OverlayFanSetting::Auto {
+            target_c: Some(tc),
+            min_pct: None,
+            max_pct: None,
+        }),
+        (None, None) => None,
+    };
+    let power = spec.power_limit.map(|pl| match pl {
+        PowerLimit::Watts(w) => format!("{w}W"),
+        PowerLimit::Percent(p) => format!("{p}%"),
+    });
+    OverlayGpuOc {
+        core: spec.core_offset_mhz,
+        lcore: spec.lcore_mhz,
+        mem: spec.mem_offset_mhz,
+        lmem: spec.lmem_mhz,
+        vddc_offset: spec.vddc_offset_mv,
+        power,
+        fan,
+    }
+}
+
+fn overlay_to_gpu_oc_spec(ov: &OverlayGpuOc) -> Result<GpuOcSpec, ControlError> {
+    let power_limit = match ov.power.as_deref() {
+        Some(raw) => Some(
+            PowerLimit::parse(raw)
+                .map_err(|e| ControlError::Internal(format!("invalid power limit '{raw}': {e}")))?,
+        ),
+        None => None,
+    };
+    let (fan_pct, fan_target_c) = match ov.fan.as_ref() {
+        Some(OverlayFanSetting::Fixed(pct)) => (Some(*pct), None),
+        Some(OverlayFanSetting::Auto { target_c, .. }) => (None, *target_c),
+        None => (None, None),
+    };
+    let spec = GpuOcSpec {
+        core_offset_mhz: ov.core,
+        lcore_mhz: ov.lcore,
+        mem_offset_mhz: ov.mem,
+        lmem_mhz: ov.lmem,
+        vddc_offset_mv: ov.vddc_offset,
+        power_limit,
+        fan_pct,
+        fan_target_c,
+    };
+    spec.validate()
+        .map_err(|e| ControlError::Internal(format!("invalid OC spec: {e}")))?;
+    Ok(spec)
+}
+
+fn build_manual_oc_spec(
+    cfg: &ResolvedConfig,
+    idx: usize,
+    gpu_id: u32,
+    pci: &PciBusId,
+) -> GpuOcSpec {
     let mut spec = GpuOcSpec {
         core_offset_mhz: cfg.gpu_core.as_ref().and_then(|s| s.get_for_index(idx).copied()),
         lcore_mhz: cfg.gpu_lcore.as_ref().and_then(|s| s.get_for_index(idx).copied()),
@@ -411,6 +807,34 @@ fn build_manual_oc_spec(cfg: &ResolvedConfig, idx: usize, pci: &PciBusId) -> Gpu
             .as_ref()
             .and_then(|s| s.get_for_index(idx).copied()),
     };
+
+    if let Some(ov) = find_gpu_override(cfg, gpu_id, pci) {
+        if ov.core_offset_mhz.is_some() {
+            spec.core_offset_mhz = ov.core_offset_mhz;
+        }
+        if ov.lcore_mhz.is_some() {
+            spec.lcore_mhz = ov.lcore_mhz;
+        }
+        if ov.mem_offset_mhz.is_some() {
+            spec.mem_offset_mhz = ov.mem_offset_mhz;
+        }
+        if ov.lmem_mhz.is_some() {
+            spec.lmem_mhz = ov.lmem_mhz;
+        }
+        if ov.vddc_offset_mv.is_some() {
+            spec.vddc_offset_mv = ov.vddc_offset_mv;
+        }
+        if ov.power_limit.is_some() {
+            spec.power_limit = ov.power_limit;
+        }
+        if ov.fan_pct.is_some() {
+            spec.fan_pct = ov.fan_pct;
+            spec.fan_target_c = None;
+        }
+        if ov.fan_target_c.is_some() {
+            spec.fan_target_c = ov.fan_target_c;
+        }
+    }
 
     if let Some(ref overlay_map) = cfg.active_overlay_oc {
         if let Some(ov) = overlay_map.get(pci.as_str()) {
@@ -441,6 +865,7 @@ fn build_manual_oc_spec(cfg: &ResolvedConfig, idx: usize, pci: &PciBusId) -> Gpu
                         spec.fan_target_c = None;
                     }
                     OverlayFanSetting::Auto { target_c, .. } => {
+                        spec.fan_pct = None;
                         if target_c.is_some() {
                             spec.fan_target_c = *target_c;
                         }

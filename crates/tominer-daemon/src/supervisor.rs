@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tominer_core::config::ResolvedConfig;
+use tominer_core::config::{overlay_path, ResolvedConfig};
 use tominer_core::exit_codes::{
     classify_wait_status, ExitClassification, CLEAN_RUN_RESET_SECS, EXIT_ALL_GPUS_RETIRED,
     EXIT_CLI_ERROR, EXIT_ERROR, EXIT_OK, MAX_RECONFIGS_PER_HOUR, RECONFIG_WINDOW_SECS,
@@ -19,8 +19,8 @@ use tominer_core::exit_codes::{
 };
 use tominer_core::hooks::run_hook_script;
 use tominer_core::ipc::{
-    read_frame, write_frame, IpcEnvelope, ShutdownReason, SupervisorToWorker, WorkerToSupervisor,
-    IPC_PROTOCOL_VERSION,
+    write_frame, IncrementalFrameReader, IpcEnvelope, ShutdownReason, SupervisorToWorker,
+    WorkerToSupervisor, IPC_PROTOCOL_VERSION,
 };
 
 use crate::cli::{DaemonRuntimeOpts, RunArgs};
@@ -79,7 +79,32 @@ extern "C" fn handle_termination_signal(_sig: libc::c_int) {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
 }
 
-/// Installs async-signal-safe `SIGINT` and `SIGTERM` handlers for the supervisor process.
+#[cfg(windows)]
+extern "system" fn handle_windows_console_ctrl(ctrl_type: u32) -> i32 {
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
+    const CTRL_CLOSE_EVENT: u32 = 2;
+    const CTRL_SHUTDOWN_EVENT: u32 = 6;
+    match ctrl_type {
+        CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_SHUTDOWN_EVENT => {
+            SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+            1
+        }
+        _ => 0,
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetConsoleCtrlHandler(
+        handler: Option<extern "system" fn(u32) -> i32>,
+        add: i32,
+    ) -> i32;
+}
+
+/// Installs async-signal-safe `SIGINT`/`SIGTERM` (Unix) or `SetConsoleCtrlHandler` (Windows)
+/// termination handlers for the supervisor process so shares drain and OC rolls back cleanly.
 pub fn install_signal_handlers() {
     SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
     #[cfg(unix)]
@@ -94,6 +119,33 @@ pub fn install_signal_handlers() {
             libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
             libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
         }
+    }
+    #[cfg(windows)]
+    {
+        // SAFETY: `handle_windows_console_ctrl` has `"system"` ABI and only performs a lock-free
+        // atomic store to `SHUTDOWN_REQUESTED`. Registering it with `add = 1` is thread-safe.
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(handle_windows_console_ctrl), 1);
+        }
+    }
+}
+
+/// Quarantines a broken `config.overlay.json` after a failed `exit 73` config reload by
+/// renaming it to `config.overlay.json.rejected` (or removing it if rename fails) so the
+/// supervisor can safely keep running on its previous valid configuration.
+pub(crate) fn quarantine_broken_overlay(state_dir: &Path) {
+    let path = overlay_path(state_dir);
+    if !path.exists() {
+        return;
+    }
+    let rejected = state_dir.join("config.overlay.json.rejected");
+    if let Err(err) = fs::rename(&path, &rejected) {
+        tracing::warn!(
+            path = %path.display(),
+            error = %err,
+            "failed to rename bad config.overlay.json; attempting direct removal"
+        );
+        let _ = fs::remove_file(&path);
     }
 }
 
@@ -739,11 +791,12 @@ pub fn spawn_worker_process(spec: &WorkerSpawnSpec) -> io::Result<SpawnedWorker>
 }
 
 fn poll_shared_worker_ipc_frame(
+    frame_reader: &mut IncrementalFrameReader,
     stream: &mut impl io::Read,
     last_ipc_fault_pci: &mut Option<String>,
     last_ipc_freeze_pci: &mut Option<String>,
 ) {
-    match read_frame::<_, WorkerToSupervisor>(stream) {
+    match frame_reader.read_frame::<_, WorkerToSupervisor>(stream) {
         Ok((_, env)) => match env.body {
             WorkerToSupervisor::FaultReport { pci_bus_id, .. } => {
                 *last_ipc_fault_pci = Some(pci_bus_id);
@@ -834,6 +887,7 @@ pub fn run_shared_supervisor(
         let spawned_at = Instant::now();
         let mut last_ipc_fault_pci: Option<String> = None;
         let mut last_ipc_freeze_pci: Option<String> = None;
+        let mut ipc_frame_reader = IncrementalFrameReader::new();
 
         let status = loop {
             if shutdown_requested() {
@@ -846,6 +900,7 @@ pub fn run_shared_supervisor(
 
             #[cfg(unix)]
             poll_shared_worker_ipc_frame(
+                &mut ipc_frame_reader,
                 &mut worker.ipc,
                 &mut last_ipc_fault_pci,
                 &mut last_ipc_freeze_pci,
@@ -853,6 +908,7 @@ pub fn run_shared_supervisor(
             #[cfg(windows)]
             let polled_ipc = if let Some(ref mut ipc) = worker.ipc {
                 poll_shared_worker_ipc_frame(
+                    &mut ipc_frame_reader,
                     ipc,
                     &mut last_ipc_fault_pci,
                     &mut last_ipc_freeze_pci,
@@ -926,8 +982,14 @@ pub fn run_shared_supervisor(
                         cfg = new_cfg;
                     }
                     Err(err) => {
-                        eprintln!("error: failed to reload configuration after exit 73: {err}");
-                        return err.exit_code();
+                        tracing::warn!(
+                            error = %err,
+                            "config reload after exit 73 failed; quarantining bad config.overlay.json and keeping previous config"
+                        );
+                        eprintln!(
+                            "warning: failed to reload configuration after exit 73 ({err}); reverting bad overlay and continuing with previous config"
+                        );
+                        quarantine_broken_overlay(&cfg.state_dir);
                     }
                 }
             }

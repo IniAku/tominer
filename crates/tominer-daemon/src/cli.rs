@@ -106,9 +106,13 @@ pub struct TuneArgs {
     #[arg(long, value_name = "ID_OR_PCI")]
     pub device: String,
 
-    /// Maximum tolerated hashrate loss percentage (`1.0..=25.0`).
-    #[arg(long, alias = "tune-loss", default_value_t = 3.0, value_name = "PCT")]
-    pub loss: f64,
+    /// Optional path to `config.toml` for `[tuning]` defaults (`tune_loss_pct`, `oc_helper_socket`).
+    #[arg(short = 'c', long = "config", value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Maximum tolerated hashrate loss percentage (`1.0..=25.0`, defaults to `TOMINER_TUNE_LOSS` / `config.toml` / `3.0`).
+    #[arg(long, alias = "tune-loss", value_name = "PCT")]
+    pub loss: Option<f64>,
 
     /// Measurement duration per step in seconds (`15..=120`).
     #[arg(long, default_value_t = 30, value_name = "SECS")]
@@ -117,6 +121,10 @@ pub struct TuneArgs {
     /// Thermal ceiling in Celsius (`50..=95`).
     #[arg(long, default_value_t = 80, value_name = "C")]
     pub temp_limit: u8,
+
+    /// Optional state directory for tune checkpoints, OC baselines, and default tuned profiles.
+    #[arg(long, value_name = "DIR")]
+    pub state_dir: Option<PathBuf>,
 
     /// Optional output path for tuned TOML profile.
     #[arg(long, value_name = "PATH")]

@@ -12,7 +12,7 @@ use std::io;
 use std::path::Path;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -21,14 +21,13 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tominer_api::{
-    ApiState, ControlBridge, ControlError, ControlStateResponse, DefaultControlBridge,
-    GpuPauseStatus, PoolSwitchRequest, PoolSwitchResponse,
+    ApiState, ControlBridge, ControlError, ControlStateResponse, DefaultControlBridge, GpuOcStatus,
+    GpuPauseStatus, OcApplyResponse, OcMutationPayload, PoolSwitchRequest, PoolSwitchResponse,
 };
-use tominer_core::config::{DeviceFilter, ResolvedConfig};
+use tominer_core::config::{ConfigOverlay, DeviceFilter, ResolvedConfig};
 use tominer_core::exit_codes::{
     classify_wait_status, ExitClassification, DRAIN_ALL_RETIRED_SECS, DRAIN_GPU_FAULT_SECS,
-    EXIT_ALL_GPUS_RETIRED, EXIT_CLI_ERROR, EXIT_CONFIG_RELOAD, EXIT_ERROR, EXIT_FREEZE_WATCHDOG,
-    EXIT_OK,
+    EXIT_ALL_GPUS_RETIRED, EXIT_CLI_ERROR, EXIT_CONFIG_RELOAD, EXIT_ERROR, EXIT_OK,
 };
 use tominer_core::ipc::{
     decode_frame_header, decode_frame_payload, encode_frame, IpcEnvelope, IpcError,
@@ -144,6 +143,27 @@ impl ControlBridge for BrokerControlBridge {
 
     fn trigger_config_reload_exit_73(&self) {
         self.inner.trigger_config_reload_exit_73();
+    }
+
+    fn validate_config_overlay(&self, overlay: &ConfigOverlay) -> Result<(), String> {
+        self.inner.validate_config_overlay(overlay)
+    }
+
+    fn get_oc(&self, gpu: Option<u32>) -> Result<Vec<GpuOcStatus>, ControlError> {
+        self.inner.get_oc(gpu)
+    }
+
+    fn apply_oc(
+        &self,
+        gpu: Option<u32>,
+        payload: OcMutationPayload,
+        merge: bool,
+    ) -> Result<OcApplyResponse, ControlError> {
+        self.inner.apply_oc(gpu, payload, merge)
+    }
+
+    fn reset_oc(&self, gpu: Option<u32>) -> Result<OcApplyResponse, ControlError> {
+        self.inner.reset_oc(gpu)
     }
 }
 
@@ -450,14 +470,14 @@ async fn run_isolated_broker_async(
             }
         }
 
-        let mut oc_manager = match hwmon_wiring::ActiveOcManager::initialize(
+        let oc_manager = match hwmon_wiring::ActiveOcManager::initialize(
             &cfg,
             &snapshot.load().gpus,
             &oc_plans,
             oc_specs,
             daemon_opts.no_internal_nvml,
         ) {
-            Ok(m) => m,
+            Ok(m) => Arc::new(Mutex::new(m)),
             Err(err) => {
                 error!("{err}");
                 if let Some(ref mut sampler) = sensor_sampler {
@@ -494,9 +514,43 @@ async fn run_isolated_broker_async(
             let pool_for_switch = pool_handle.clone();
             let flag_for_reload = Arc::clone(&api_reload_flag);
             let notify_for_reload = Arc::clone(&reload_notify);
+            let initial_oc_map = oc_manager
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|oc| oc.initial_overlay_oc_map(&snapshot.load().gpus)))
+                .unwrap_or_default();
+            let oc_for_apply = Arc::clone(&oc_manager);
+            let oc_for_reset = Arc::clone(&oc_manager);
 
             let inner_bridge = DefaultControlBridge::new(Arc::clone(&snapshot))
                 .with_pause_table(Arc::clone(&pause_table))
+                .with_seed_oc_map(initial_oc_map)
+                .with_oc_callbacks(
+                    move |entries| {
+                        let mut guard = oc_for_apply.lock().map_err(|_| {
+                            ControlError::Internal("OC manager lock poisoned".into())
+                        })?;
+                        match guard.as_mut() {
+                            Some(oc) => oc.apply_api_oc(entries),
+                            None => Ok(OcApplyResponse {
+                                applied: Vec::new(),
+                                skipped: entries.iter().map(|(id, _, _)| *id).collect(),
+                            }),
+                        }
+                    },
+                    move |entries| {
+                        let mut guard = oc_for_reset.lock().map_err(|_| {
+                            ControlError::Internal("OC manager lock poisoned".into())
+                        })?;
+                        match guard.as_mut() {
+                            Some(oc) => oc.reset_api_oc(entries),
+                            None => Ok(OcApplyResponse {
+                                applied: Vec::new(),
+                                skipped: entries.iter().map(|(id, _)| *id).collect(),
+                            }),
+                        }
+                    },
+                )
                 .with_on_pool_switch(move |resp: PoolSwitchResponse| {
                     let _ = pool_for_switch.switch_pool(PoolSwitchCommand::Index(resp.index));
                 })
@@ -600,6 +654,8 @@ async fn run_isolated_broker_async(
         sensor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut safety_tick = tokio::time::interval(Duration::from_secs(CONTROL_TICK_SECS));
         safety_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut oc_heartbeat_tick = tokio::time::interval(Duration::from_secs(4));
+        oc_heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut status_tick = if cfg.status_interval_secs > 0 {
             let first = Duration::from_secs(cfg.status_interval_secs.min(15));
             let period = Duration::from_secs(cfg.status_interval_secs);
@@ -708,6 +764,14 @@ async fn run_isolated_broker_async(
                     }
                 }
 
+                _ = oc_heartbeat_tick.tick() => {
+                    if let Ok(guard) = oc_manager.lock() {
+                        if let Some(ref oc) = *guard {
+                            oc.heartbeat();
+                        }
+                    }
+                }
+
                 _ = safety_tick.tick() => {
                     let sensor_snap = sensor_sampler
                         .as_ref()
@@ -718,8 +782,13 @@ async fn run_isolated_broker_async(
                             gpus: Vec::new(),
                         }));
                     let outcome = safety_loop.tick(now_unix_secs(), &sensor_snap);
-                    let emergency = if let Some(ref mut oc) = oc_manager {
-                        oc.apply_tick_outcome(&outcome, &pool_handle)
+                    let emergency = if let Ok(mut guard) = oc_manager.lock() {
+                        if let Some(ref mut oc) = *guard {
+                            oc.apply_tick_outcome(&outcome, &pool_handle)
+                        } else {
+                            hwmon_wiring::apply_schedule_pool_state(&outcome, &pool_handle);
+                            outcome.emergency_shutdown.clone()
+                        }
                     } else {
                         hwmon_wiring::apply_schedule_pool_state(&outcome, &pool_handle);
                         outcome.emergency_shutdown.clone()
@@ -736,8 +805,10 @@ async fn run_isolated_broker_async(
                             threshold_c = trig.threshold_c,
                             "emergency thermal shutdown triggered in broker"
                         );
-                        if let Some(ref mut oc) = oc_manager {
-                            oc.rollback_all();
+                        if let Ok(mut guard) = oc_manager.lock() {
+                            if let Some(ref mut oc) = *guard {
+                                oc.rollback_all();
+                            }
                         }
                         exit_code_override = Some(EXIT_OK);
                         break 'broker_epoch;
@@ -879,6 +950,12 @@ async fn run_isolated_broker_async(
                                 });
                             }
                             ExitClassification::GpuFault | ExitClassification::Signal(_) => {
+                                // Roll back ONLY the faulted GPU's OC so healthy sibling GPUs stay untouched.
+                                if let Ok(mut guard) = oc_manager.lock() {
+                                    if let Some(ref mut oc) = *guard {
+                                        oc.rollback_device(&slot.pci);
+                                    }
+                                }
                                 let _ = purge_stale_reports(
                                     &cfg.state_dir,
                                     effective_stale_log_secs(),
@@ -935,9 +1012,12 @@ async fn run_isolated_broker_async(
                                 }
                             }
                             ExitClassification::FreezeWatchdog => {
-                                // Execute OC rollback FIRST before invoking any external watchdog script.
-                                if let Some(ref mut oc) = oc_manager {
-                                    oc.rollback_for_exit(EXIT_FREEZE_WATCHDOG);
+                                // Execute single-GPU OC rollback FIRST before invoking any external watchdog script,
+                                // leaving healthy sibling GPUs' OC untouched.
+                                if let Ok(mut guard) = oc_manager.lock() {
+                                    if let Some(ref mut oc) = *guard {
+                                        oc.rollback_device(&slot.pci);
+                                    }
                                 }
                                 let _ = purge_stale_reports(
                                     &cfg.state_dir,
@@ -1026,13 +1106,15 @@ async fn run_isolated_broker_async(
         if let Some(ref mut guard) = hotkeys_guard {
             guard.stop();
         }
-        if let Some(ref mut oc) = oc_manager {
-            let teardown_code = if reload_requested {
-                EXIT_CONFIG_RELOAD
-            } else {
-                exit_code_override.unwrap_or(EXIT_OK)
-            };
-            oc.rollback_for_exit(teardown_code);
+        if let Ok(mut guard) = oc_manager.lock() {
+            if let Some(ref mut oc) = *guard {
+                let teardown_code = if reload_requested {
+                    EXIT_CONFIG_RELOAD
+                } else {
+                    exit_code_override.unwrap_or(EXIT_OK)
+                };
+                oc.rollback_for_exit(teardown_code);
+            }
         }
         if let Some(ref mut sampler) = sensor_sampler {
             sampler.stop();
@@ -1098,8 +1180,11 @@ async fn run_isolated_broker_async(
                     daemon_opts = new_opts;
                 }
                 Err(err) => {
-                    eprintln!("error: failed to reload config after exit 73: {err}");
-                    return err.exit_code();
+                    warn!(
+                        error = %err,
+                        "config reload after exit 73 failed; quarantining bad config.overlay.json and keeping previous config"
+                    );
+                    crate::supervisor::quarantine_broken_overlay(&cfg.state_dir);
                 }
             }
             for slot in &mut slots {

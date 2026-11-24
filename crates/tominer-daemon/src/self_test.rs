@@ -328,7 +328,9 @@ fn execute_gpu_self_test(
         rep.gemm_symbol = lane.gemm_symbol().to_string();
         rep.profile = lane.profile().to_string();
         rep.compact128_artifact_id = compact128_mod.as_ref().map(|(id, _)| id.clone());
-        rep.supports_basis_gather = lane.supports_basis_gather();
+        rep.supports_basis_gather = lane.supports_basis_gather()
+            || lane.supports_rdna3_wmma_basis()
+            || lane.supports_rdna4_wmma_basis();
         rep.smem_carveout_pct = lane.smem_carveout_pct();
         rep.requires_extended_selftest = lane.requires_extended_selftest();
 
