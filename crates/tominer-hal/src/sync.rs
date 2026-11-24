@@ -353,10 +353,13 @@ impl<B: EventBackendOps> EventSync for AdaptiveEventSync<B> {
             }
             SyncPolicy::Auto => {
                 let mut cancelled = cancel_epoch.load(Ordering::Acquire) != expected_epoch;
+                let mut done_during_sleep = false;
 
                 // Only perform predictive sleep once warmup has seeded EWMA.
                 // Chunk sleep into <= 4 ms slices so cancellation wakes in < 5 ms even on
-                // 400-500 ms AMD steps.
+                // 400-500 ms AMD steps, and probe `query_event()` on each wakeup so an
+                // overestimated EWMA (e.g. after a sudden step speedup) can never oversleep
+                // by more than one 4 ms slice or enter a self-reinforcing sleep spiral.
                 if !cancelled
                     && self.warmup_remaining == 0
                     && self.fixed_poll_us == 0
@@ -384,6 +387,11 @@ impl<B: EventBackendOps> EventSync for AdaptiveEventSync<B> {
                                 break;
                             }
                             sleep_high_res(rem.min(MAX_CANCEL_POLL_SLICE));
+                            poll_iterations = poll_iterations.saturating_add(1);
+                            if self.backend.query_event()? {
+                                done_during_sleep = true;
+                                break;
+                            }
                         }
                         slept = s0.elapsed();
                     }
@@ -392,7 +400,7 @@ impl<B: EventBackendOps> EventSync for AdaptiveEventSync<B> {
                 // Final low-jitter poll tail (checks cancel_epoch every iteration).
                 let spin_start = Instant::now();
                 let mut backoff_us: u64 = 1;
-                if !cancelled {
+                if !cancelled && !done_during_sleep {
                     loop {
                         poll_iterations = poll_iterations.saturating_add(1);
                         if self.backend.query_event()? {
@@ -417,7 +425,16 @@ impl<B: EventBackendOps> EventSync for AdaptiveEventSync<B> {
                 let spun = spin_start.elapsed();
                 let total = wait_start.elapsed();
                 if !cancelled {
-                    self.update_ewma(record_origin.elapsed());
+                    let observed = record_origin.elapsed();
+                    let obs_us = observed.as_secs_f64() * 1_000_000.0;
+                    if done_during_sleep && self.ewma_us > 0.0 && obs_us < self.ewma_us * 0.80 {
+                        // Event finished significantly earlier than predicted: snap EWMA down
+                        // immediately so the next step does not oversleep on stale history.
+                        self.ewma_us = obs_us;
+                        self.mad_us = obs_us * 0.05;
+                    } else {
+                        self.update_ewma(observed);
+                    }
                 }
                 Ok(SyncWaitStats {
                     total_wait: total,
@@ -436,6 +453,15 @@ impl<B: EventBackendOps> EventSync for AdaptiveEventSync<B> {
 
     fn slice_duration_ewma(&self) -> Duration {
         Duration::from_micros(self.ewma_us.max(0.0) as u64)
+    }
+
+    fn reset_warmup(&mut self) {
+        AdaptiveEventSync::reset_warmup(self);
+    }
+
+    fn rebase_origin_now(&self) {
+        let ns = self.origin.elapsed().as_nanos().min(u64::MAX as u128 - 1) as u64;
+        self.last_record_offset_ns.store(ns + 1, Ordering::Release);
     }
 }
 
@@ -564,6 +590,58 @@ mod tests {
         assert!(
             sync.slice_duration_ewma() >= Duration::from_millis(8),
             "EWMA should reflect elapsed time since record(), got {:?}",
+            sync.slice_duration_ewma()
+        );
+    }
+
+    #[test]
+    fn auto_policy_predictive_sleep_breaks_early_on_fast_completion() {
+        // Event completes on the 3rd query (~8-12 ms), even though stale EWMA predicts 800 ms.
+        let mut sync = AdaptiveEventSync::with_wake_margin(
+            CountdownBackend::new(2),
+            SyncPolicy::Auto,
+            Duration::from_micros(200),
+        );
+        sync.warmup_remaining = 0;
+        sync.ewma_us = 800_000.0;
+        sync.mad_us = 5_000.0;
+
+        let epoch = AtomicU32::new(1);
+        sync.record(StreamHandle(1)).unwrap();
+        let start = Instant::now();
+        let stats = sync.wait_calibrated(&epoch, 1).unwrap();
+        let elapsed = start.elapsed();
+
+        assert!(!stats.cancelled);
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "should exit predictive sleep immediately once event completes (took {elapsed:?})"
+        );
+        assert!(
+            sync.slice_duration_ewma() < Duration::from_millis(100),
+            "stale 800 ms EWMA must snap down on early completion, got {:?}",
+            sync.slice_duration_ewma()
+        );
+    }
+
+    #[test]
+    fn rebase_origin_now_prevents_depth2_ewma_doubling() {
+        let mut sync = AdaptiveEventSync::with_wake_margin(
+            CountdownBackend::new(0),
+            SyncPolicy::Auto,
+            Duration::from_micros(200),
+        );
+        let epoch = AtomicU32::new(1);
+        sync.record(StreamHandle(1)).unwrap();
+        // Simulate preceding depth-2 step taking 25 ms before this step starts on GPU.
+        std::thread::sleep(Duration::from_millis(25));
+        sync.rebase_origin_now();
+        std::thread::sleep(Duration::from_millis(5));
+        let stats = sync.wait_calibrated(&epoch, 1).unwrap();
+        assert!(!stats.cancelled);
+        assert!(
+            sync.slice_duration_ewma() < Duration::from_millis(20),
+            "rebased EWMA should reflect only this step (~5 ms), not 30 ms, got {:?}",
             sync.slice_duration_ewma()
         );
     }

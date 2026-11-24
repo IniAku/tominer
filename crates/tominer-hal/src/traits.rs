@@ -242,6 +242,11 @@ pub trait EventSync: Send {
     ) -> Result<SyncWaitStats, HalError>;
     fn set_policy(&mut self, policy: SyncPolicy);
     fn slice_duration_ewma(&self) -> Duration;
+    /// Resets EWMA/MAD tracking back to warmup mode (e.g. after cancel, rebind, or slice resize).
+    fn reset_warmup(&mut self) {}
+    /// Rebases the recorded execution-start timestamp to `Instant::now()` (used for depth-2
+    /// pre-launched steps whose GPU execution actually starts when the preceding step completes).
+    fn rebase_origin_now(&self) {}
 }
 
 /// 6. Post-fault VRAM stress-check and failing-MiB quarantine reservation manager.

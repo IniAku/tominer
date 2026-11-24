@@ -2592,6 +2592,9 @@ impl GpuExecutionPipeline {
         self.tuner_settled_steps = 0;
         self.pending_tuner_reconfig = false;
         self.prepared = [None, None];
+        for es in &mut self.event_syncs {
+            es.reset_warmup();
+        }
         if let Some(ref mut g) = self.graphs {
             g.invalidate_all();
         }
@@ -2717,6 +2720,9 @@ impl GpuExecutionPipeline {
                 self.pending_tuner_reconfig = false;
                 self.prepared = [None, None];
                 self.active_slot = 0;
+                for es in &mut self.event_syncs {
+                    es.reset_warmup();
+                }
                 if let Some(ref mut g) = self.graphs {
                     g.invalidate_all();
                 }
@@ -3357,7 +3363,14 @@ impl GpuExecutionPipeline {
             .graphs
             .as_ref()
             .is_none_or(|g| g.is_slot_captured(0, other));
-        if self.in_flight.len() == 1
+        // Depth-2 pre-launch is enabled for AMD HIP lanes (single-kernel steps with no per-chunk
+        // L2 access-policy window mutation). CUDA `compact128` rotates per-chunk persisting L2
+        // windows (`cuCtxSetLimit` + `cuStreamSetAttribute`) on `active_stream`, so pre-launching
+        // the next slot's chunk 0 while the current slot's final chunk is running would either
+        // overwrite its L2 window or stall on `cuCtxSetLimit`.
+        let allow_depth2 = !matches!(self.active_mode, Some(ActiveDispatchMode::CudaCompact128));
+        if allow_depth2
+            && self.in_flight.len() == 1
             && !self.pending_tuner_reconfig
             && self.tuner_settled_steps >= 2
             && front_is_final_chunk
@@ -3413,6 +3426,9 @@ impl GpuExecutionPipeline {
             self.tuner_settled_steps = 0;
             self.pending_tuner_reconfig = false;
             self.prepared = [None, None];
+            for es in &mut self.event_syncs {
+                es.reset_warmup();
+            }
             let meter_snapshot = self.meter.snapshot();
             let extended_telemetry = self.build_extended_telemetry(&meter_snapshot);
             return Ok(PipelineStepOutput {
@@ -3424,13 +3440,24 @@ impl GpuExecutionPipeline {
             });
         }
         self.last_step_completed_at = Some(now);
+        // When depth-2 pre-launch already queued the next step behind `step` on `active_stream`,
+        // its actual GPU execution starts right now (`now`), not when it was enqueued earlier.
+        // Rebase its EventSync origin so EWMA tracks true single-step duration (`1x`) rather than `2x`.
+        if let Some(next_step) = self.in_flight.front() {
+            self.event_syncs[next_step.slot].rebase_origin_now();
+        }
 
-        // 5. Read back `hit_count` and any rare winning `HitRecord`s on non-blocking `shadow_stream`
-        //    (so a depth-2 pre-launched kernel on `active_stream` is never stalled), deduplicating
-        //    by nonce per job (Pearl pools deduplicate shares by `(job_id, nonce)` and reject
-        //    secondary winning tiles from the same nonce with `[22, "duplicate"]`).
+        // 5. Read back `hit_count` and any rare winning `HitRecord`s. When a depth-2 step is
+        //    already queued on `active_stream`, use non-blocking `shadow_stream` so we never
+        //    stall the running kernel; when `in_flight` is empty, use `active_stream` directly
+        //    so we don't wait behind overlapped `prepare_slot_async` work on `shadow_stream`.
+        let d2h_stream = if self.in_flight.is_empty() {
+            active_stream
+        } else {
+            shadow_stream
+        };
         let d2h_start = Instant::now();
-        let raw_hits = self.collect_slot_hits(dev, shadow_stream, &step)?;
+        let raw_hits = self.collect_slot_hits(dev, d2h_stream, &step)?;
         let hits = deduplicate_hits_by_nonce(raw_hits, &mut self.submitted_nonces);
         let d2h_ms = d2h_start.elapsed().as_secs_f64() * 1_000.0;
 
@@ -3485,6 +3512,9 @@ impl GpuExecutionPipeline {
                 self.last_step_completed_at = None;
                 self.tuner_settled_steps = 0;
                 self.pending_tuner_reconfig = false;
+                for es in &mut self.event_syncs {
+                    es.reset_warmup();
+                }
                 if let Some(ref mut g) = self.graphs {
                     g.invalidate_all();
                 }
