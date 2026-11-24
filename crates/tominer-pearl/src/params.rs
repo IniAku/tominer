@@ -352,8 +352,22 @@ pub fn select_auto_geometry(
             select_standard_fallback(budget, has_compact128_lane)
         }
         GpuArch::AmdGfx { major: 11, .. } => {
-            // RDNA3 (`gfx11xx`): Main8192 (`4097 x 262144 x 8192`, `8x16`, `n % 256 == 0`,
-            // `search_m % 128 == 0`, `k % 128 == 0`) with Wave32 WMMA strided `8x16` patterns.
+            // RDNA3 (`gfx11xx`): when basis-resident rank-128 WMMA is available, select
+            // `Rdna2Deep32k` (`4097 x 65536 x 32768`, `8x16`, `base_fill=+63`): `U_B = 8 MiB`
+            // (fits 100% inside Infinity Cache -> frees ~25-30 W GDDR6 board power for higher
+            // core clocks and slashes total VRAM from ~2.2 GiB to <150 MiB).
+            if has_compact128_lane {
+                let deep = QualifiedProfile::Rdna2Deep32k.params();
+                if let Some((params, est)) = try_scale_n_to_fit(deep, 256, true, budget) {
+                    return AutoGeometrySelection {
+                        config: PearlMiningConfig::with_strided_rdna3_8x16(params),
+                        compact128: true,
+                        estimated_vram_bytes: est,
+                        effective_budget_bytes: budget,
+                    };
+                }
+            }
+            // Fallback to packed-WMMA `Main8192` when basis-resident lane is absent.
             let preferred = QualifiedProfile::Main8192.params();
             if let Some((params, est)) = try_scale_n_to_fit_wmma_packed(preferred, 256, budget) {
                 return AutoGeometrySelection {
@@ -366,8 +380,21 @@ pub fn select_auto_geometry(
             select_standard_fallback(budget, false)
         }
         GpuArch::AmdGfx { major: 12, .. } => {
-            // RDNA4 (`gfx12xx`): Main8192 (`4097 x 262144 x 8192`, `8x16`, `n % 256 == 0`,
-            // `search_m % 256 == 0`, `k % 128 == 0`) with Wave64 WMMA strided `8x16` patterns.
+            // RDNA4 (`gfx12xx`): when basis-resident Wave64 rank-128 WMMA is available, select
+            // `Rdna2Deep32k` (`4097 x 65536 x 32768`, `search_m % 256 == 0`, `n % 256 == 0`,
+            // `k % 128 == 0`, `8x16`, `base_fill=+63`): `U_B = 8 MiB`, `<150 MiB` total VRAM.
+            if has_compact128_lane {
+                let deep = QualifiedProfile::Rdna2Deep32k.params();
+                if let Some((params, est)) = try_scale_n_to_fit(deep, 256, true, budget) {
+                    return AutoGeometrySelection {
+                        config: PearlMiningConfig::with_strided_rdna4_8x16(params),
+                        compact128: true,
+                        estimated_vram_bytes: est,
+                        effective_budget_bytes: budget,
+                    };
+                }
+            }
+            // Fallback to packed-WMMA `Main8192` when basis-resident lane is absent.
             let preferred = QualifiedProfile::Main8192.params();
             if let Some((params, est)) = try_scale_n_to_fit_wmma_packed(preferred, 256, budget) {
                 return AutoGeometrySelection {

@@ -651,10 +651,12 @@ impl GpuDevice for MockDevice {
             self.identity.arch,
             GpuArch::AmdGfx { major: 11, .. }
         );
+        let supports_rdna3_wmma_basis = supports_rdna3_wmma_packed;
         let supports_rdna4_wmma_packed = matches!(
             self.identity.arch,
             GpuArch::AmdGfx { major: 12, .. }
         );
+        let supports_rdna4_wmma_basis = supports_rdna4_wmma_packed;
         Ok(Box::new(MockLane {
             artifact_id: gemm_entry.artifact_id.clone(),
             gemm_symbol: gemm_entry.primary_gemm_symbol("prl_gemm_rdna2_dot4_slice"),
@@ -667,7 +669,9 @@ impl GpuDevice for MockDevice {
             supports_basis_gather: hint.supports_rdna2_basis_gather,
             supports_rdna2_strided_8x16,
             supports_rdna3_wmma_packed,
+            supports_rdna3_wmma_basis,
             supports_rdna4_wmma_packed,
+            supports_rdna4_wmma_basis,
             supports_rdna4_variants: hint.supports_rdna4_variants,
             jobprep_mod,
             gemm_mod,
@@ -810,7 +814,9 @@ pub struct MockLane {
     supports_basis_gather: bool,
     supports_rdna2_strided_8x16: bool,
     supports_rdna3_wmma_packed: bool,
+    supports_rdna3_wmma_basis: bool,
     supports_rdna4_wmma_packed: bool,
+    supports_rdna4_wmma_basis: bool,
     supports_rdna4_variants: bool,
     jobprep_mod: ModuleHandle,
     gemm_mod: ModuleHandle,
@@ -868,8 +874,16 @@ impl CompiledLane for MockLane {
         self.supports_rdna3_wmma_packed
     }
 
+    fn supports_rdna3_wmma_basis(&self) -> bool {
+        self.supports_rdna3_wmma_basis
+    }
+
     fn supports_rdna4_wmma_packed(&self) -> bool {
         self.supports_rdna4_wmma_packed
+    }
+
+    fn supports_rdna4_wmma_basis(&self) -> bool {
+        self.supports_rdna4_wmma_basis
     }
 
     fn supports_rdna4_variants(&self) -> bool {

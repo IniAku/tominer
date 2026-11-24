@@ -3155,8 +3155,16 @@ impl CompiledLane for HipLane {
         self.supports_rdna3_wmma_packed
     }
 
+    fn supports_rdna3_wmma_basis(&self) -> bool {
+        self.supports_rdna3_wmma_basis
+    }
+
     fn supports_rdna4_wmma_packed(&self) -> bool {
         self.supports_rdna4_wmma_packed
+    }
+
+    fn supports_rdna4_wmma_basis(&self) -> bool {
+        self.supports_rdna4_wmma_basis
     }
 
     fn supports_rdna4_variants(&self) -> bool {

@@ -172,8 +172,16 @@ pub trait CompiledLane: Send {
     fn supports_rdna3_wmma_packed(&self) -> bool {
         false
     }
+    /// Returns `true` when this lane exposes RDNA3 (`gfx11xx`) basis-resident rank-128 WMMA strided `8x16`.
+    fn supports_rdna3_wmma_basis(&self) -> bool {
+        false
+    }
     /// Returns `true` when this lane exposes RDNA4 (`gfx12xx`) Wave64 packed-WMMA strided `8x16`.
     fn supports_rdna4_wmma_packed(&self) -> bool {
+        false
+    }
+    /// Returns `true` when this lane exposes RDNA4 (`gfx12xx`) Wave64 basis-resident rank-128 WMMA strided `8x16`.
+    fn supports_rdna4_wmma_basis(&self) -> bool {
         false
     }
     /// Returns `true` when this lane exposes RDNA4 WMMA variants (`Lean`/`Wave64`) (`P1-2`).
