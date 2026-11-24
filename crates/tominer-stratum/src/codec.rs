@@ -27,6 +27,9 @@ pub const MAX_INBOUND_LINE_BYTES: usize = 1_048_576;
 /// compressed (`zstd`/`gzip`) proofs while still bounding memory allocation.
 pub const MAX_SUBMIT_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum base64-encoded length for a [`MAX_SUBMIT_BYTES`] compressed `PlainProof` payload.
+const MAX_SUBMIT_B64_BYTES: usize = MAX_SUBMIT_BYTES.div_ceil(3) * 4 + 4;
+
 /// Hard maximum decompressed `PlainProof` byte size (`4 MiB`) to defeat zstd/gzip decompression
 /// bombs and `bincode` OOM allocations.
 pub const MAX_DECOMPRESSED_BYTES: usize = MAX_SUBMIT_BYTES;
@@ -76,6 +79,8 @@ pub struct BoundedLineReader<R> {
     inner: R,
     buf: BytesMut,
     max_line_bytes: usize,
+    scanned_newline_pos: usize,
+    valid_utf8_up_to: usize,
 }
 
 impl<R: AsyncRead + Unpin> BoundedLineReader<R> {
@@ -88,6 +93,8 @@ impl<R: AsyncRead + Unpin> BoundedLineReader<R> {
             inner,
             buf: BytesMut::with_capacity(8192),
             max_line_bytes,
+            scanned_newline_pos: 0,
+            valid_utf8_up_to: 0,
         }
     }
 
@@ -95,29 +102,42 @@ impl<R: AsyncRead + Unpin> BoundedLineReader<R> {
     /// Returns `Ok(None)` on clean EOF with an empty buffer.
     pub async fn read_line(&mut self) -> Result<Option<String>, CodecError> {
         loop {
-            if let Some(newline_pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let search_start = self.scanned_newline_pos.min(self.buf.len());
+            if let Some(rel_pos) = self.buf[search_start..].iter().position(|&b| b == b'\n') {
+                let newline_pos = search_start + rel_pos;
                 if newline_pos > self.max_line_bytes {
                     return Err(CodecError::FrameTooLarge);
                 }
                 let mut line_bytes = self.buf.split_to(newline_pos + 1);
+                self.scanned_newline_pos = 0;
+                self.valid_utf8_up_to = 0;
                 line_bytes.truncate(newline_pos);
                 if line_bytes.last() == Some(&b'\r') {
                     line_bytes.truncate(line_bytes.len() - 1);
                 }
                 return decode_utf8_bytes(&line_bytes).map(Some);
             }
+            self.scanned_newline_pos = self.buf.len();
 
             if self.buf.len() > self.max_line_bytes {
                 return Err(CodecError::FrameTooLarge);
             }
 
             // Detect definitively invalid UTF-8 (e.g. raw gzip 1f8b / zstd 28b52ffd) immediately
-            // even before a newline arrives.
-            if let Err(err) = std::str::from_utf8(&self.buf) {
-                if err.error_len().is_some() {
-                    let prefix_hex = hex_prefix_8(&self.buf);
-                    debug!(prefix_hex, "inbound Stratum stream contained non-UTF-8 bytes");
-                    return Err(CodecError::InvalidUtf8 { prefix_hex });
+            // even before a newline arrives, scanning only newly appended bytes (plus at most
+            // 3 trailing bytes of an incomplete multi-byte UTF-8 sequence).
+            let utf8_start = self.valid_utf8_up_to.min(self.buf.len());
+            match std::str::from_utf8(&self.buf[utf8_start..]) {
+                Ok(_) => {
+                    self.valid_utf8_up_to = self.buf.len();
+                }
+                Err(err) => {
+                    if err.error_len().is_some() {
+                        let prefix_hex = hex_prefix_8(&self.buf);
+                        debug!(prefix_hex, "inbound Stratum stream contained non-UTF-8 bytes");
+                        return Err(CodecError::InvalidUtf8 { prefix_hex });
+                    }
+                    self.valid_utf8_up_to = utf8_start + err.valid_up_to();
                 }
             }
 
@@ -130,6 +150,8 @@ impl<R: AsyncRead + Unpin> BoundedLineReader<R> {
                     return Err(CodecError::FrameTooLarge);
                 }
                 let remaining = self.buf.split();
+                self.scanned_newline_pos = 0;
+                self.valid_utf8_up_to = 0;
                 let mut slice = remaining.as_ref();
                 if slice.last() == Some(&b'\r') {
                     slice = &slice[..slice.len() - 1];
@@ -150,6 +172,8 @@ impl<R: AsyncRead + Unpin> BoundedLineReader<R> {
     /// Discards any buffered bytes.
     pub fn clear_buffer(&mut self) {
         self.buf.clear();
+        self.scanned_newline_pos = 0;
+        self.valid_utf8_up_to = 0;
     }
 }
 
@@ -326,6 +350,9 @@ pub struct ParsedNotify {
     pub job_id: String,
     pub header_76b: [u8; 76],
     pub target_be: [u8; 32],
+    /// `true` only when an explicit share `target` hex field was supplied in the notify
+    /// (as opposed to a target expanded from V1/compact `nbits`).
+    pub explicit_target: bool,
     pub clean_jobs: bool,
     pub cert_version: u32,
     pub height: Option<u64>,
@@ -351,14 +378,16 @@ pub fn parse_notify(params: &Value) -> Result<ParsedNotify, String> {
                 .ok_or_else(|| "missing header in notify".to_string())?;
 
             let header_76b = decode_strict_header(header_hex)?;
-            let target_be = if let Some(t_hex) = map.get("target").and_then(Value::as_str) {
-                ActiveJob::decode_target_hex(t_hex)
-                    .map_err(|e| format!("target is not valid hex: {e}"))?
-            } else if let Some(nbits_val) = map.get("nbits") {
-                parse_nbits_value(nbits_val)?
-            } else {
-                return Err("missing target/nbits in notify".to_string());
-            };
+            let (target_be, explicit_target) =
+                if let Some(t_hex) = map.get("target").and_then(Value::as_str) {
+                    let target = ActiveJob::decode_target_hex(t_hex)
+                        .map_err(|e| format!("target is not valid hex: {e}"))?;
+                    (target, true)
+                } else if let Some(nbits_val) = map.get("nbits") {
+                    (parse_nbits_value(nbits_val)?, false)
+                } else {
+                    return Err("missing target/nbits in notify".to_string());
+                };
 
             let clean_jobs = map
                 .get("clean_jobs")
@@ -387,6 +416,7 @@ pub fn parse_notify(params: &Value) -> Result<ParsedNotify, String> {
                 job_id,
                 header_76b,
                 target_be,
+                explicit_target,
                 clean_jobs,
                 cert_version,
                 height,
@@ -406,13 +436,14 @@ pub fn parse_notify(params: &Value) -> Result<ParsedNotify, String> {
                     .ok_or_else(|| "missing coinbase1/header in V1 notify".to_string())?;
                 let header_76b = decode_strict_header(header_hex)?;
 
-                let target_be = parse_v1_target_or_nbits(&arr[6])?;
+                let (target_be, explicit_target) = parse_v1_target_or_nbits(&arr[6])?;
                 let clean_jobs = arr[8].as_bool().unwrap_or(false);
 
                 Ok(ParsedNotify {
                     job_id,
                     header_76b,
                     target_be,
+                    explicit_target,
                     clean_jobs,
                     cert_version: 3,
                     height: None,
@@ -431,7 +462,7 @@ pub fn parse_notify(params: &Value) -> Result<ParsedNotify, String> {
                     .ok_or_else(|| "missing header in compact Pearl notify".to_string())?;
                 let header_76b = decode_strict_header(header_hex)?;
 
-                let target_be = parse_v1_target_or_nbits(&arr[2])?;
+                let (target_be, explicit_target) = parse_v1_target_or_nbits(&arr[2])?;
                 let clean_jobs = arr.get(3).and_then(Value::as_bool).unwrap_or(true);
                 let cert_version = match arr.get(4) {
                     None | Some(Value::Null) => 3,
@@ -449,6 +480,7 @@ pub fn parse_notify(params: &Value) -> Result<ParsedNotify, String> {
                     job_id,
                     header_76b,
                     target_be,
+                    explicit_target,
                     clean_jobs,
                     cert_version,
                     height: None,
@@ -502,15 +534,16 @@ fn parse_nbits_value(val: &Value) -> Result<[u8; 32], String> {
     }
 }
 
-fn parse_v1_target_or_nbits(val: &Value) -> Result<[u8; 32], String> {
+fn parse_v1_target_or_nbits(val: &Value) -> Result<([u8; 32], bool), String> {
     if let Some(s) = val.as_str() {
         let trimmed = s.trim();
         if trimmed.len() == 64 {
-            return ActiveJob::decode_target_hex(trimmed)
-                .map_err(|e| format!("target is not valid hex: {e}"));
+            let target = ActiveJob::decode_target_hex(trimmed)
+                .map_err(|e| format!("target is not valid hex: {e}"))?;
+            return Ok((target, true));
         }
     }
-    parse_nbits_value(val)
+    parse_nbits_value(val).map(|target| (target, false))
 }
 
 /// Parses `mining.set_difficulty` in V1 array `[diff]` or V2 object `{"difficulty": diff}` form.
@@ -643,8 +676,15 @@ pub fn decode_plain_proof(
     encoded_b64: &str,
     encoding: ProofEncoding,
 ) -> Result<PlainProof, CodecError> {
+    let trimmed = encoded_b64.trim();
+    if trimmed.len() > MAX_SUBMIT_B64_BYTES {
+        return Err(CodecError::SubmitTooLarge {
+            actual: (trimmed.len() / 4).saturating_mul(3),
+        });
+    }
+
     let compressed = B64_STANDARD
-        .decode(encoded_b64.trim())
+        .decode(trimmed)
         .map_err(|e| CodecError::ProofDecode(format!("base64 decode failed: {e}")))?;
 
     if compressed.len() > MAX_SUBMIT_BYTES {
@@ -845,14 +885,25 @@ mod tests {
         let p2 = parse_notify(&v2).unwrap();
         assert_eq!(p2.job_id, "j1");
         assert_eq!(p2.header_76b, [0xaa; 76]);
+        assert!(p2.explicit_target);
         assert!(p2.clean_jobs);
         assert_eq!(p2.cert_version, 3);
         assert_eq!(p2.height, Some(123456));
         assert_eq!(p2.diff, Some(2097152.0));
 
+        let v2_nbits = json!({
+            "job_id": "j1_nbits",
+            "header": hdr,
+            "nbits": "1d00ffff"
+        });
+        let p2_nb = parse_notify(&v2_nbits).unwrap();
+        assert!(!p2_nb.explicit_target);
+        assert_eq!(p2_nb.diff, None);
+
         let v1 = json!(["j2", "prev", hdr, "cb2", [], "ver", "1d00ffff", "ntime", false]);
         let p1 = parse_notify(&v1).unwrap();
         assert_eq!(p1.job_id, "j2");
+        assert!(!p1.explicit_target);
         assert!(!p1.clean_jobs);
         assert_eq!(p1.cert_version, 3);
         assert_eq!(p1.height, None);
@@ -868,11 +919,13 @@ mod tests {
         // Compact 3..5-element Pearl Stratum arrays (`[job_id, header_hex, target_hex, clean_jobs?, cert_version?]`).
         let c3 = parse_notify(&json!(["jc3", hdr, tgt])).unwrap();
         assert_eq!(c3.job_id, "jc3");
+        assert!(c3.explicit_target);
         assert!(c3.clean_jobs);
         assert_eq!(c3.cert_version, 3);
 
         let c5 = parse_notify(&json!(["jc5", hdr, "1d00ffff", false, 2])).unwrap();
         assert_eq!(c5.job_id, "jc5");
+        assert!(!c5.explicit_target);
         assert!(!c5.clean_jobs);
         assert_eq!(c5.cert_version, 2);
 
@@ -945,5 +998,69 @@ mod tests {
         let gz_b64 = B64_STANDARD.encode(&gz_bomb);
         let err = decode_plain_proof(&gz_b64, ProofEncoding::Gzip).unwrap_err();
         assert!(matches!(err, CodecError::ProofDecode(ref m) if m.contains("exceeded")));
+    }
+
+    #[test]
+    fn decode_plain_proof_rejects_oversized_base64_before_decode() {
+        // Contains invalid base64 characters ('!') so if base64 decoding were attempted first,
+        // it would return `CodecError::ProofDecode` instead of `CodecError::SubmitTooLarge`.
+        let oversized = "!".repeat(MAX_SUBMIT_B64_BYTES + 1);
+        let err = decode_plain_proof(&oversized, ProofEncoding::Raw).unwrap_err();
+        assert!(matches!(err, CodecError::SubmitTooLarge { .. }));
+    }
+
+    struct TrickleReader {
+        data: Vec<u8>,
+        pos: usize,
+        chunk_size: usize,
+    }
+
+    impl AsyncRead for TrickleReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.pos >= self.data.len() {
+                return std::task::Poll::Ready(Ok(()));
+            }
+            let end = (self.pos + self.chunk_size).min(self.data.len());
+            let take = (end - self.pos).min(buf.remaining());
+            buf.put_slice(&self.data[self.pos..self.pos + take]);
+            self.pos += take;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_incremental_trickled_utf8_and_multiline() {
+        // Trickle 1 byte at a time across multi-byte UTF-8 characters (4-byte emoji + CRLF + LF).
+        let payload = format!("hello-🦀-{}\r\nsecond-€-line\n", "a".repeat(16_384));
+        let trickle = TrickleReader {
+            data: payload.as_bytes().to_vec(),
+            pos: 0,
+            chunk_size: 1,
+        };
+        let mut reader = BoundedLineReader::new(trickle);
+        let l1 = reader.read_line().await.unwrap().unwrap();
+        assert_eq!(l1, format!("hello-🦀-{}", "a".repeat(16_384)));
+        let l2 = reader.read_line().await.unwrap().unwrap();
+        assert_eq!(l2, "second-€-line");
+        assert!(reader.read_line().await.unwrap().is_none());
+
+        // Trickled invalid UTF-8 in the middle of a line fails immediately before newline.
+        let mut bad = b"valid-prefix-".to_vec();
+        bad.extend_from_slice(&[0xf0, 0x9f, 0x20]); // truncated 4-byte sequence followed by space
+        bad.extend_from_slice(b"never-reached\n");
+        let trickle_bad = TrickleReader {
+            data: bad,
+            pos: 0,
+            chunk_size: 1,
+        };
+        let mut bad_reader = BoundedLineReader::new(trickle_bad);
+        assert!(matches!(
+            bad_reader.read_line().await,
+            Err(CodecError::InvalidUtf8 { .. })
+        ));
     }
 }

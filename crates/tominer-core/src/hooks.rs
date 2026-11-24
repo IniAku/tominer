@@ -3,12 +3,17 @@
 //! Scripts are executed directly via `std::process::Command::new(path)` with **zero**
 //! `sh -c` shell interpolation.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
+
+/// Maximum bytes retained in memory per hook output stream (`stdout` / `stderr`).
+/// Output beyond this limit is still drained to EOF so child pipes cannot fill and deadlock.
+const MAX_HOOK_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// External hook classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -94,6 +99,32 @@ pub fn validate_hook_path(path: &Path) -> Result<(), HookError> {
     Ok(())
 }
 
+/// Spawns a background reader thread that drains `pipe` to EOF while retaining at most
+/// `max_capture` bytes in memory, preventing `> 64 KiB` pipe-buffer deadlocks.
+fn spawn_bounded_pipe_drainer<R: Read + Send + 'static>(
+    mut pipe: R,
+    max_capture: usize,
+) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if captured.len() < max_capture {
+                        let keep = (max_capture - captured.len()).min(n);
+                        captured.extend_from_slice(&chunk[..keep]);
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        captured
+    })
+}
+
 /// Executes `path` directly via [`Command::new`] (no shell invocation), injecting `envs`
 /// and enforcing `timeout`.
 pub fn run_hook_script(
@@ -109,6 +140,8 @@ pub fn run_hook_script(
         .stderr(Stdio::piped())
         .env_remove("TOMINER_API_KEY")
         .env_remove("TOMINER_PASSWORD")
+        .env_remove("TOMINER_PROXY")
+        .env_remove("TOMINER_PROXY_USER")
         .env_remove("TOMINER_PROXY_PASS");
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("TOMINER_INTERNAL_") {
@@ -124,20 +157,21 @@ pub fn run_hook_script(
         source,
     })?;
 
+    // Drain stdout and stderr concurrently in bounded reader threads while polling exit/timeout
+    // so hooks emitting > 64 KiB cannot fill the OS pipe buffer and deadlock.
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|p| spawn_bounded_pipe_drainer(p, MAX_HOOK_OUTPUT_BYTES));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|p| spawn_bounded_pipe_drainer(p, MAX_HOOK_OUTPUT_BYTES));
+
     let deadline = Instant::now() + timeout;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                let output = child.wait_with_output().map_err(|source| HookError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-                return Ok(HookOutput {
-                    exit_code: output.status.code(),
-                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                });
-            }
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
@@ -158,7 +192,20 @@ pub fn run_hook_script(
                 });
             }
         }
-    }
+    };
+
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    Ok(HookOutput {
+        exit_code: status.code(),
+        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+    })
 }
 
 #[cfg(test)]
@@ -212,7 +259,7 @@ mod tests {
         let script = dir.path().join("envcheck.sh");
         std::fs::write(
             &script,
-            "#!/bin/sh\nprintf 'key=%s;pw=%s;pp=%s;int=%s' \"$TOMINER_API_KEY\" \"$TOMINER_PASSWORD\" \"$TOMINER_PROXY_PASS\" \"$TOMINER_INTERNAL_IPC_TOKEN\"\n",
+            "#!/bin/sh\nprintf 'key=%s;pw=%s;px=%s;pu=%s;pp=%s;int=%s' \"$TOMINER_API_KEY\" \"$TOMINER_PASSWORD\" \"$TOMINER_PROXY\" \"$TOMINER_PROXY_USER\" \"$TOMINER_PROXY_PASS\" \"$TOMINER_INTERNAL_IPC_TOKEN\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -220,6 +267,8 @@ mod tests {
         // Set env vars temporarily in this test process and verify child sees none of them.
         std::env::set_var("TOMINER_API_KEY", "secret-api-key");
         std::env::set_var("TOMINER_PASSWORD", "secret-pool-pw");
+        std::env::set_var("TOMINER_PROXY", "socks5://alice:secret@127.0.0.1:1080");
+        std::env::set_var("TOMINER_PROXY_USER", "alice");
         std::env::set_var("TOMINER_PROXY_PASS", "secret-proxy-pw");
         std::env::set_var("TOMINER_INTERNAL_IPC_TOKEN", "secret-ipc-tok");
 
@@ -227,10 +276,39 @@ mod tests {
 
         std::env::remove_var("TOMINER_API_KEY");
         std::env::remove_var("TOMINER_PASSWORD");
+        std::env::remove_var("TOMINER_PROXY");
+        std::env::remove_var("TOMINER_PROXY_USER");
         std::env::remove_var("TOMINER_PROXY_PASS");
         std::env::remove_var("TOMINER_INTERNAL_IPC_TOKEN");
 
         assert_eq!(out.exit_code, Some(0));
-        assert_eq!(out.stdout, "key=;pw=;pp=;int=");
+        assert_eq!(out.stdout, "key=;pw=;px=;pu=;pp=;int=");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_script_drains_large_stdout_and_stderr_without_deadlock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("bigout.sh");
+        // Emit 320 KiB to stdout (> 64 KiB pipe buffer and > 256 KiB capture cap)
+        // and 128 KiB to stderr (> 64 KiB pipe buffer).
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ndd if=/dev/zero bs=1024 count=320 2>/dev/null | tr '\\0' 'A'\ndd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'B' >&2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = Instant::now();
+        let out = run_hook_script(&script, &[], Duration::from_secs(5)).unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.stdout.len(), MAX_HOOK_OUTPUT_BYTES);
+        assert_eq!(out.stderr.len(), 128 * 1024);
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "large hook output must drain concurrently without hitting timeout"
+        );
     }
 }

@@ -1429,3 +1429,315 @@ async fn control_oc_enforces_cooldown_and_body_limit() {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert!(headers.contains_key(header::RETRY_AFTER));
 }
+
+#[tokio::test]
+async fn put_config_rejects_semantic_doh_and_custom_validator_before_persisting() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let cli = CliOverrides {
+        urls: Some(vec!["stratum+ssl://prl.example.invalid:8048".to_string()]),
+        user: Some("prl1qexamplewallet".to_string()),
+        api_key: Some("secret-k".to_string()),
+        api_control: Some("config".to_string()),
+        dns_over_https: Some("strict".to_string()),
+        state_dir: Some(state_dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let cfg = Arc::new(resolve_config(&cli, None, None, &EnvConfig::default()).unwrap());
+    let snap = Arc::new(ArcSwap::from_pointee(sample_snapshot(RuntimeStage::Mining)));
+    let reload_hits = Arc::new(AtomicUsize::new(0));
+    let reload_cb = Arc::clone(&reload_hits);
+
+    let bridge = Arc::new(
+        DefaultControlBridge::new(Arc::clone(&snap))
+            .with_on_reload_exit_73(move || {
+                reload_cb.fetch_add(1, Ordering::SeqCst);
+            })
+            .with_config_validator(|ov| {
+                if ov
+                    .config
+                    .as_ref()
+                    .and_then(|c| c.user.as_deref())
+                    == Some("forbidden_by_bridge")
+                {
+                    return Err("bridge semantic check rejected user".to_string());
+                }
+                Ok(())
+            }),
+    );
+
+    let api_state = Arc::new(
+        ApiState::new(snap, cfg, bridge, "1.0.1", 0, None).with_config_validator(|ov| {
+            if ov
+                .config
+                .as_ref()
+                .and_then(|c| c.user.as_deref())
+                == Some("forbidden_by_state")
+            {
+                return Err("state semantic check rejected user".to_string());
+            }
+            Ok(())
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        serve_listener(listener, api_state, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+        .unwrap();
+    });
+
+    // 1. Strict DoH built-in semantic guard rejects `.local` pool BEFORE persisting or exit 73.
+    let (status, _, body) = send_request(
+        addr,
+        Method::PUT,
+        "/config",
+        &[("X-API-Key", "secret-k")],
+        Some(br#"{"pools":["stratum+tcp://rig.local:3333"]}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&body).contains("dns-over-https strict"));
+    assert!(!overlay_path(state_dir.path()).exists());
+    assert_eq!(reload_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Bridge `validate_config_overlay` rejects candidate overlay -> 400, no file, no reload.
+    let (status, _, body) = send_request(
+        addr,
+        Method::PUT,
+        "/config",
+        &[("X-API-Key", "secret-k")],
+        Some(br#"{"user":"forbidden_by_bridge"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&body).contains("bridge semantic check"));
+    assert!(!overlay_path(state_dir.path()).exists());
+    assert_eq!(reload_hits.load(Ordering::SeqCst), 0);
+
+    // 3. ApiState `config_validator` rejects candidate overlay -> 400, no file, no reload.
+    let (status, _, body) = send_request(
+        addr,
+        Method::PUT,
+        "/config",
+        &[("X-API-Key", "secret-k")],
+        Some(br#"{"user":"forbidden_by_state"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&body).contains("state semantic check"));
+    assert!(!overlay_path(state_dir.path()).exists());
+    assert_eq!(reload_hits.load(Ordering::SeqCst), 0);
+
+    // 4. Valid candidate passes all validators -> 202, persists overlay, triggers exit 73.
+    let (status, _, _) = send_request(
+        addr,
+        Method::PUT,
+        "/config",
+        &[("X-API-Key", "secret-k")],
+        Some(br#"{"pools":["stratum+ssl://198.51.100.10:8048"],"user":"valid_user"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert!(overlay_path(state_dir.path()).exists());
+    assert_eq!(reload_hits.load(Ordering::SeqCst), 1);
+
+    let _ = shutdown_tx.send(());
+}
+
+#[tokio::test]
+async fn control_oc_live_callbacks_seed_map_and_only_persist_after_hardware_success() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicBool;
+    use tominer_api::{ControlError, OcApplyResponse};
+    use tominer_core::config::OverlayGpuOc;
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let cfg = build_resolved_config(state_dir.path(), Some("k"), Some("oc"), None, false);
+    let snap = Arc::new(ArcSwap::from_pointee(sample_snapshot(RuntimeStage::Mining)));
+
+    let fail_apply = Arc::new(AtomicBool::new(true));
+    let fail_reset = Arc::new(AtomicBool::new(true));
+    let skip_gpu1 = Arc::new(AtomicBool::new(false));
+    let applied_calls = Arc::new(std::sync::Mutex::new(Vec::<(u32, Option<i32>)>::new()));
+
+    let fa = Arc::clone(&fail_apply);
+    let sg1_a = Arc::clone(&skip_gpu1);
+    let ac = Arc::clone(&applied_calls);
+    let fr = Arc::clone(&fail_reset);
+    let sg1_r = Arc::clone(&skip_gpu1);
+
+    let mut initial_oc = BTreeMap::new();
+    initial_oc.insert(
+        0u32,
+        OverlayGpuOc {
+            lcore: Some(1800),
+            ..Default::default()
+        },
+    );
+
+    let bridge = Arc::new(
+        DefaultControlBridge::new(Arc::clone(&snap))
+            .with_seed_oc_map(initial_oc)
+            .with_oc_callbacks(
+                move |targets| {
+                    if fa.load(Ordering::SeqCst) {
+                        return Err(ControlError::Internal("hardware write rejected".into()));
+                    }
+                    let mut applied = Vec::new();
+                    let mut skipped = Vec::new();
+                    let mut log = ac.lock().unwrap();
+                    for (id, _pci, oc) in targets {
+                        if *id == 1 && sg1_a.load(Ordering::SeqCst) {
+                            skipped.push(*id);
+                        } else {
+                            log.push((*id, oc.core));
+                            applied.push(*id);
+                        }
+                    }
+                    Ok(OcApplyResponse { applied, skipped })
+                },
+                move |targets| {
+                    if fr.load(Ordering::SeqCst) {
+                        return Err(ControlError::Internal("hardware reset failed".into()));
+                    }
+                    let mut applied = Vec::new();
+                    let mut skipped = Vec::new();
+                    for (id, _pci) in targets {
+                        if *id == 1 && sg1_r.load(Ordering::SeqCst) {
+                            skipped.push(*id);
+                        } else {
+                            applied.push(*id);
+                        }
+                    }
+                    Ok(OcApplyResponse { applied, skipped })
+                },
+            ),
+    );
+
+    let api_state = Arc::new(
+        ApiState::new(snap, cfg, bridge, "1.0.1", 0, None)
+            .with_oc_cooldown(std::time::Duration::ZERO),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        serve_listener(listener, api_state, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+        .unwrap();
+    });
+
+    // 1. Seeded initial OC map is visible immediately on `GET /control/oc/0`.
+    let (status, _, body) = send_request(
+        addr,
+        Method::GET,
+        "/control/oc/0",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let g0: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(g0["oc"]["lcore"], 1800);
+
+    // 2. When hardware apply callback returns Err, PUT fails (500), overlay is NOT written,
+    //    and in-memory OC map remains untouched.
+    let (status, _, _) = send_request(
+        addr,
+        Method::PUT,
+        "/control/oc/0",
+        &[("X-API-Key", "k")],
+        Some(br#"{"core":120}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!overlay_path(state_dir.path()).exists());
+    let (_, _, body) = send_request(
+        addr,
+        Method::GET,
+        "/control/oc/0",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    let g0_after_err: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(g0_after_err["oc"]["lcore"], 1800);
+    assert!(g0_after_err["oc"]["core"].is_null());
+
+    // 3. Hardware apply succeeds on GPU 0 and skips GPU 1 -> overlay ONLY persists GPU 0.
+    fail_apply.store(false, Ordering::SeqCst);
+    skip_gpu1.store(true, Ordering::SeqCst);
+    let (status, _, body) = send_request(
+        addr,
+        Method::PUT,
+        "/control/oc",
+        &[("X-API-Key", "k")],
+        Some(br#"{"core":150}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let resp: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(resp["applied"], serde_json::json!([0]));
+    assert_eq!(resp["skipped"], serde_json::json!([1]));
+    let ov = load_overlay(state_dir.path()).unwrap().unwrap();
+    let oc_map = ov.oc.unwrap();
+    assert!(oc_map.contains_key("0000:01:00.0"));
+    assert!(!oc_map.contains_key("0000:09:00.0"));
+
+    // Also apply GPU 1 successfully so both GPUs are persisted, then test partial/failing reset.
+    skip_gpu1.store(false, Ordering::SeqCst);
+    let (status, _, _) = send_request(
+        addr,
+        Method::PUT,
+        "/control/oc/1",
+        &[("X-API-Key", "k")],
+        Some(br#"{"core":90}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ov_both = load_overlay(state_dir.path()).unwrap().unwrap().oc.unwrap();
+    assert!(ov_both.contains_key("0000:01:00.0"));
+    assert!(ov_both.contains_key("0000:09:00.0"));
+
+    // 4. Failing hardware reset returns 500 and preserves overlay on disk.
+    let (status, _, _) = send_request(
+        addr,
+        Method::DELETE,
+        "/control/oc",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let ov_still = load_overlay(state_dir.path()).unwrap().unwrap().oc.unwrap();
+    assert!(ov_still.contains_key("0000:01:00.0"));
+    assert!(ov_still.contains_key("0000:09:00.0"));
+
+    // 5. Partial hardware reset (GPU 0 reset, GPU 1 skipped) removes ONLY GPU 0 from overlay.
+    fail_reset.store(false, Ordering::SeqCst);
+    skip_gpu1.store(true, Ordering::SeqCst);
+    let (status, _, body) = send_request(
+        addr,
+        Method::DELETE,
+        "/control/oc",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let resp: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(resp["applied"], serde_json::json!([0]));
+    assert_eq!(resp["skipped"], serde_json::json!([1]));
+    let ov_partial = load_overlay(state_dir.path()).unwrap().unwrap().oc.unwrap();
+    assert!(!ov_partial.contains_key("0000:01:00.0"));
+    assert!(ov_partial.contains_key("0000:09:00.0"));
+
+    let _ = shutdown_tx.send(());
+}

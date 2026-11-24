@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 
 use tominer_core::config::{
     delete_overlay, load_overlay, write_overlay_atomic, ApiControlLevel, ConfigOverlay,
-    ConfigProvenance, OverlayConfigSection, ProxyConfig,
+    ConfigProvenance, DnsOverHttpsMode, OverlayConfigSection, ProxyConfig, ProxyDnsMode,
 };
 use tominer_core::exit_codes::EXIT_CONFIG_RELOAD;
-use tominer_core::protocol::PoolUri;
+use tominer_core::protocol::{PoolIdentity, PoolUri};
 
 use crate::routes::{json_error, too_many_requests, ClientIp};
 use crate::state::ApiState;
@@ -135,10 +135,29 @@ pub async fn put_config(
         if pools.is_empty() {
             return json_error(StatusCode::BAD_REQUEST, "pools list must not be empty");
         }
+        let remote_proxy_dns = state
+            .config
+            .proxy
+            .as_ref()
+            .is_some_and(|p| p.dns_mode == ProxyDnsMode::Remote);
         let mut parsed_urls = Vec::with_capacity(pools.len());
         for raw in pools {
             match PoolUri::parse(raw) {
-                Ok(uri) => parsed_urls.push(uri.display_url()),
+                Ok(uri) => {
+                    if state.config.dns_over_https == DnsOverHttpsMode::Strict
+                        && !remote_proxy_dns
+                        && uri.is_single_label_or_local()
+                    {
+                        return json_error(
+                            StatusCode::BAD_REQUEST,
+                            format!(
+                                "--dns-over-https strict refuses single-label or local pool host '{}' (use an IP literal or --proxy-dns remote)",
+                                uri.host
+                            ),
+                        );
+                    }
+                    parsed_urls.push(uri.display_url());
+                }
                 Err(err) => {
                     return json_error(
                         StatusCode::BAD_REQUEST,
@@ -167,6 +186,21 @@ pub async fn put_config(
         }
     }
 
+    let effective_user = req
+        .user
+        .as_deref()
+        .unwrap_or(&state.config.identity.raw_user);
+    let effective_worker = req
+        .worker
+        .as_deref()
+        .or(state.config.identity.raw_worker.as_deref());
+    if let Err(err) = PoolIdentity::resolve(effective_user, effective_worker) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid pool identity: {err}"),
+        );
+    }
+
     let mut limiter = state.reconfig_tracker.lock().await;
     if let Err(retry_after) = limiter.check() {
         return too_many_requests(retry_after);
@@ -189,6 +223,17 @@ pub async fn put_config(
         password: req.password,
     };
     let overlay = ConfigOverlay::new(client_ip, Some(overlay_cfg), existing_oc);
+
+    // Run semantic overlay validation hooks BEFORE persisting `config.overlay.json`
+    // or triggering `exit 73`.
+    if let Err(err) = state.control.validate_config_overlay(&overlay) {
+        return json_error(StatusCode::BAD_REQUEST, err);
+    }
+    if let Some(ref validator) = state.config_validator {
+        if let Err(err) = validator(&overlay) {
+            return json_error(StatusCode::BAD_REQUEST, err);
+        }
+    }
 
     if let Err(err) = write_overlay_atomic(&state.state_dir, &overlay) {
         return json_error(

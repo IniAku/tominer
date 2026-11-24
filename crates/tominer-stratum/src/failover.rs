@@ -1,7 +1,7 @@
 //! Multi-pool priority failover engine, jittered exponential backoff, `--main-pool-reconnect`
 //! primary probing, live pool switching (`l`/`h` + `/control/pool`), and `--schedule` coordination.
 
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,10 @@ pub const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 /// Default drain timeout for graceful pool switch or schedule-off (`5 s`).
 pub const DEFAULT_SWITCH_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Minimum sustained healthy session uptime (`60 s`) before resetting `consecutive_failures`
+/// on a session without an accepted share.
+pub const HEALTHY_SESSION_MIN_UPTIME: Duration = Duration::from_secs(60);
 
 /// Errors returned by [`PoolManager`] / [`PoolManagerHandle`].
 #[derive(Debug, Error)]
@@ -489,7 +493,9 @@ async fn run_pool_manager(
 
             match res {
                 Ok(auth) => {
-                    consecutive_failures = 0;
+                    // Do NOT reset `consecutive_failures` here: only sustained healthy session
+                    // uptime (>= 60 s) or an accepted share resets the failure counter so a pool
+                    // that accepts `mining.authorize` and immediately stalls/drops still fails over.
                     if auth.dialect == StratumDialect::LegacyV1 {
                         preferred_dialects[active_idx] = Some(StratumDialect::LegacyV1);
                     }
@@ -562,6 +568,13 @@ async fn run_pool_manager(
 
         // 3. Run the active session while listening for switch/shutdown/schedule-off/main-pool-probe.
         let sess_cfg = config.session_config(preferred_dialects[active_idx]);
+        let session_started_at = Instant::now();
+        let accepted_before = ctx
+            .share_counters
+            .lock()
+            .map(|c| c.accepted)
+            .unwrap_or(0);
+        let job_gen_before = ctx.job_gen_counter.load(Ordering::Acquire);
         let (drain_tx, drain_rx) = oneshot::channel();
         let mut session_task = tokio::spawn(run_authorized_session(
             auth_stream,
@@ -695,7 +708,27 @@ async fn run_pool_manager(
             continue;
         }
 
-        // Unexpected disconnect / timeout / write stall -> backoff & failover logic.
+        // Unexpected disconnect / timeout / write stall -> health check, backoff & failover logic.
+        let session_uptime = session_started_at.elapsed();
+        let accepted_after = ctx
+            .share_counters
+            .lock()
+            .map(|c| c.accepted)
+            .unwrap_or(accepted_before);
+        let accepted_delta = accepted_after.saturating_sub(accepted_before);
+        let received_valid_job = ctx.job_gen_counter.load(Ordering::Acquire) > job_gen_before;
+
+        if is_healthy_session(
+            session_uptime,
+            outcome.as_ref().map(|o| &o.reason),
+            config.job_timeout,
+            config.write_stall_timeout,
+            accepted_delta,
+            received_valid_job,
+        ) {
+            consecutive_failures = 0;
+        }
+
         if let Some(out) = outcome {
             if let Some(StratumDialect::LegacyV1) = out.dialect {
                 preferred_dialects[active_idx] = Some(StratumDialect::LegacyV1);
@@ -709,8 +742,8 @@ async fn run_pool_manager(
                         reason = ?out.reason,
                         "Stratum QoL guard triggered; failing over"
                     );
-                    if config.pools.len() > 1 {
-                        active_idx = (active_idx + 1) % config.pools.len();
+                    if pool_count > 1 {
+                        active_idx = (active_idx + 1) % pool_count;
                         consecutive_failures = 0;
                         backup_entered_at = if active_idx > 0 {
                             Some(Instant::now())
@@ -725,14 +758,80 @@ async fn run_pool_manager(
                         );
                         continue;
                     }
+                    consecutive_failures = consecutive_failures.saturating_add(1);
                 }
                 other => {
-                    warn!(pool = %config.pools[active_idx], reason = ?other, "Stratum session ended; scheduling reconnect");
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    warn!(
+                        pool = %config.pools[active_idx],
+                        reason = ?other,
+                        consecutive_failures,
+                        give_up_limit = config.give_up_limit,
+                        "Stratum session ended unexpectedly; scheduling reconnect"
+                    );
+                    if config.give_up_limit > 0
+                        && consecutive_failures >= config.give_up_limit
+                        && pool_count > 1
+                    {
+                        active_idx = (active_idx + 1) % pool_count;
+                        consecutive_failures = 0;
+                        backup_entered_at = if active_idx > 0 {
+                            Some(Instant::now())
+                        } else {
+                            None
+                        };
+                        info!(
+                            index = active_idx,
+                            url = %config.pools[active_idx],
+                            "switching to failover pool [{}] {} after post-auth session failures",
+                            active_idx,
+                            config.pools[active_idx]
+                        );
+                        set_snapshot_pool(
+                            &ctx.runtime_snapshot,
+                            active_idx,
+                            &config.pools[active_idx],
+                            false,
+                        );
+                        continue;
+                    }
                 }
+            }
+        } else {
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            if config.give_up_limit > 0
+                && consecutive_failures >= config.give_up_limit
+                && pool_count > 1
+            {
+                active_idx = (active_idx + 1) % pool_count;
+                consecutive_failures = 0;
+                backup_entered_at = if active_idx > 0 {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+                info!(
+                    index = active_idx,
+                    url = %config.pools[active_idx],
+                    "switching to failover pool [{}] {} after session task failure",
+                    active_idx,
+                    config.pools[active_idx]
+                );
+                set_snapshot_pool(
+                    &ctx.runtime_snapshot,
+                    active_idx,
+                    &config.pools[active_idx],
+                    false,
+                );
+                continue;
             }
         }
 
-        let delay = compute_jittered_backoff(config.retry_time, config.max_backoff, 0);
+        let delay = compute_jittered_backoff(
+            config.retry_time,
+            config.max_backoff,
+            consecutive_failures.saturating_sub(1),
+        );
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
             cmd = cmd_rx.recv() => {
@@ -740,6 +839,11 @@ async fn run_pool_manager(
                     Some(ManagerCommand::SwitchPool(idx)) => {
                         active_idx = idx;
                         consecutive_failures = 0;
+                        backup_entered_at = if idx > 0 {
+                            Some(Instant::now())
+                        } else {
+                            None
+                        };
                     }
                     Some(ManagerCommand::Shutdown(_)) | None => return,
                 }
@@ -747,6 +851,28 @@ async fn run_pool_manager(
             Ok(()) = scheduled_off_rx.changed() => {}
         }
     }
+}
+
+fn is_healthy_session(
+    uptime: Duration,
+    reason: Option<&SessionExitReason>,
+    job_timeout: Duration,
+    write_stall_timeout: Duration,
+    accepted_delta: u64,
+    received_valid_job: bool,
+) -> bool {
+    if accepted_delta > 0 {
+        return true;
+    }
+    if !received_valid_job {
+        return false;
+    }
+    let effective_uptime = match reason {
+        Some(SessionExitReason::JobTimeout) => uptime.saturating_sub(job_timeout),
+        Some(SessionExitReason::WriteStall) => uptime.saturating_sub(write_stall_timeout),
+        _ => uptime,
+    };
+    effective_uptime >= HEALTHY_SESSION_MIN_UPTIME
 }
 
 async fn connect_and_authorize(
@@ -791,4 +917,75 @@ fn set_snapshot_pool(
         next.ping_ms = None;
     }
     snap.store(Arc::new(next));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn healthy_session_requires_accepted_share_or_sustained_valid_job_uptime() {
+        let jt = Duration::from_secs(180);
+        let wst = Duration::from_secs(20);
+
+        // Accepted share resets failures even on short session.
+        assert!(is_healthy_session(
+            Duration::from_secs(3),
+            Some(&SessionExitReason::Disconnected("drop".into())),
+            jt,
+            wst,
+            1,
+            true,
+        ));
+
+        // Immediate post-auth drop without accepted share is NOT healthy.
+        assert!(!is_healthy_session(
+            Duration::from_secs(5),
+            Some(&SessionExitReason::Disconnected("drop".into())),
+            jt,
+            wst,
+            0,
+            true,
+        ));
+
+        // 60 s sustained uptime with valid job -> healthy.
+        assert!(is_healthy_session(
+            Duration::from_secs(60),
+            Some(&SessionExitReason::Disconnected("drop".into())),
+            jt,
+            wst,
+            0,
+            true,
+        ));
+
+        // Black-hole pool that never sends a valid job is NOT healthy even after 180 s.
+        assert!(!is_healthy_session(
+            Duration::from_secs(180),
+            Some(&SessionExitReason::JobTimeout),
+            jt,
+            wst,
+            0,
+            false,
+        ));
+
+        // Pool that sends 1 job at t=1 s and then stalls for full 180 s job_timeout is NOT healthy.
+        assert!(!is_healthy_session(
+            Duration::from_secs(181),
+            Some(&SessionExitReason::JobTimeout),
+            jt,
+            wst,
+            0,
+            true,
+        ));
+
+        // Pool that mined validly for 120 s before hitting 180 s job_timeout WAS healthy.
+        assert!(is_healthy_session(
+            Duration::from_secs(300),
+            Some(&SessionExitReason::JobTimeout),
+            jt,
+            wst,
+            0,
+            true,
+        ));
+    }
 }

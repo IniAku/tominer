@@ -1,6 +1,6 @@
 //! Versioned `PRLI` binary IPC framing between supervisor and worker processes.
 
-use std::io::{Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 
 use bincode::Options;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -297,6 +297,119 @@ pub fn read_frame<R: Read, T: DeserializeOwned>(
     Ok((header, envelope))
 }
 
+/// Persistent incremental `PRLI` frame reader that buffers partial header and payload reads across
+/// `WouldBlock`, `TimedOut`, and `Interrupted` boundaries so prefix bytes are never lost and
+/// framing never desynchronizes on short-timeout or non-blocking IPC streams.
+#[derive(Debug, Default)]
+pub struct IncrementalFrameReader {
+    header_buf: [u8; IPC_HEADER_BYTES],
+    header_read: usize,
+    parsed_header: Option<IpcFrameHeader>,
+    payload_buf: Vec<u8>,
+    payload_read: usize,
+}
+
+impl IncrementalFrameReader {
+    /// Creates an empty [`IncrementalFrameReader`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` when prefix bytes of an incomplete frame are currently buffered.
+    pub fn has_partial_frame(&self) -> bool {
+        self.header_read > 0 || self.parsed_header.is_some()
+    }
+
+    /// Discards any buffered partial frame state.
+    pub fn clear(&mut self) {
+        self.header_read = 0;
+        self.parsed_header = None;
+        self.payload_buf.clear();
+        self.payload_read = 0;
+    }
+
+    /// Attempts to read and decode the next framed `PRLI` message from `reader`.
+    ///
+    /// On `WouldBlock` or `TimedOut`, all bytes read so far are preserved internally and the
+    /// `IpcError::Io` error is returned so the caller can poll again without losing framing sync.
+    /// `Interrupted` errors are retried transparently.
+    pub fn read_frame<R: Read, T: DeserializeOwned>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<(IpcFrameHeader, IpcEnvelope<T>), IpcError> {
+        if self.parsed_header.is_none() {
+            while self.header_read < IPC_HEADER_BYTES {
+                match reader.read(&mut self.header_buf[self.header_read..]) {
+                    Ok(0) => {
+                        return Err(IpcError::Io(io::Error::new(
+                            ErrorKind::UnexpectedEof,
+                            "EOF while reading PRLI frame header",
+                        )));
+                    }
+                    Ok(n) => {
+                        self.header_read += n;
+                    }
+                    Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(IpcError::Io(e)),
+                }
+            }
+
+            let header = match decode_frame_header(&self.header_buf) {
+                Ok(h) => h,
+                Err(err) => {
+                    self.clear();
+                    return Err(err);
+                }
+            };
+            self.parsed_header = Some(header);
+            self.payload_buf = vec![0u8; header.payload_len as usize];
+            self.payload_read = 0;
+        }
+
+        let header = self
+            .parsed_header
+            .expect("header parsed before payload read");
+
+        while self.payload_read < self.payload_buf.len() {
+            match reader.read(&mut self.payload_buf[self.payload_read..]) {
+                Ok(0) => {
+                    return Err(IpcError::Io(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "EOF while reading PRLI frame payload",
+                    )));
+                }
+                Ok(n) => {
+                    self.payload_read += n;
+                }
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(IpcError::Io(e)),
+            }
+        }
+
+        let payload = std::mem::take(&mut self.payload_buf);
+        self.clear();
+        let envelope = decode_frame_payload(&payload)?;
+        Ok((header, envelope))
+    }
+
+    /// Convenience wrapper over [`Self::read_frame`] that converts `WouldBlock` and `TimedOut`
+    /// into `Ok(None)` while preserving all buffered prefix bytes for the next call.
+    pub fn try_read_frame<R: Read, T: DeserializeOwned>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<Option<(IpcFrameHeader, IpcEnvelope<T>)>, IpcError> {
+        match self.read_frame(reader) {
+            Ok(frame) => Ok(Some(frame)),
+            Err(IpcError::Io(ref e))
+                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -379,5 +492,130 @@ mod tests {
         crafted.extend_from_slice(&(u64::MAX / 2).to_le_bytes()); // huge job_id String length
         let err = decode_frame_payload::<SupervisorToWorker>(&crafted).unwrap_err();
         assert!(matches!(err, IpcError::Decode(_)));
+    }
+
+    enum ReadStep {
+        Bytes(usize),
+        WouldBlock,
+        TimedOut,
+        Interrupted,
+    }
+
+    struct ScriptedReader {
+        data: Vec<u8>,
+        pos: usize,
+        steps: std::collections::VecDeque<ReadStep>,
+    }
+
+    impl Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.steps.pop_front() {
+                Some(ReadStep::WouldBlock) => {
+                    Err(io::Error::new(ErrorKind::WouldBlock, "simulated wouldblock"))
+                }
+                Some(ReadStep::TimedOut) => {
+                    Err(io::Error::new(ErrorKind::TimedOut, "simulated timeout"))
+                }
+                Some(ReadStep::Interrupted) => {
+                    Err(io::Error::new(ErrorKind::Interrupted, "simulated eintr"))
+                }
+                Some(ReadStep::Bytes(max_n)) => {
+                    let avail = self.data.len().saturating_sub(self.pos);
+                    let take = avail.min(max_n).min(buf.len());
+                    buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                    self.pos += take;
+                    Ok(take)
+                }
+                None => {
+                    let avail = self.data.len().saturating_sub(self.pos);
+                    let take = avail.min(buf.len());
+                    buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                    self.pos += take;
+                    Ok(take)
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_frame_reader_survives_split_bytes_wouldblock_and_timedout() {
+        let msg1 = IpcEnvelope {
+            seq: 11,
+            sent_at_ms: 1_700_000_000_111,
+            body: SupervisorToWorker::AssignJob {
+                job_generation: 9,
+                job_id: "job-split".into(),
+                header_76b: [0x5a; 76],
+                target_be: [0x0f; 32],
+                clean_jobs: true,
+                cert_version: 3,
+                nonce_start: 42,
+                nonce_stride: 4,
+            },
+        };
+        let msg2 = IpcEnvelope {
+            seq: 12,
+            sent_at_ms: 1_700_000_000_222,
+            body: SupervisorToWorker::CancelJob {
+                superseded_generation: 9,
+            },
+        };
+
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &msg1, msg1.body.wire_flags()).unwrap();
+        write_frame(&mut wire, &msg2, msg2.body.wire_flags()).unwrap();
+
+        // Interleave 1-byte / partial-header / partial-payload reads with WouldBlock, TimedOut, and EINTR.
+        let mut steps = std::collections::VecDeque::new();
+        for i in 0..wire.len() {
+            steps.push_back(ReadStep::Bytes(1));
+            match i % 3 {
+                0 => steps.push_back(ReadStep::WouldBlock),
+                1 => steps.push_back(ReadStep::TimedOut),
+                _ => steps.push_back(ReadStep::Interrupted),
+            }
+        }
+
+        let mut scripted = ScriptedReader {
+            data: wire,
+            pos: 0,
+            steps,
+        };
+        let mut reader = IncrementalFrameReader::new();
+        assert!(!reader.has_partial_frame());
+
+        let mut decoded = Vec::new();
+        let mut polls = 0usize;
+        while decoded.len() < 2 {
+            polls += 1;
+            assert!(polls < 10_000, "reader failed to make progress");
+            if let Some(frame) = reader
+                .try_read_frame::<_, SupervisorToWorker>(&mut scripted)
+                .unwrap()
+            {
+                decoded.push(frame);
+            } else {
+                // While paused mid-frame on WouldBlock/TimedOut, partial bytes must be buffered.
+                if scripted.pos > 0 && decoded.is_empty() {
+                    assert!(reader.has_partial_frame());
+                }
+            }
+        }
+
+        assert!(!reader.has_partial_frame());
+        assert_eq!(decoded[0].1, msg1);
+        assert!(!decoded[0].0.is_urgent());
+        assert_eq!(decoded[1].1, msg2);
+        assert!(decoded[1].0.is_urgent());
+
+        // Subsequent read at EOF (after draining any trailing simulated pause step) returns UnexpectedEof.
+        scripted.steps.clear();
+        let eof_err = reader
+            .try_read_frame::<_, SupervisorToWorker>(&mut scripted)
+            .unwrap_err();
+        assert!(matches!(
+            eof_err,
+            IpcError::Io(ref e) if e.kind() == ErrorKind::UnexpectedEof
+        ));
     }
 }

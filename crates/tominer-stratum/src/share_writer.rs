@@ -294,9 +294,18 @@ where
             // 1. Drain trigger.
             res = &mut drain_rx, if drain_deadline.is_none() => {
                 let dur = res.unwrap_or(Duration::ZERO);
-                drain_deadline = Some(Instant::now() + dur);
-                // Flush any already-queued shares before waiting for ACKs.
+                let deadline = Instant::now() + dur;
+                drain_deadline = Some(deadline);
+                if dur.is_zero() {
+                    break ShareWriterExit::Drained;
+                }
+                // Flush any already-queued shares within the remaining drain budget before waiting for ACKs.
                 while let Ok(share) = share_rx.try_recv() {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let write_timeout = config.write_stall_timeout.min(remaining);
                     if let Err(exit) = write_verified_share(
                         &mut writer,
                         dialect,
@@ -306,15 +315,23 @@ where
                         &share_counters,
                         share_outcome_tx.as_ref(),
                         &config,
+                        write_timeout,
                         &mut unacked,
                         &mut inflight_pci,
                         share,
                     ).await {
+                        if matches!(exit, ShareWriterExit::WriteStall)
+                            && Instant::now() >= deadline
+                        {
+                            // Drain budget expired while flushing queued share.
+                            break;
+                        }
                         log_no_replay(&mut unacked, &mut inflight_pci, share_outcome_tx.as_ref());
+                        let _ = writer.shutdown().await;
                         return exit;
                     }
                 }
-                if unacked.is_empty() || dur.is_zero() {
+                if unacked.is_empty() || Instant::now() >= deadline {
                     break ShareWriterExit::Drained;
                 }
             }
@@ -323,7 +340,22 @@ where
             maybe_ctrl = control_rx.recv() => {
                 match maybe_ctrl {
                     Some(frame) => {
-                        if let Err(exit) = write_frame_with_stall(&mut writer, frame.as_bytes(), config.write_stall_timeout).await {
+                        let write_timeout = match drain_deadline {
+                            Some(deadline) => {
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                if remaining.is_zero() {
+                                    break ShareWriterExit::Drained;
+                                }
+                                config.write_stall_timeout.min(remaining)
+                            }
+                            None => config.write_stall_timeout,
+                        };
+                        if let Err(exit) = write_frame_with_stall(&mut writer, frame.as_bytes(), write_timeout).await {
+                            if matches!(exit, ShareWriterExit::WriteStall)
+                                && drain_deadline.is_some_and(|d| Instant::now() >= d)
+                            {
+                                break ShareWriterExit::Drained;
+                            }
                             break exit;
                         }
                     }
@@ -399,7 +431,17 @@ where
                 }
             }
 
-            // 4. Verified shares (only when not draining).
+            // 4. Explicit drain deadline wakeup (enforces bounded drain budget even when
+            //    `unack_tick` interval exceeds the drain timeout, e.g. 5 s for `exit 72`).
+            _ = async {
+                if let Some(deadline) = drain_deadline {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                }
+            }, if drain_deadline.is_some() => {
+                break ShareWriterExit::Drained;
+            }
+
+            // 5. Verified shares (only when not draining).
             maybe_share = share_rx.recv(), if drain_deadline.is_none() => {
                 match maybe_share {
                     Some(share) => {
@@ -412,6 +454,7 @@ where
                             &share_counters,
                             share_outcome_tx.as_ref(),
                             &config,
+                            config.write_stall_timeout,
                             &mut unacked,
                             &mut inflight_pci,
                             share,
@@ -491,6 +534,7 @@ async fn write_verified_share<W: AsyncWrite + Unpin>(
     share_counters: &Mutex<ShareCounters>,
     share_outcome_tx: Option<&broadcast::Sender<ShareOutcomeEvent>>,
     config: &ShareWriterConfig,
+    write_timeout: Duration,
     unacked: &mut BTreeMap<u64, UnackedEntry>,
     inflight_pci: &mut HashMap<u64, PciBusId>,
     share: VerifiedShare,
@@ -564,7 +608,7 @@ async fn write_verified_share<W: AsyncWrite + Unpin>(
         },
     );
 
-    write_frame_with_stall(writer, frame.as_bytes(), config.write_stall_timeout).await
+    write_frame_with_stall(writer, frame.as_bytes(), write_timeout).await
 }
 
 async fn write_frame_with_stall<W: AsyncWrite + Unpin>(
@@ -634,4 +678,138 @@ fn unix_now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tominer_core::protocol::{MatrixMerkleProof, MerkleProof, PlainProof, ProofEncoding};
+
+    fn test_share() -> VerifiedShare {
+        let mp = MerkleProof {
+            leaf_data: vec![[0xAB; 1024]],
+            leaf_indices: vec![0],
+            total_leaves: 2,
+            root: [0x11; 32],
+            siblings: vec![[0x22; 32]],
+        };
+        VerifiedShare {
+            pci_bus_id: PciBusId::parse("0000:01:00.0").unwrap(),
+            job_id: "j1".to_string(),
+            job_generation: 1,
+            plain_proof: PlainProof {
+                m: 129,
+                n: 256,
+                k: 2048,
+                noise_rank: 128,
+                a: MatrixMerkleProof {
+                    proof: mp.clone(),
+                    row_indices: vec![0],
+                },
+                bt: MatrixMerkleProof {
+                    proof: mp,
+                    row_indices: vec![0],
+                },
+                moe: None,
+            },
+            reported_hs: 100.0,
+        }
+    }
+
+    struct PendingWriteSink;
+
+    impl AsyncWrite for PendingWriteSink {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_deadline_fires_promptly_despite_long_unack_tick() {
+        let (client_io, _server_io) = tokio::io::duplex(64 * 1024);
+        let cfg = ShareWriterConfig {
+            unack_warn_secs: 300, // unack_tick period = 10 s
+            write_stall_timeout: Duration::from_secs(20),
+            ..ShareWriterConfig::default()
+        };
+        let (handle, task) = spawn_share_writer(
+            client_io,
+            StratumDialect::V2(ProofEncoding::Raw),
+            "wallet".to_string(),
+            Arc::new(AtomicU64::new(1)),
+            Arc::new(AtomicU64::new(10)),
+            Arc::new(Mutex::new(ShareCounters::default())),
+            cfg,
+        );
+
+        // Submit 1 share and never ACK it so `unacked` is non-empty.
+        handle.try_send_share(test_share()).unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let started = Instant::now();
+        handle.trigger_drain(Duration::from_millis(180));
+        let exit = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("drain must not wait for 10 s unack_tick")
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(exit, ShareWriterExit::Drained);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "drain took {elapsed:?}, expected ~180 ms (not 10 s unack_tick)"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_clamps_stalled_flush_writes_to_remaining_budget() {
+        let cfg = ShareWriterConfig {
+            unack_warn_secs: 300,
+            write_stall_timeout: Duration::from_secs(20),
+            ..ShareWriterConfig::default()
+        };
+        let (handle, task) = spawn_share_writer(
+            PendingWriteSink,
+            StratumDialect::V2(ProofEncoding::Raw),
+            "wallet".to_string(),
+            Arc::new(AtomicU64::new(1)),
+            Arc::new(AtomicU64::new(10)),
+            Arc::new(Mutex::new(ShareCounters::default())),
+            cfg,
+        );
+
+        // Queue a control frame and trigger drain simultaneously so drain must clamp
+        // write timeout to remaining budget (~150 ms), not full 20 s write_stall_timeout.
+        let started = Instant::now();
+        handle.trigger_drain(Duration::from_millis(150));
+        handle.try_send_share(test_share()).ok();
+        let exit = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("clamped drain write must not block for 20 s")
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(exit, ShareWriterExit::Drained);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "clamped drain flush took {elapsed:?}"
+        );
+    }
 }

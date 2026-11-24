@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-use tominer_core::config::{ApiControlFlags, OverlayFanSetting, OverlayGpuOc, ResolvedConfig};
+use tominer_core::config::{
+    ApiControlFlags, ConfigOverlay, OverlayFanSetting, OverlayGpuOc, ResolvedConfig,
+};
 use tominer_core::pause_mask::{bit_for_reason, reasons_from_bits, RigPauseTable, BIT_API};
 use tominer_core::types::{
     DeviceVendor, GpuLifecycleState, PauseReason, PciBusId, RigRuntimeSnapshot,
@@ -200,6 +202,12 @@ pub trait ControlBridge: Send + Sync {
     /// Signals the supervisor/worker runtime to drain and exit with code `73` (`EXIT_CONFIG_RELOAD`).
     fn trigger_config_reload_exit_73(&self);
 
+    /// Validates a candidate [`ConfigOverlay`] semantically before `PUT /config` persists it
+    /// to disk and triggers an `exit 73` reload. Returning `Err(msg)` rejects with `400 Bad Request`.
+    fn validate_config_overlay(&self, _overlay: &ConfigOverlay) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Returns per-GPU live OC overrides (`None` targets all GPUs).
     fn get_oc(&self, _gpu: Option<u32>) -> Result<Vec<GpuOcStatus>, ControlError> {
         Err(ControlError::Internal(
@@ -231,13 +239,30 @@ pub trait ControlBridge: Send + Sync {
 type PoolSwitchCallback = Arc<dyn Fn(PoolSwitchResponse) + Send + Sync>;
 type ReloadCallback = Arc<dyn Fn() + Send + Sync>;
 
+/// Semantic validator callback invoked by `PUT /config` before persisting `config.overlay.json`.
+pub type ConfigValidatorCallback =
+    Arc<dyn Fn(&ConfigOverlay) -> Result<(), String> + Send + Sync>;
+
+/// Hardware OC apply callback receiving `(gpu_id, pci_bus_id, effective_overlay_oc)` entries.
+pub type OcApplyCallback = Arc<
+    dyn Fn(&[(u32, PciBusId, OverlayGpuOc)]) -> Result<OcApplyResponse, ControlError>
+        + Send
+        + Sync,
+>;
+
+/// Hardware OC reset callback receiving `(gpu_id, pci_bus_id)` entries.
+pub type OcResetCallback =
+    Arc<dyn Fn(&[(u32, PciBusId)]) -> Result<OcApplyResponse, ControlError> + Send + Sync>;
+
 /// In-memory [`ControlBridge`] implementation backed by `Arc<ArcSwap<RigRuntimeSnapshot>>`
-/// and optional [`RigPauseTable`] + supervisor hooks.
+/// and optional [`RigPauseTable`] + supervisor/hardware hooks.
 pub struct DefaultControlBridge {
     snapshot: Arc<ArcSwap<RigRuntimeSnapshot>>,
     pause_table: Option<Arc<RigPauseTable>>,
     on_pool_switch: Option<PoolSwitchCallback>,
     on_reload_exit_73: Option<ReloadCallback>,
+    config_validator: Option<ConfigValidatorCallback>,
+    oc_callbacks: StdMutex<Option<(OcApplyCallback, OcResetCallback)>>,
     oc_overrides: StdMutex<BTreeMap<u32, OverlayGpuOc>>,
 }
 
@@ -249,6 +274,8 @@ impl DefaultControlBridge {
             pause_table: None,
             on_pool_switch: None,
             on_reload_exit_73: None,
+            config_validator: None,
+            oc_callbacks: StdMutex::new(None),
             oc_overrides: StdMutex::new(BTreeMap::new()),
         }
     }
@@ -274,6 +301,56 @@ impl DefaultControlBridge {
         F: Fn() + Send + Sync + 'static,
     {
         self.on_reload_exit_73 = Some(Arc::new(cb));
+        self
+    }
+
+    /// Attaches a semantic config overlay validator invoked by `PUT /config` before persisting.
+    pub fn with_config_validator<F>(mut self, validator: F) -> Self
+    where
+        F: Fn(&ConfigOverlay) -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.config_validator = Some(Arc::new(validator));
+        self
+    }
+
+    /// Attaches live hardware OC `apply` and `reset` callbacks at construction time.
+    pub fn with_oc_callbacks<A, R>(self, on_apply: A, on_reset: R) -> Self
+    where
+        A: Fn(&[(u32, PciBusId, OverlayGpuOc)]) -> Result<OcApplyResponse, ControlError>
+            + Send
+            + Sync
+            + 'static,
+        R: Fn(&[(u32, PciBusId)]) -> Result<OcApplyResponse, ControlError> + Send + Sync + 'static,
+    {
+        self.set_oc_callbacks(on_apply, on_reset);
+        self
+    }
+
+    /// Installs or replaces live hardware OC `apply` and `reset` callbacks on a shared bridge.
+    pub fn set_oc_callbacks<A, R>(&self, on_apply: A, on_reset: R)
+    where
+        A: Fn(&[(u32, PciBusId, OverlayGpuOc)]) -> Result<OcApplyResponse, ControlError>
+            + Send
+            + Sync
+            + 'static,
+        R: Fn(&[(u32, PciBusId)]) -> Result<OcApplyResponse, ControlError> + Send + Sync + 'static,
+    {
+        if let Ok(mut guard) = self.oc_callbacks.lock() {
+            *guard = Some((Arc::new(on_apply), Arc::new(on_reset)));
+        }
+    }
+
+    /// Seeds initial per-GPU OC state (e.g. from resolved presets/CLI/overlay at startup)
+    /// so `GET /control/oc` accurately reflects active OC settings.
+    pub fn seed_oc_map(&self, initial: BTreeMap<u32, OverlayGpuOc>) {
+        if let Ok(mut guard) = self.oc_overrides.lock() {
+            *guard = initial;
+        }
+    }
+
+    /// Builder variant of [`Self::seed_oc_map`].
+    pub fn with_seed_oc_map(self, initial: BTreeMap<u32, OverlayGpuOc>) -> Self {
+        self.seed_oc_map(initial);
         self
     }
 
@@ -457,6 +534,14 @@ impl ControlBridge for DefaultControlBridge {
         }
     }
 
+    fn validate_config_overlay(&self, overlay: &ConfigOverlay) -> Result<(), String> {
+        if let Some(ref validator) = self.config_validator {
+            validator(overlay)
+        } else {
+            Ok(())
+        }
+    }
+
     fn get_oc(&self, gpu: Option<u32>) -> Result<Vec<GpuOcStatus>, ControlError> {
         let snap = self.snapshot.load();
         if let Some(id) = gpu {
@@ -497,13 +582,60 @@ impl ControlBridge for DefaultControlBridge {
             }
         }
 
+        let incoming = payload.into_overlay();
+        let apply_cb = self
+            .oc_callbacks
+            .lock()
+            .map_err(|_| ControlError::Internal("OC callback lock poisoned".to_string()))?
+            .as_ref()
+            .map(|(apply, _)| Arc::clone(apply));
+
+        if let Some(cb) = apply_cb {
+            // Compute per-GPU candidate OC state, then release `oc_overrides` lock before
+            // invoking hardware/IPC callbacks.
+            let candidates: Vec<(u32, PciBusId, OverlayGpuOc)> = {
+                let guard = self
+                    .oc_overrides
+                    .lock()
+                    .map_err(|_| ControlError::Internal("OC state lock poisoned".to_string()))?;
+                snap.gpus
+                    .iter()
+                    .filter(|g| gpu.is_none_or(|id| g.id == id))
+                    .map(|g| {
+                        let effective = if merge {
+                            let mut next = guard.get(&g.id).cloned().unwrap_or_default();
+                            merge_overlay_oc(&mut next, &incoming);
+                            next
+                        } else {
+                            incoming.clone()
+                        };
+                        (g.id, g.pci_bus_id.clone(), effective)
+                    })
+                    .collect()
+            };
+
+            let resp = cb(&candidates)?;
+
+            if !resp.applied.is_empty() {
+                let mut guard = self
+                    .oc_overrides
+                    .lock()
+                    .map_err(|_| ControlError::Internal("OC state lock poisoned".to_string()))?;
+                for (id, _pci, effective) in candidates {
+                    if resp.applied.contains(&id) {
+                        guard.insert(id, effective);
+                    }
+                }
+            }
+            return Ok(resp);
+        }
+
         let mut guard = self
             .oc_overrides
             .lock()
             .map_err(|_| ControlError::Internal("OC state lock poisoned".to_string()))?;
 
         let mut applied = Vec::new();
-        let incoming = payload.into_overlay();
         for g in &snap.gpus {
             if gpu.is_some_and(|id| g.id != id) {
                 continue;
@@ -529,6 +661,35 @@ impl ControlBridge for DefaultControlBridge {
             if !snap.gpus.iter().any(|g| g.id == id) {
                 return Err(ControlError::UnknownGpu { id });
             }
+        }
+
+        let reset_cb = self
+            .oc_callbacks
+            .lock()
+            .map_err(|_| ControlError::Internal("OC callback lock poisoned".to_string()))?
+            .as_ref()
+            .map(|(_, reset)| Arc::clone(reset));
+
+        if let Some(cb) = reset_cb {
+            let targets: Vec<(u32, PciBusId)> = snap
+                .gpus
+                .iter()
+                .filter(|g| gpu.is_none_or(|id| g.id == id))
+                .map(|g| (g.id, g.pci_bus_id.clone()))
+                .collect();
+
+            let resp = cb(&targets)?;
+
+            if !resp.applied.is_empty() {
+                let mut guard = self
+                    .oc_overrides
+                    .lock()
+                    .map_err(|_| ControlError::Internal("OC state lock poisoned".to_string()))?;
+                for &id in &resp.applied {
+                    guard.remove(&id);
+                }
+            }
+            return Ok(resp);
         }
 
         let mut guard = self
@@ -591,6 +752,7 @@ pub struct ApiState {
     pub api_control: ApiControlFlags,
     pub state_dir: PathBuf,
     pub control: Arc<dyn ControlBridge>,
+    pub config_validator: Option<ConfigValidatorCallback>,
     pub pause_limiter: Arc<CooldownLimiter>,
     pub pool_limiter: Arc<CooldownLimiter>,
     pub oc_limiter: Arc<CooldownLimiter>,
@@ -620,6 +782,7 @@ impl ApiState {
             api_control,
             state_dir,
             control,
+            config_validator: None,
             pause_limiter: Arc::new(CooldownLimiter::new(Duration::from_secs(
                 PAUSE_COOLDOWN_SECS,
             ))),
@@ -636,6 +799,16 @@ impl ApiState {
             overlay_lock: Arc::new(Mutex::new(())),
             version: version.into(),
         }
+    }
+
+    /// Attaches an optional semantic validator called by `PUT /config` before persisting
+    /// `config.overlay.json`.
+    pub fn with_config_validator<F>(mut self, validator: F) -> Self
+    where
+        F: Fn(&ConfigOverlay) -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.config_validator = Some(Arc::new(validator));
+        self
     }
 
     /// Overrides the `/control/oc` mutation cooldown duration (primarily for tests).

@@ -1153,3 +1153,387 @@ fn dummy_plain_proof() -> tominer_core::protocol::PlainProof {
         moe: None,
     }
 }
+
+/// HIGH #5: Post-auth disconnects / job timeouts accumulate `consecutive_failures` and trigger
+/// pool failover at `give_up_limit` instead of trapping the miner on `pools[0]`.
+#[tokio::test]
+async fn post_auth_failures_increment_counter_and_failover() {
+    // Primary accepts `mining.authorize` then immediately closes the socket (post-auth Disconnected).
+    let l0 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a0 = l0.local_addr().unwrap();
+    let primary_attempts = Arc::new(AtomicUsize::new(0));
+    let pa = Arc::clone(&primary_attempts);
+    let s0 = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = l0.accept().await else {
+                break;
+            };
+            pa.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let (rh, mut wh) = sock.split();
+                let mut reader = BufReader::new(rh);
+                if read_json_line(&mut reader).await.is_some() {
+                    write_json_line(&mut wh, &json!({"id": 1, "result": true, "error": null})).await;
+                }
+                // Immediately close after auth without sending jobs/accepting shares.
+            });
+        }
+    });
+
+    // Backup pool is healthy and pushes a job.
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let s1 = tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = l1.accept().await else {
+                break;
+            };
+            tokio::spawn(handle_simple_pool(sock, "post_auth_backup_job"));
+        }
+    });
+
+    let p0 = PoolUri::parse(&format!("stratum+tcp://127.0.0.1:{}", a0.port())).unwrap();
+    let p1 = PoolUri::parse(&format!("stratum+tcp://127.0.0.1:{}", a1.port())).unwrap();
+    let mut cfg = PoolManagerConfig::new(vec![p0, p1], PoolIdentity::resolve("w", None).unwrap(), "x");
+    cfg.give_up_limit = 2;
+    cfg.retry_time = Duration::from_millis(30);
+    cfg.main_pool_reconnect = Duration::ZERO;
+
+    let (handle, task) = PoolManager::spawn(cfg).unwrap();
+    let mut job_rx = handle.job_receiver();
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        job_rx.wait_for(|j| j.as_ref().is_some_and(|x| x.job_id == "post_auth_backup_job")),
+    )
+    .await
+    .expect("must fail over to backup pool after give_up_limit post-auth drops")
+    .unwrap();
+
+    assert_eq!(handle.runtime_snapshot().load().index, 1);
+    assert_eq!(primary_attempts.load(Ordering::SeqCst), 2);
+
+    handle.shutdown(Duration::from_millis(50));
+    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    s0.abort();
+    s1.abort();
+}
+
+/// HIGH #6: Stale `pearl.challenge` #1 completion arriving after `clean_jobs=true` started #2
+/// must NOT clear #2's active handle, start #3 concurrently, or submit #1's stale response.
+#[tokio::test]
+async fn challenge_completion_race_preserves_active_cancel_and_concurrency_cap() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+    use tominer_core::protocol::{ChallengeSolution, ChallengeTask};
+    use tominer_stratum::ChallengeSolver;
+
+    struct RaceSolver {
+        started: Arc<Mutex<Vec<(u64, CancellationToken)>>>,
+        ch1_release: Arc<Notify>,
+        ch2_started: Arc<Notify>,
+        ch3_started: Arc<Notify>,
+    }
+
+    impl ChallengeSolver for RaceSolver {
+        fn solve(
+            &self,
+            task: ChallengeTask,
+            cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Option<ChallengeSolution>> + Send>> {
+            let started = Arc::clone(&self.started);
+            let ch1_release = Arc::clone(&self.ch1_release);
+            let ch2_started = Arc::clone(&self.ch2_started);
+            let ch3_started = Arc::clone(&self.ch3_started);
+            Box::pin(async move {
+                let cid = task.challenge_id;
+                started.lock().await.push((cid, cancel.clone()));
+                match cid {
+                    1 => {
+                        // Wait until clean_jobs cancels #1 AND #2 has started before delivering stale exit!
+                        cancel.cancelled().await;
+                        ch1_release.notified().await;
+                        None
+                    }
+                    2 => {
+                        ch2_started.notify_one();
+                        cancel.cancelled().await;
+                        None
+                    }
+                    _ => {
+                        ch3_started.notify_one();
+                        cancel.cancelled().await;
+                        None
+                    }
+                }
+            })
+        }
+    }
+
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let ch1_release = Arc::new(Notify::new());
+    let ch2_started = Arc::new(Notify::new());
+    let ch3_started = Arc::new(Notify::new());
+
+    let solver = Arc::new(RaceSolver {
+        started: Arc::clone(&started),
+        ch1_release: Arc::clone(&ch1_release),
+        ch2_started: Arc::clone(&ch2_started),
+        ch3_started: Arc::clone(&ch3_started),
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let ch1_rel_srv = Arc::clone(&ch1_release);
+    let ch2_st_srv = Arc::clone(&ch2_started);
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let (rh, mut wh) = sock.split();
+        let mut reader = BufReader::new(rh);
+        let _ = read_json_line(&mut reader).await.unwrap();
+        write_json_line(&mut wh, &json!({"id": 1, "result": true, "error": null})).await;
+
+        let hdr = "aa".repeat(76);
+        let tgt = "ff".repeat(32);
+
+        // Start challenge #1.
+        write_json_line(
+            &mut wh,
+            &json!({"id": null, "method": "pearl.challenge", "params": {"seed": "11".repeat(32), "difficulty": 8}}),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // clean_jobs=true cancels #1 (which stays blocked on ch1_release), then send #2 and #3!
+        write_json_line(
+            &mut wh,
+            &json!({"id": null, "method": "mining.notify", "params": {"job_id": "j1", "header": hdr, "target": tgt, "clean_jobs": true}}),
+        )
+        .await;
+        write_json_line(
+            &mut wh,
+            &json!({"id": null, "method": "pearl.challenge", "params": {"seed": "22".repeat(32), "difficulty": 8}}),
+        )
+        .await;
+        write_json_line(
+            &mut wh,
+            &json!({"id": null, "method": "pearl.challenge", "params": {"seed": "33".repeat(32), "difficulty": 8}}),
+        )
+        .await;
+
+        // Wait for #2 to become active, then let stale #1 complete!
+        tokio::time::timeout(Duration::from_secs(2), ch2_st_srv.notified())
+            .await
+            .unwrap();
+        ch1_rel_srv.notify_one();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Now send another clean_jobs=true — must cancel #2!
+        write_json_line(
+            &mut wh,
+            &json!({"id": null, "method": "mining.notify", "params": {"job_id": "j2", "header": "bb".repeat(76), "target": tgt, "clean_jobs": true}}),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    });
+
+    let uri = PoolUri::parse(&format!("stratum+tcp://127.0.0.1:{}", addr.port())).unwrap();
+    let cfg = PoolManagerConfig::new(vec![uri], PoolIdentity::resolve("w", None).unwrap(), "x");
+    let (handle, task) = PoolManager::spawn_with_solver(cfg, solver).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(4), server)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let recorded = started.lock().await;
+    // Only #1 and #2 should have been started (#3 was queued while #2 was active and must NOT
+    // have been started concurrently when stale #1 exited, and was cleared by j2's clean_jobs).
+    let ids: Vec<u64> = recorded.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, vec![1, 2], "challenge #3 must not start concurrently with #2");
+    assert!(recorded[0].1.is_cancelled(), "challenge #1 must be cancelled");
+    assert!(
+        recorded[1].1.is_cancelled(),
+        "challenge #2 cancel token must remain active and be cancelled by j2 clean_jobs"
+    );
+
+    handle.shutdown(Duration::from_millis(50));
+    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+}
+
+/// HIGH #7: `mining.set_difficulty` must NOT be clobbered by subsequent V1 or compact-`nbits`
+/// `mining.notify`, while explicit V2 share `target` continues to take precedence.
+#[tokio::test]
+async fn set_difficulty_preserved_across_v1_and_compact_nbits_notifies() {
+    use tominer_core::protocol::difficulty_to_target_be;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let explicit_tgt_hex = "00".repeat(3) + &"ee".repeat(29);
+    let explicit_tgt_bytes = tominer_core::protocol::ActiveJob::decode_target_hex(&explicit_tgt_hex).unwrap();
+    let expected_diff_target = difficulty_to_target_be(64.0).unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let (rh, mut wh) = sock.split();
+        let mut reader = BufReader::new(rh);
+        let _ = read_json_line(&mut reader).await.unwrap();
+        write_json_line(&mut wh, &json!({"id": 1, "result": true, "error": null})).await;
+
+        // 1. Standard V1 order: `mining.set_difficulty` BEFORE `mining.notify`.
+        write_json_line(&mut wh, &json!({"id": null, "method": "mining.set_difficulty", "params": [64.0]})).await;
+        write_json_line(
+            &mut wh,
+            &json!({"id": null, "method": "mining.notify", "params": ["v1_j1", "prev", "11".repeat(76), "cb2", [], "ver", "1d00ffff", "ntime", true]}),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // 2. Compact array notify using `nbits` -> also inherits difficulty 64.0.
+        write_json_line(
+            &mut wh,
+            &json!({"id": null, "method": "mining.notify", "params": ["compact_nbits", "22".repeat(76), "1d00ffff", true, 3]}),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // 3. Explicit V2 share `target` without `diff` -> keeps explicit target (not overwritten).
+        write_json_line(
+            &mut wh,
+            &json!({"id": null, "method": "mining.notify", "params": {"job_id": "v2_explicit", "header": "33".repeat(76), "target": explicit_tgt_hex, "clean_jobs": true}}),
+        )
+        .await;
+
+        while read_json_line(&mut reader).await.is_some() {}
+    });
+
+    let uri = PoolUri::parse(&format!("stratum+tcp://127.0.0.1:{}", addr.port())).unwrap();
+    let (handle, task) = PoolManager::spawn(PoolManagerConfig::new(
+        vec![uri],
+        PoolIdentity::resolve("w", None).unwrap(),
+        "x",
+    ))
+    .unwrap();
+
+    let mut job_rx = handle.job_receiver();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        job_rx.wait_for(|j| j.as_ref().is_some_and(|x| x.job_id == "v1_j1")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    {
+        let j1 = job_rx.borrow().clone().unwrap();
+        assert_eq!(j1.diff, Some(64.0));
+        assert_eq!(j1.target_be, expected_diff_target);
+    }
+
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        job_rx.wait_for(|j| j.as_ref().is_some_and(|x| x.job_id == "compact_nbits")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    {
+        let j2 = job_rx.borrow().clone().unwrap();
+        assert_eq!(j2.diff, Some(64.0));
+        assert_eq!(j2.target_be, expected_diff_target);
+    }
+
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        job_rx.wait_for(|j| j.as_ref().is_some_and(|x| x.job_id == "v2_explicit")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    {
+        let j3 = job_rx.borrow().clone().unwrap();
+        assert_eq!(j3.diff, None);
+        assert_eq!(j3.target_be, explicit_tgt_bytes);
+    }
+
+    handle.shutdown(Duration::from_millis(50));
+    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    server.abort();
+}
+
+/// MED #17: Repeated malformed or unsupported `cert_version > 3` `mining.notify` frames must
+/// NOT reset `job_timeout`.
+#[tokio::test]
+async fn malformed_and_unsupported_cert_version_notifies_do_not_reset_job_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let (rh, mut wh) = sock.split();
+        let mut reader = BufReader::new(rh);
+        let _ = read_json_line(&mut reader).await.unwrap();
+        write_json_line(&mut wh, &json!({"id": 1, "result": true, "error": null})).await;
+
+        let hdr = "aa".repeat(76);
+        let tgt = "ff".repeat(32);
+        // Spam invalid/unsupported notifies every 40 ms (> job_timeout=250 ms total).
+        for i in 0..20 {
+            let bad = if i % 2 == 0 {
+                json!({"job_id": format!("bad_{i}"), "header": "short", "target": tgt})
+            } else {
+                json!({"job_id": format!("v4_{i}"), "header": hdr, "target": tgt, "cert_version": 4})
+            };
+            write_json_line(&mut wh, &json!({"id": null, "method": "mining.notify", "params": bad}))
+                .await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    });
+
+    let uri = PoolUri::parse(&format!("stratum+tcp://127.0.0.1:{}", addr.port())).unwrap();
+    let connector = Connector::new(ConnectorConfig::default()).unwrap();
+    let stream = connector.connect_pool(&uri).await.unwrap();
+
+    let mut sess_cfg = SessionConfig::new(PoolIdentity::resolve("w", None).unwrap(), "x");
+    sess_cfg.job_timeout = Duration::from_millis(250);
+
+    let (job_tx, _job_rx) = tokio::sync::watch::channel(None);
+    let (_paused_tx, paused_rx) = tokio::sync::watch::channel(false);
+    let (share_outcome_tx, _) = tokio::sync::broadcast::channel(16);
+    let ctx = Arc::new(SessionContext {
+        runtime_snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(
+            tominer_core::types::PoolRuntimeSnapshot {
+                url: uri.display_url(),
+                ping_ms: None,
+                difficulty: None,
+                connected: false,
+                user: "w".into(),
+                wallet: "w".into(),
+                worker: String::new(),
+                index: 0,
+                pools: vec![uri.display_url()],
+            },
+        )),
+        job_tx,
+        job_gen_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        share_counters: Arc::new(std::sync::Mutex::new(Default::default())),
+        active_writer: Arc::new(std::sync::Mutex::new(None)),
+        all_gpus_paused_rx: paused_rx,
+        stats_payload: Arc::new(std::sync::Mutex::new(Value::Null)),
+        challenge_solver: Arc::new(tominer_stratum::CpuBlake3ChallengeSolver),
+        share_outcome_tx,
+    });
+    let (_drain_tx, drain_rx) = tokio::sync::oneshot::channel();
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(3),
+        run_session(stream, sess_cfg, ctx, drain_rx),
+    )
+    .await
+    .expect("session must exit on JobTimeout despite invalid notifies");
+
+    assert_eq!(outcome.reason, SessionExitReason::JobTimeout);
+    server.abort();
+}

@@ -15,10 +15,11 @@ use tokio::net::TcpListener;
 
 pub use router::build_router;
 pub use state::{
-    ApiState, ControlBridge, ControlError, ControlStateResponse, DefaultControlBridge,
-    GpuOcStatus, GpuPauseStatus, OcApplyResponse, OcFanSetting, OcMutationPayload, OcStateResponse,
-    PoolSwitchAction, PoolSwitchRequest, PoolSwitchResponse, OC_COOLDOWN_SECS,
-    PAUSE_COOLDOWN_SECS, POOL_SWITCH_COOLDOWN_SECS,
+    ApiState, ConfigValidatorCallback, ControlBridge, ControlError, ControlStateResponse,
+    DefaultControlBridge, GpuOcStatus, GpuPauseStatus, OcApplyCallback, OcApplyResponse,
+    OcFanSetting, OcMutationPayload, OcResetCallback, OcStateResponse, PoolSwitchAction,
+    PoolSwitchRequest, PoolSwitchResponse, OC_COOLDOWN_SECS, PAUSE_COOLDOWN_SECS,
+    POOL_SWITCH_COOLDOWN_SECS,
 };
 
 /// Errors returned by the HTTP API server listener.

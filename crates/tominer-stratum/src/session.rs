@@ -581,11 +581,14 @@ pub async fn run_authorized_session(
                         match parse_rpc_line(&line) {
                             Ok(RpcMessage::Notification { method, params, .. }) => {
                                 state.consecutive_json_errors = 0;
-                                if method == "mining.notify" {
-                                    last_job_at = Instant::now();
-                                }
-                                if let Err(exit) = handle_notification(&method, &params, &mut state, &ctx).await {
-                                    break exit;
+                                match handle_notification(&method, &params, &mut state, &ctx).await
+                                {
+                                    Ok(job_accepted) => {
+                                        if job_accepted {
+                                            last_job_at = Instant::now();
+                                        }
+                                    }
+                                    Err(exit) => break exit,
                                 }
                             }
                             Ok(RpcMessage::Response { id, result, error, .. }) => {
@@ -626,15 +629,26 @@ pub async fn run_authorized_session(
             // 4. Completed challenge solution ready to transmit.
             maybe_sol = state.challenge_done_rx.recv() => {
                 if let Some((challenge_id, maybe_solution)) = maybe_sol {
-                    state.active_challenge = None;
-                    if let Some(sol) = maybe_solution {
-                        let req_id = next_req_id.fetch_add(1, Ordering::Relaxed);
-                        state.track_pending_control(req_id, PendingControl::ChallengeResponse);
-                        let frame = encode_challenge_response(req_id, &sol);
-                        let _ = writer_handle.send_control(frame).await;
-                        debug!(challenge_id, req_id, "submitted pearl.challenge_response");
+                    if state
+                        .active_challenge
+                        .as_ref()
+                        .is_some_and(|a| a.challenge_id == challenge_id)
+                    {
+                        state.active_challenge = None;
+                        if let Some(sol) = maybe_solution {
+                            let req_id = next_req_id.fetch_add(1, Ordering::Relaxed);
+                            state.track_pending_control(req_id, PendingControl::ChallengeResponse);
+                            let frame = encode_challenge_response(req_id, &sol);
+                            let _ = writer_handle.send_control(frame).await;
+                            debug!(challenge_id, req_id, "submitted pearl.challenge_response");
+                        }
+                        state.maybe_start_next_challenge();
+                    } else {
+                        debug!(
+                            challenge_id,
+                            "ignoring stale challenge completion for superseded challenge"
+                        );
                     }
-                    state.maybe_start_next_challenge();
                 }
             }
 
@@ -733,6 +747,7 @@ enum PendingControl {
 }
 
 struct ActiveChallenge {
+    challenge_id: u64,
     cancel: CancellationToken,
 }
 
@@ -871,7 +886,10 @@ impl ActiveSessionState {
         let challenge_id = task.challenge_id;
         let cancel_clone = cancel.clone();
 
-        self.active_challenge = Some(ActiveChallenge { cancel });
+        self.active_challenge = Some(ActiveChallenge {
+            challenge_id,
+            cancel,
+        });
 
         tokio::spawn(async move {
             let sol = solver.solve(task, cancel_clone.clone()).await;
@@ -890,7 +908,7 @@ async fn handle_notification(
     params: &Value,
     state: &mut ActiveSessionState,
     ctx: &SessionContext,
-) -> Result<(), SessionExitReason> {
+) -> Result<bool, SessionExitReason> {
     match method {
         "mining.notify" => match parse_notify(params) {
             Ok(parsed) => {
@@ -902,7 +920,7 @@ async fn handle_notification(
                         parsed.cert_version,
                         MAX_SUPPORTED_CERT_VERSION
                     );
-                    return Ok(());
+                    return Ok(false);
                 }
                 if parsed.cert_version < 3 && !state.warned_legacy_cert_version {
                     state.warned_legacy_cert_version = true;
@@ -915,7 +933,8 @@ async fn handle_notification(
                 if parsed.clean_jobs {
                     state.cancel_all_challenges();
                 }
-                let effective_diff = parsed.diff.map(|raw| scale_diff(raw, state.diff_factor));
+                let mut effective_diff =
+                    parsed.diff.map(|raw| scale_diff(raw, state.diff_factor));
                 if let (Some(eff), Some(max_d)) = (effective_diff, state.max_difficulty) {
                     if eff > max_d {
                         warn!(
@@ -942,6 +961,13 @@ async fn handle_notification(
                             }
                         }
                     }
+                } else if !parsed.explicit_target {
+                    if let Some(d) = state.current_difficulty {
+                        if let Ok(derived) = difficulty_to_target_be(d) {
+                            target_be = derived;
+                            effective_diff = Some(d);
+                        }
+                    }
                 }
                 let gen = ctx.job_gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
                 let job = ActiveJob {
@@ -965,6 +991,7 @@ async fn handle_notification(
                 );
                 state.last_job = Some(job.clone());
                 let _ = ctx.job_tx.send(Some(job));
+                return Ok(true);
             }
             Err(msg) => {
                 warn!("malformed notify: {msg}");
@@ -1064,7 +1091,7 @@ async fn handle_notification(
             }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 async fn handle_response(

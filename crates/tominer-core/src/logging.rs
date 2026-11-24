@@ -122,7 +122,7 @@ pub struct RotatingFileWriter {
     max_files: u32,
     rotation: LogRotation,
     offset: UtcOffset,
-    file: File,
+    file: Option<File>,
     current_bytes: u64,
     last_period_key: i64,
 }
@@ -157,7 +157,7 @@ impl RotatingFileWriter {
             max_files,
             rotation,
             offset,
-            file,
+            file: Some(file),
             current_bytes,
             last_period_key,
         })
@@ -184,7 +184,13 @@ impl RotatingFileWriter {
     }
 
     fn rotate_now(&mut self, new_period_key: i64) -> io::Result<()> {
-        self.file.flush()?;
+        // Flush and explicitly drop the open file handle BEFORE renaming `self.path` so Windows
+        // does not fail `fs::rename` with `ERROR_SHARING_VIOLATION` and lose the rotated archive.
+        if let Some(mut file) = self.file.take() {
+            file.flush()?;
+            drop(file);
+        }
+
         if self.max_files > 0 {
             for idx in (1..self.max_files).rev() {
                 let src = archive_path(&self.path, idx);
@@ -199,11 +205,12 @@ impl RotatingFileWriter {
             }
         }
 
-        self.file = OpenOptions::new()
+        let reopened = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(&self.path)?;
+        self.file = Some(reopened);
         self.current_bytes = 0;
         self.last_period_key = new_period_key;
         Ok(())
@@ -266,7 +273,19 @@ impl Write for RotatingFileGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.maybe_rotate(buf.len())?;
-        let written = guard.file.write(buf)?;
+        if guard.file.is_none() {
+            let reopened = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&guard.path)?;
+            guard.current_bytes = reopened.metadata().map(|m| m.len()).unwrap_or(0);
+            guard.file = Some(reopened);
+        }
+        let file = guard
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("log file handle unavailable"))?;
+        let written = file.write(buf)?;
         guard.current_bytes = guard.current_bytes.saturating_add(written as u64);
         Ok(written)
     }
@@ -276,7 +295,10 @@ impl Write for RotatingFileGuard {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.file.flush()
+        if let Some(ref mut file) = guard.file {
+            file.flush()?;
+        }
+        Ok(())
     }
 }
 
@@ -410,5 +432,25 @@ mod tests {
             "0123456789abcdef"
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), "next-line\n");
+
+        // Trigger a second rotation so `.1` shifts to `.2` and fresh active handle is reopened.
+        g.write_all(b"third-generation!").unwrap();
+        g.flush().unwrap();
+
+        assert_eq!(
+            fs::read_to_string(dir.path().join("tominer.log.2")).unwrap(),
+            "0123456789abcdef"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("tominer.log.1")).unwrap(),
+            "next-line\n"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "third-generation!");
+
+        // Verify recovery if `file` was transiently `None` (e.g., failed reopen).
+        shared.inner.lock().unwrap().file = None;
+        g.write_all(b"reopened").unwrap();
+        g.flush().unwrap();
+        assert!(shared.inner.lock().unwrap().file.is_some());
     }
 }

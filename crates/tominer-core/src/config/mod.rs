@@ -856,6 +856,39 @@ pub struct ExtendedCliOverrides {
     pub force_mclock_810: Option<bool>,
 }
 
+/// Validated per-GPU override resolved from a `[[gpu]]` table in `config.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedGpuOverride {
+    pub id: Option<u32>,
+    pub pci_bus_id: Option<PciBusId>,
+    pub oc_profile: Option<String>,
+    pub lcore_mhz: Option<u32>,
+    pub lmem_mhz: Option<u32>,
+    pub core_offset_mhz: Option<i32>,
+    pub mem_offset_mhz: Option<i32>,
+    pub vddc_offset_mv: Option<i32>,
+    pub power_limit: Option<PowerLimit>,
+    pub fan_pct: Option<u8>,
+    pub fan_target_c: Option<u8>,
+    pub fan_min_pct: Option<u8>,
+    pub fan_max_pct: Option<u8>,
+    pub temp_stop_c: Option<u8>,
+    pub temp_start_c: Option<u8>,
+    pub schedule: Option<GpuSchedule>,
+}
+
+impl ResolvedGpuOverride {
+    /// Returns `true` when this `[[gpu]]` override targets the GPU identified by `(gpu_id, pci_bus_id)`.
+    pub fn matches_gpu(&self, gpu_id: u32, pci_bus_id: &PciBusId) -> bool {
+        match (&self.pci_bus_id, self.id) {
+            (Some(p), Some(id)) => p == pci_bus_id && id == gpu_id,
+            (Some(p), None) => p == pci_bus_id,
+            (None, Some(id)) => id == gpu_id,
+            (None, None) => false,
+        }
+    }
+}
+
 /// Fully resolved and validated runtime configuration produced by [`resolve_config`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedConfig {
@@ -939,6 +972,7 @@ pub struct ResolvedConfig {
 
     pub provenance: ConfigProvenance,
     pub active_overlay_oc: Option<std::collections::BTreeMap<String, OverlayGpuOc>>,
+    pub gpu_overrides: Vec<ResolvedGpuOverride>,
 }
 
 /// Resolves all 5 configuration layers (`CLI > overlay > config.toml > TOMINER_* > defaults`),
@@ -1654,9 +1688,63 @@ pub fn resolve_config_with_ext(
         (None, None) => None,
     };
 
-    // Validate [[gpu]] TOML thermal/fan/vddc bounds too.
+    // Fully validate and resolve every `[[gpu]]` override table from `config.toml`.
+    let mut gpu_overrides = Vec::new();
     if let Some(t) = toml_cfg {
+        gpu_overrides.reserve(t.gpu.len());
         for (i, g) in t.gpu.iter().enumerate() {
+            let pci_bus_id = match g.pci_bus_id.as_deref() {
+                Some(raw) => Some(PciBusId::parse(raw).map_err(|e| ConfigError::SyntaxOrRange {
+                    field: format!("gpu[{i}].pci_bus_id"),
+                    detail: e.to_string(),
+                })?),
+                None => None,
+            };
+            let oc_profile = match g.oc_profile.as_deref() {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(ConfigError::SyntaxOrRange {
+                            field: format!("gpu[{i}].oc_profile"),
+                            detail: "oc_profile must not be empty".to_string(),
+                        });
+                    }
+                    Some(trimmed.to_string())
+                }
+                None => None,
+            };
+            if let Some(lcore) = g.lcore_mhz {
+                if lcore > 20_000 {
+                    return Err(ConfigError::SyntaxOrRange {
+                        field: format!("gpu[{i}].lcore_mhz"),
+                        detail: format!("{lcore} out of range (0..=20000)"),
+                    });
+                }
+            }
+            if let Some(lmem) = g.lmem_mhz {
+                if lmem > 30_000 {
+                    return Err(ConfigError::SyntaxOrRange {
+                        field: format!("gpu[{i}].lmem_mhz"),
+                        detail: format!("{lmem} out of range (0..=30000)"),
+                    });
+                }
+            }
+            if let Some(core) = g.core_offset_mhz {
+                if !(-4000..=4000).contains(&core) {
+                    return Err(ConfigError::SyntaxOrRange {
+                        field: format!("gpu[{i}].core_offset_mhz"),
+                        detail: format!("{core} out of range (-4000..=4000)"),
+                    });
+                }
+            }
+            if let Some(mem) = g.mem_offset_mhz {
+                if !(-30_000..=30_000).contains(&mem) {
+                    return Err(ConfigError::SyntaxOrRange {
+                        field: format!("gpu[{i}].mem_offset_mhz"),
+                        detail: format!("{mem} out of range (-30000..=30000)"),
+                    });
+                }
+            }
             if let Some(vddc) = g.vddc_offset_mv {
                 if !(-500..=0).contains(&vddc) {
                     return Err(ConfigError::SyntaxOrRange {
@@ -1665,26 +1753,117 @@ pub fn resolve_config_with_ext(
                     });
                 }
             }
+            let power_limit = match g.power_limit.as_deref() {
+                Some(raw) => Some(PowerLimit::parse(raw).map_err(|e| match e {
+                    ConfigError::SyntaxOrRange { detail, .. } => ConfigError::SyntaxOrRange {
+                        field: format!("gpu[{i}].power_limit"),
+                        detail,
+                    },
+                    other => other,
+                })?),
+                None => None,
+            };
+            if let Some(fan) = g.fan_pct {
+                if fan > 100 {
+                    return Err(ConfigError::SyntaxOrRange {
+                        field: format!("gpu[{i}].fan_pct"),
+                        detail: format!("{fan} out of range (0..=100)"),
+                    });
+                }
+            }
+            if let Some(target_c) = g.fan_target_c {
+                if !(30..=95).contains(&target_c) {
+                    return Err(ConfigError::SyntaxOrRange {
+                        field: format!("gpu[{i}].fan_target_c"),
+                        detail: format!("{target_c} out of range (30..=95)"),
+                    });
+                }
+            }
+            if let Some(fmin) = g.fan_min_pct {
+                if fmin > 100 {
+                    return Err(ConfigError::SyntaxOrRange {
+                        field: format!("gpu[{i}].fan_min_pct"),
+                        detail: format!("{fmin} out of range (0..=100)"),
+                    });
+                }
+            }
+            if let Some(fmax) = g.fan_max_pct {
+                if fmax > 100 {
+                    return Err(ConfigError::SyntaxOrRange {
+                        field: format!("gpu[{i}].fan_max_pct"),
+                        detail: format!("{fmax} out of range (0..=100)"),
+                    });
+                }
+            }
             if let (Some(fmin), Some(fmax)) = (g.fan_min_pct, g.fan_max_pct) {
                 if fmin >= fmax {
                     return Err(ConfigError::Semantic {
-                        detail: format!("gpu[{i}]: fan_min_pct ({fmin}) must be < fan_max_pct ({fmax})"),
+                        detail: format!(
+                            "gpu[{i}]: fan_min_pct ({fmin}) must be < fan_max_pct ({fmax})"
+                        ),
+                    });
+                }
+            }
+            if let Some(tstop) = g.temp_stop_c {
+                if !(40..=110).contains(&tstop) {
+                    return Err(ConfigError::SyntaxOrRange {
+                        field: format!("gpu[{i}].temp_stop_c"),
+                        detail: format!("{tstop} out of range (40..=110)"),
+                    });
+                }
+            }
+            if let Some(tstart) = g.temp_start_c {
+                if !(20..=109).contains(&tstart) {
+                    return Err(ConfigError::SyntaxOrRange {
+                        field: format!("gpu[{i}].temp_start_c"),
+                        detail: format!("{tstart} out of range (20..=109)"),
                     });
                 }
             }
             if let (Some(tstart), Some(tstop)) = (g.temp_start_c, g.temp_stop_c) {
                 if tstart >= tstop {
                     return Err(ConfigError::Semantic {
-                        detail: format!("gpu[{i}]: temp_start_c ({tstart}) must be < temp_stop_c ({tstop})"),
+                        detail: format!(
+                            "gpu[{i}]: temp_start_c ({tstart}) must be < temp_stop_c ({tstop})"
+                        ),
                     });
                 }
             }
-            if let Some(ref sched) = g.schedule {
-                GpuSchedule::parse(sched).map_err(|e| ConfigError::SyntaxOrRange {
-                    field: format!("gpu[{i}].schedule"),
-                    detail: e.to_string(),
-                })?;
+            let schedule = match g.schedule.as_deref() {
+                Some(sched) => Some(GpuSchedule::parse(sched).map_err(|e| {
+                    ConfigError::SyntaxOrRange {
+                        field: format!("gpu[{i}].schedule"),
+                        detail: e.to_string(),
+                    }
+                })?),
+                None => None,
+            };
+
+            if g.id.is_none() && pci_bus_id.is_none() {
+                tracing::warn!(
+                    index = i,
+                    "[[gpu]] entry in config.toml specifies neither 'id' nor 'pci_bus_id'; it will not match any GPU"
+                );
             }
+
+            gpu_overrides.push(ResolvedGpuOverride {
+                id: g.id,
+                pci_bus_id,
+                oc_profile,
+                lcore_mhz: g.lcore_mhz,
+                lmem_mhz: g.lmem_mhz,
+                core_offset_mhz: g.core_offset_mhz,
+                mem_offset_mhz: g.mem_offset_mhz,
+                vddc_offset_mv: g.vddc_offset_mv,
+                power_limit,
+                fan_pct: g.fan_pct,
+                fan_target_c: g.fan_target_c,
+                fan_min_pct: g.fan_min_pct,
+                fan_max_pct: g.fan_max_pct,
+                temp_stop_c: g.temp_stop_c,
+                temp_start_c: g.temp_start_c,
+                schedule,
+            });
         }
     }
 
@@ -1971,6 +2150,7 @@ pub fn resolve_config_with_ext(
         force_mclock_810,
         provenance: prov,
         active_overlay_oc,
+        gpu_overrides,
     })
 }
 
@@ -2413,5 +2593,207 @@ mod tests {
                 .exit_code(),
             EXIT_CLI_ERROR
         );
+    }
+
+    #[test]
+    fn toml_gpu_overrides_are_validated_and_stored_on_resolved_config() {
+        let env = EnvConfig::default();
+        let cli = base_cli();
+        let toml_cfg = TomlConfig {
+            schema_version: 1,
+            gpu: vec![
+                TomlGpuConfig {
+                    id: Some(0),
+                    pci_bus_id: Some("01:00.0".into()),
+                    oc_profile: Some("eco".into()),
+                    lcore_mhz: Some(2100),
+                    lmem_mhz: Some(405),
+                    core_offset_mhz: Some(150),
+                    mem_offset_mhz: Some(-500),
+                    vddc_offset_mv: Some(-50),
+                    power_limit: Some("75%".into()),
+                    fan_pct: Some(65),
+                    fan_target_c: Some(64),
+                    fan_min_pct: Some(30),
+                    fan_max_pct: Some(90),
+                    temp_stop_c: Some(82),
+                    temp_start_c: Some(70),
+                    schedule: Some("08:00-23:00".into()),
+                },
+                TomlGpuConfig {
+                    id: Some(1),
+                    power_limit: Some("250W".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let resolved = resolve_config(&cli, None, Some(&toml_cfg), &env).unwrap();
+        assert_eq!(resolved.gpu_overrides.len(), 2);
+
+        let g0 = &resolved.gpu_overrides[0];
+        let pci0 = PciBusId::parse("0000:01:00.0").unwrap();
+        let pci1 = PciBusId::parse("0000:09:00.0").unwrap();
+        assert_eq!(g0.id, Some(0));
+        assert_eq!(g0.pci_bus_id, Some(pci0.clone()));
+        assert_eq!(g0.oc_profile.as_deref(), Some("eco"));
+        assert_eq!(g0.lcore_mhz, Some(2100));
+        assert_eq!(g0.lmem_mhz, Some(405));
+        assert_eq!(g0.core_offset_mhz, Some(150));
+        assert_eq!(g0.mem_offset_mhz, Some(-500));
+        assert_eq!(g0.vddc_offset_mv, Some(-50));
+        assert_eq!(g0.power_limit, Some(PowerLimit::Percent(75)));
+        assert_eq!(g0.fan_pct, Some(65));
+        assert_eq!(g0.fan_target_c, Some(64));
+        assert_eq!(g0.fan_min_pct, Some(30));
+        assert_eq!(g0.fan_max_pct, Some(90));
+        assert_eq!(g0.temp_stop_c, Some(82));
+        assert_eq!(g0.temp_start_c, Some(70));
+        assert!(g0.schedule.is_some());
+        assert!(g0.matches_gpu(0, &pci0));
+        assert!(!g0.matches_gpu(1, &pci0));
+        assert!(!g0.matches_gpu(0, &pci1));
+
+        let g1 = &resolved.gpu_overrides[1];
+        assert_eq!(g1.power_limit, Some(PowerLimit::Watts(250)));
+        assert!(g1.matches_gpu(1, &pci1));
+        assert!(!g1.matches_gpu(0, &pci1));
+    }
+
+    #[test]
+    fn toml_gpu_overrides_reject_all_out_of_range_and_semantic_errors() {
+        let env = EnvConfig::default();
+        let cli = base_cli();
+
+        let bad_syntax_cases: Vec<TomlGpuConfig> = vec![
+            TomlGpuConfig {
+                pci_bus_id: Some("not-a-pci".into()),
+                ..Default::default()
+            },
+            TomlGpuConfig {
+                oc_profile: Some("   ".into()),
+                ..Default::default()
+            },
+            TomlGpuConfig {
+                lcore_mhz: Some(20_001),
+                ..Default::default()
+            },
+            TomlGpuConfig {
+                lmem_mhz: Some(30_001),
+                ..Default::default()
+            },
+            TomlGpuConfig {
+                core_offset_mhz: Some(4001),
+                ..Default::default()
+            },
+            TomlGpuConfig {
+                core_offset_mhz: Some(-4001),
+                ..Default::default()
+            },
+            TomlGpuConfig {
+                mem_offset_mhz: Some(30_001),
+                ..Default::default()
+            },
+            TomlGpuConfig {
+                vddc_offset_mv: Some(10),
+                ..Default::default()
+            },
+            TomlGpuConfig {
+                vddc_offset_mv: Some(-501),
+                ..Default::default()
+            },
+            TomlGpuConfig {
+                power_limit: Some("0W".into()),
+                ..Default::default()
+            },
+            TomlGpuConfig {
+                power_limit: Some("1001W".into()),
+                ..Default::default()
+            },
+            TomlGpuConfig {
+                power_limit: Some("25%".into()),
+                ..Default::default()
+            },
+            TomlGpuConfig {
+                fan_pct: Some(101),
+                ..Default::default()
+            },
+            TomlGpuConfig {
+                fan_target_c: Some(29),
+                ..Default::default()
+            },
+            TomlGpuConfig {
+                fan_target_c: Some(96),
+                ..Default::default()
+            },
+            TomlGpuConfig {
+                fan_min_pct: Some(101),
+                ..Default::default()
+            },
+            TomlGpuConfig {
+                fan_max_pct: Some(101),
+                ..Default::default()
+            },
+            TomlGpuConfig {
+                temp_stop_c: Some(39),
+                ..Default::default()
+            },
+            TomlGpuConfig {
+                temp_stop_c: Some(111),
+                ..Default::default()
+            },
+            TomlGpuConfig {
+                temp_start_c: Some(19),
+                ..Default::default()
+            },
+            TomlGpuConfig {
+                temp_start_c: Some(110),
+                ..Default::default()
+            },
+            TomlGpuConfig {
+                schedule: Some("bad-schedule".into()),
+                ..Default::default()
+            },
+        ];
+
+        for (idx, bad_gpu) in bad_syntax_cases.into_iter().enumerate() {
+            let toml_cfg = TomlConfig {
+                schema_version: 1,
+                gpu: vec![bad_gpu],
+                ..Default::default()
+            };
+            let err = resolve_config(&cli, None, Some(&toml_cfg), &env)
+                .unwrap_err();
+            assert_eq!(
+                err.exit_code(),
+                EXIT_CLI_ERROR,
+                "case {idx} should fail with Tier 1 SyntaxOrRange (got {err:?})"
+            );
+        }
+
+        // Semantic checks (exit 1): temp_start_c >= temp_stop_c, fan_min_pct >= fan_max_pct.
+        for bad_sem in [
+            TomlGpuConfig {
+                id: Some(0),
+                temp_stop_c: Some(80),
+                temp_start_c: Some(80),
+                ..Default::default()
+            },
+            TomlGpuConfig {
+                id: Some(0),
+                fan_min_pct: Some(80),
+                fan_max_pct: Some(70),
+                ..Default::default()
+            },
+        ] {
+            let toml_cfg = TomlConfig {
+                schema_version: 1,
+                gpu: vec![bad_sem],
+                ..Default::default()
+            };
+            let err = resolve_config(&cli, None, Some(&toml_cfg), &env).unwrap_err();
+            assert_eq!(err.exit_code(), EXIT_ERROR);
+        }
     }
 }

@@ -341,6 +341,10 @@ fn persist_oc_reset(
     reset_all: bool,
     result: &OcApplyResponse,
 ) -> Result<(), (StatusCode, String)> {
+    if result.applied.is_empty() {
+        return Ok(());
+    }
+
     let existing = load_overlay(&state.state_dir).map_err(|err| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -355,7 +359,7 @@ fn persist_oc_reset(
     let existing_cfg = existing_ov.config;
     let mut oc_map: BTreeMap<String, OverlayGpuOc> = existing_ov.oc.unwrap_or_default();
 
-    if reset_all {
+    if reset_all && result.skipped.is_empty() {
         oc_map.clear();
     } else {
         let snap = state.snapshot.load();
