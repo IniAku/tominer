@@ -2063,7 +2063,8 @@ void prl_gemm_rdna3_wmma_basis_strided_8x16(
 
 __device__ __forceinline__ void prl_gfx12_barrier_signal() {
 #if defined(__gfx1200__) || defined(__gfx1201__)
-    __builtin_amdgcn_s_barrier_signal(-1);
+    // Wait for outstanding LDS writes before signaling the workgroup barrier.
+    asm volatile("s_wait_dscnt 0\n\ts_barrier_signal -1" ::: "memory");
 #else
     __syncthreads();
 #endif
@@ -2086,8 +2087,11 @@ __device__ __forceinline__ uint32_t wave64_xor_reduce_u32(uint32_t x) {
 }
 
 __device__ __forceinline__ uint32_t wave64_half32_xor_reduce_u32(uint32_t x) {
-    // Reduces independently within lanes `0..31` (rows `0..7`) and lanes `32..63` (rows `8..15`).
-    x ^= shfl_xor_u32_w64(x, 16);
+    // On GFX12 Wave64 `v_wmma_i32_16x16x16_iu8`, rows `0..3` live in lanes `0..15`,
+    // rows `4..7` in `32..47`, rows `8..11` in `16..31`, and rows `12..15` in `48..63`.
+    // Reducing over deltas `{32, 8, 4, 2, 1}` independently reduces rows `0..7` (`((lane>>4)&1)==0`)
+    // and rows `8..15` (`((lane>>4)&1)==1`).
+    x ^= shfl_xor_u32_w64(x, 32);
     x ^= shfl_xor_u32_w64(x, 8);
     x ^= shfl_xor_u32_w64(x, 4);
     x ^= shfl_xor_u32_w64(x, 2);
@@ -2193,8 +2197,8 @@ void prl_gemm_rdna4_wmma_wave64_slice(
     uint32_t wave_id = tid >> 6;   // 0..7 (2 M-waves x 4 N-waves)
     uint32_t lane    = tid & 63u;  // 0..63
     uint32_t lane16  = lane & 15u; // 0..15 (row/col within 16x16 WMMA tile)
-    uint32_t grp     = lane >> 4;  // 0..3  (4-byte K-quarter + 4-row C-quarter)
-    uint32_t half32  = lane >> 5;  // 0..1  (0 = rows 0..7, 1 = rows 8..15)
+    uint32_t grp     = lane >> 4;  // 0..3  (lane quarter; `grp & 1u` selects rows 0..7 vs 8..15)
+    uint32_t q       = (((lane >> 4) & 1u) << 1) | (lane >> 5); // 0..3 (GFX12 Wave64 K/row quarter)
 
     uint32_t wm_idx  = wave_id >> 2; // 0..1 (64 rows/wave = 4 M-tiles)
     uint32_t wn_idx  = wave_id & 3u; // 0..3 (64 cols/wave = 4 N-tiles, or 48 cols = 3 for 16x12)
@@ -2281,7 +2285,7 @@ void prl_gemm_rdna4_wmma_wave64_slice(
         // (128/slice, 256 per 2 slices).
         #pragma unroll
         for (uint32_t ks = 0u; ks < 4u; ++ks) {
-            uint32_t kw = (ks << 2) + grp;
+            uint32_t kw = (ks << 2) + q;
             int32_t av[4] = {
                 s_mem.macro.a[cur_stage][a_base + 0u][kw],
                 s_mem.macro.a[cur_stage][a_base + 16u][kw],
@@ -2414,10 +2418,10 @@ void prl_gemm_rdna4_wmma_wave64_slice(
             }
         }
     } else if (shape_mode == 2u) {
-        if (grp == 0u || grp == 2u) {
+        if (lane < 32u) {
             #pragma unroll
             for (uint32_t t = 0u; t < 16u; ++t) {
-                s_mem.jp[wave_id * 32u + (t << 1) + half32][lane16] = my_jp[t];
+                s_mem.jp[wave_id * 32u + (t << 1) + (grp & 1u)][lane16] = my_jp[t];
             }
         }
         prl_gfx12_barrier_signal();
@@ -2442,10 +2446,10 @@ void prl_gemm_rdna4_wmma_wave64_slice(
             }
         }
     } else {
-        if (grp == 0u || grp == 2u) {
+        if (lane < 32u) {
             #pragma unroll
             for (uint32_t t = 0u; t < 8u; ++t) {
-                s_mem.jp[wave_id * 16u + (t << 1) + half32][lane16] = my_jp[t];
+                s_mem.jp[wave_id * 16u + (t << 1) + (grp & 1u)][lane16] = my_jp[t];
             }
         }
         prl_gfx12_barrier_signal();

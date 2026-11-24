@@ -61,10 +61,30 @@ pub enum ChallengeAdmission {
     DuplicateInFlight,
 }
 
+enum CachedChallenge {
+    InFlight {
+        difficulty: u64,
+    },
+    Solved {
+        hash_bits: u64,
+        solution: ChallengeSolution,
+    },
+}
+
+fn solution_leading_zero_bits(sol: &ChallengeSolution) -> u64 {
+    let Ok(raw) = hex::decode(&sol.hash_hex) else {
+        return 0;
+    };
+    let Ok(bytes): Result<[u8; 32], _> = raw.try_into() else {
+        return 0;
+    };
+    leading_zero_bits(&bytes)
+}
+
 #[derive(Default)]
 struct GuardState {
     lru_order: VecDeque<(u64, Vec<u8>)>,
-    lru_cache: HashMap<(u64, Vec<u8>), Option<ChallengeSolution>>,
+    lru_cache: HashMap<(u64, Vec<u8>), CachedChallenge>,
     conn_timestamps: HashMap<u64, VecDeque<Instant>>,
     conn_queued: HashMap<u64, usize>,
 }
@@ -97,10 +117,23 @@ impl ChallengeGuard {
         let key = (conn_id, task.seed_bytes.clone());
 
         if let Some(existing) = g.lru_cache.get(&key) {
-            return match existing {
-                Some(sol) => Ok(ChallengeAdmission::Cached(sol.clone())),
-                None => Ok(ChallengeAdmission::DuplicateInFlight),
-            };
+            match existing {
+                CachedChallenge::Solved {
+                    hash_bits,
+                    solution,
+                } if *hash_bits >= task.difficulty => {
+                    let mut cached = solution.clone();
+                    cached.challenge_id = task.challenge_id;
+                    return Ok(ChallengeAdmission::Cached(cached));
+                }
+                CachedChallenge::InFlight { difficulty } if *difficulty >= task.difficulty => {
+                    return Ok(ChallengeAdmission::DuplicateInFlight);
+                }
+                CachedChallenge::Solved { .. } | CachedChallenge::InFlight { .. } => {
+                    // Existing cached/in-flight entry does not satisfy the higher requested
+                    // difficulty: prune stale LRU ordering before admitting a fresh solve.
+                }
+            }
         }
 
         // Enforce per-connection queue depth cap (`4`).
@@ -125,14 +158,21 @@ impl ChallengeGuard {
         ts_q.push_back(now);
         *g.conn_queued.entry(conn_id).or_insert(0) += 1;
 
-        // Insert into 256-entry LRU as in-flight (`None`).
-        if g.lru_order.len() >= CHALLENGE_LRU_CAP {
+        // Deduplicate any prior LRU slot for `key` (e.g. upgrading to higher difficulty) and
+        // insert into the 256-entry LRU as in-flight.
+        g.lru_order.retain(|k| k != &key);
+        while g.lru_order.len() >= CHALLENGE_LRU_CAP {
             if let Some(evicted) = g.lru_order.pop_front() {
                 g.lru_cache.remove(&evicted);
             }
         }
         g.lru_order.push_back(key.clone());
-        g.lru_cache.insert(key, None);
+        g.lru_cache.insert(
+            key,
+            CachedChallenge::InFlight {
+                difficulty: task.difficulty,
+            },
+        );
 
         Ok(ChallengeAdmission::Solve)
     }
@@ -145,12 +185,29 @@ impl ChallengeGuard {
         }
         let key = (conn_id, seed_bytes.to_vec());
         if let Some(sol) = solution {
-            if g.lru_cache.contains_key(&key) {
-                g.lru_cache.insert(key, Some(sol));
+            let hash_bits = solution_leading_zero_bits(&sol);
+            let should_store = match g.lru_cache.get(&key) {
+                Some(CachedChallenge::InFlight { difficulty }) => hash_bits >= *difficulty,
+                Some(CachedChallenge::Solved {
+                    hash_bits: prev_bits,
+                    ..
+                }) => hash_bits >= *prev_bits,
+                None => false,
+            };
+            if should_store {
+                g.lru_cache.insert(
+                    key,
+                    CachedChallenge::Solved {
+                        hash_bits,
+                        solution: sol,
+                    },
+                );
             }
         } else {
-            // Cancelled or failed -> allow future retry if re-sent.
+            // Cancelled or failed -> remove from both cache and LRU queue so future retries
+            // never leave duplicate `lru_order` entries.
             g.lru_cache.remove(&key);
+            g.lru_order.retain(|k| k != &key);
         }
     }
 }
@@ -222,10 +279,15 @@ impl GpuChallengeRunner {
             return Err(ChallengeError::InvalidDifficulty(task.difficulty));
         }
 
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+
         let func = dev.get_function(challenge_mod, "prl_challenge_blake3_search")?;
 
         struct ChallengeGpuResources<'a> {
             dev: &'a dyn GpuDevice,
+            stream: StreamHandle,
             seed_buf: Option<tominer_hal::DeviceBuf>,
             cancel_pinned: Option<tominer_hal::PinnedBuf>,
             found_buf: Option<tominer_hal::DeviceBuf>,
@@ -236,6 +298,18 @@ impl GpuChallengeRunner {
 
         impl Drop for ChallengeGpuResources<'_> {
             fn drop(&mut self) {
+                // Signal any in-flight challenge kernel to exit and synchronize `stream` before
+                // freeing device/pinned buffers so early cancel or event errors never cause a
+                // GPU use-after-free.
+                if let Some(buf) = self.cancel_pinned {
+                    if !buf.host_ptr.is_null() {
+                        // SAFETY: `cancel_pinned.host_ptr` is a valid 64-byte aligned host-pinned
+                        // buffer still owned by `self` until freed below.
+                        let cancel_atomic = unsafe { &*(buf.host_ptr as *const AtomicU32) };
+                        cancel_atomic.store(1, Ordering::Release);
+                    }
+                }
+                let _ = self.dev.stream_synchronize(self.stream);
                 if let Some(ev) = self.done_event.take() {
                     let _ = self.dev.destroy_event(ev);
                 }
@@ -259,6 +333,7 @@ impl GpuChallengeRunner {
 
         let mut res = ChallengeGpuResources {
             dev,
+            stream,
             seed_buf: None,
             cancel_pinned: None,
             found_buf: None,
@@ -279,12 +354,16 @@ impl GpuChallengeRunner {
         let done_event = dev.create_event(false)?;
         res.done_event = Some(done_event);
 
-        dev.memcpy_htod(seed_buf, &task.seed_bytes)?;
-        dev.memset_d32_async(found_buf, 0, 1, stream)?;
-
         // SAFETY: `cancel_pinned.host_ptr` is a valid 64-byte aligned host-pinned buffer.
         let cancel_atomic = unsafe { &*(cancel_pinned.host_ptr as *const AtomicU32) };
         cancel_atomic.store(0, Ordering::Release);
+
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+
+        dev.memcpy_htod(seed_buf, &task.seed_bytes)?;
+        dev.memset_d32_async(found_buf, 0, 1, stream)?;
 
         let threads_per_batch = (CHALLENGE_GRID_X as u64) * (CHALLENGE_BLOCK_X as u64);
         let nonces_per_batch = threads_per_batch * NONCES_PER_THREAD_BATCH;
@@ -368,5 +447,85 @@ impl GpuChallengeRunner {
 
             nonce_start = nonce_start.wrapping_add(nonces_per_batch);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tominer_hal::{mock::MockBackend, ComputeBackend, StreamPriority};
+
+    fn make_task(id: u64, seed: &[u8], difficulty: u64) -> ChallengeTask {
+        ChallengeTask {
+            challenge_id: id,
+            seed_hex: hex::encode(seed),
+            seed_bytes: seed.to_vec(),
+            difficulty,
+        }
+    }
+
+    #[test]
+    fn challenge_guard_checks_difficulty_rewrites_challenge_id_and_prunes_lru() {
+        let guard = ChallengeGuard::new();
+        let seed = b"challenge-seed-v1";
+        let t1 = make_task(10, seed, 8);
+        assert_eq!(guard.admit(1, &t1).unwrap(), ChallengeAdmission::Solve);
+
+        // Build a synthetic solution with exactly 12 leading zero bits (0x00, 0x0F, ...).
+        let mut hash_12 = [0xFFu8; 32];
+        hash_12[0] = 0x00;
+        hash_12[1] = 0x0F;
+        let sol = ChallengeSolution {
+            challenge_id: 10,
+            seed_hex: t1.seed_hex.clone(),
+            nonce: 42,
+            hash_hex: hex::encode(hash_12),
+        };
+        guard.finish(1, seed, Some(sol));
+
+        // Same seed at difficulty <= 12 returns cached solution with updated challenge_id.
+        let t2 = make_task(11, seed, 12);
+        match guard.admit(1, &t2).unwrap() {
+            ChallengeAdmission::Cached(c) => {
+                assert_eq!(c.challenge_id, 11);
+                assert_eq!(c.nonce, 42);
+            }
+            other => panic!("expected Cached with rewritten challenge_id, got {other:?}"),
+        }
+
+        // Same seed at higher difficulty (16 > 12) must NOT return the under-difficulty cache.
+        let t3 = make_task(12, seed, 16);
+        assert_eq!(guard.admit(1, &t3).unwrap(), ChallengeAdmission::Solve);
+
+        // Cancelling (finish(_, None)) prunes `lru_order` cleanly (zero duplicate entries).
+        guard.finish(1, seed, None);
+        {
+            let g = guard.inner.lock().unwrap();
+            assert!(!g.lru_order.iter().any(|k| k == &(1, seed.to_vec())));
+            assert!(!g.lru_cache.contains_key(&(1, seed.to_vec())));
+        }
+    }
+
+    #[test]
+    fn solve_on_gpu_respects_early_cancel_before_memset() {
+        let backend = MockBackend::single_rx6700xt();
+        let devs = backend.enumerate_devices().unwrap();
+        let dev = backend.open_device(&devs[0]).unwrap();
+        let stream = dev.create_stream(StreamPriority::High).unwrap();
+        let task = make_task(1, b"early-cancel-seed", 8);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let runner = GpuChallengeRunner::new();
+        let res = runner
+            .solve_on_gpu(
+                dev.as_ref(),
+                tominer_hal::ModuleHandle(1),
+                stream,
+                &task,
+                &cancel,
+            )
+            .expect("early cancel must return Ok(None)");
+        assert!(res.is_none());
     }
 }

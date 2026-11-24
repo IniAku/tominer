@@ -8,12 +8,13 @@ use std::sync::Arc;
 
 use crate::cuda::loader::CudaApi;
 use crate::cuda::sys::{
-    cu_check, CUcontext, CUdeviceptr, CUfunction, CUgraph, CUgraphConditionalHandle,
+    cu_check, CUdeviceptr, CUfunction, CUgraph, CUgraphConditionalHandle,
     CUgraphConditionalNodeParams, CUgraphExec, CUgraphNode, CUgraphNodeParams, CUstream,
     CudaKernelNodeParamsV2, CUDA_ERROR_NOT_SUPPORTED, CUDA_KERNEL_NODE_PARAMS,
     CU_GRAPH_COND_ASSIGN_DEFAULT, CU_GRAPH_COND_TYPE_WHILE, CU_GRAPH_NODE_TYPE_CONDITIONAL,
     CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
 };
+use crate::cuda::PrimaryCtxGuard;
 use crate::device::{
     GraphBuildSpec, HitRecord, JobDeviceBindings, LaunchDims, SliceLaunchArgs, StreamHandle,
 };
@@ -65,7 +66,7 @@ pub struct CudaControlBlock {
 /// and CUDA 12.0–12.3 micro-batch fallback.
 pub struct CudaExecutionGraph {
     api: Arc<CudaApi>,
-    ctx: CUcontext,
+    ctx: Arc<PrimaryCtxGuard>,
     spec: GraphBuildSpec,
     mode: CudaGraphMode,
     control_host_ptr: *mut CudaControlBlock,
@@ -78,23 +79,20 @@ pub struct CudaExecutionGraph {
 }
 
 // SAFETY: `CudaExecutionGraph` is exclusively owned by one GPU worker thread (`Send`). Its
-// page-locked `control_host_ptr` and CUDA graph handles are destroyed only in `Drop`/`teardown`.
+// page-locked `control_host_ptr` and CUDA graph handles are destroyed only in `Drop`/`teardown`,
+// while `Arc<PrimaryCtxGuard>` keeps the primary `CUcontext` alive across all child handles.
 unsafe impl Send for CudaExecutionGraph {}
 
 impl CudaExecutionGraph {
     /// Allocates the 64-byte-aligned host-pinned `CudaControlBlock` via
     /// `cuMemHostAlloc(..., CU_MEMHOSTALLOC_DEVICEMAP | CU_MEMHOSTALLOC_PORTABLE)` and
     /// initializes the execution graph owner.
-    ///
-    /// # Safety
-    /// `ctx` must be a valid, retained `CUcontext` that outlives the returned `CudaExecutionGraph`.
-    pub unsafe fn new(
+    pub fn new(
         api: Arc<CudaApi>,
-        ctx: CUcontext,
+        ctx: Arc<PrimaryCtxGuard>,
         spec: GraphBuildSpec,
     ) -> Result<Self, HalError> {
-        // SAFETY: Bind the owning CUDA primary context before allocating mapped pinned memory.
-        cu_check(unsafe { (api.cu_ctx_set_current)(ctx) }, "cuCtxSetCurrent")?;
+        ctx.make_current()?;
 
         let alloc_bytes = std::mem::size_of::<CudaControlBlock>();
         let mut raw_host_ptr: *mut c_void = ptr::null_mut();
@@ -237,11 +235,7 @@ impl CudaExecutionGraph {
             return Ok(false);
         }
 
-        // SAFETY: Bind owning CUDA context before graph creation.
-        cu_check(
-            unsafe { (self.api.cu_ctx_set_current)(self.ctx) },
-            "cuCtxSetCurrent",
-        )?;
+        self.ctx.make_current()?;
 
         let mut root: CUgraph = ptr::null_mut();
         // SAFETY: `root` is a valid out-pointer.
@@ -253,7 +247,7 @@ impl CudaExecutionGraph {
             cond_create(
                 &mut cond_handle,
                 root,
-                self.ctx,
+                self.ctx.raw(),
                 1,
                 CU_GRAPH_COND_ASSIGN_DEFAULT,
             )
@@ -286,7 +280,7 @@ impl CudaExecutionGraph {
             cond_type: CU_GRAPH_COND_TYPE_WHILE,
             size: 1,
             ph_graph_out: &mut body,
-            ctx: self.ctx,
+            ctx: self.ctx.raw(),
         };
 
         // SAFETY: `cond_params` is fully zero-initialized 256-byte `CUgraphNodeParams` populated
@@ -458,13 +452,10 @@ impl CudaExecutionGraph {
             ));
         };
 
-        // SAFETY: Bind owning CUDA context before stream capture.
-        cu_check(
-            unsafe { (self.api.cu_ctx_set_current)(self.ctx) },
-            "cuCtxSetCurrent",
-        )?;
+        self.ctx.make_current()?;
 
         let cu_stream = stream.0 as usize as CUstream;
+        let mut owned_target_graph: CUgraph = ptr::null_mut();
         if let Some(begin_cap) = self.api.cu_stream_begin_capture {
             // SAFETY: `cu_stream` is a valid non-blocking `CUstream` on `self.ctx`.
             cu_check(
@@ -498,6 +489,7 @@ impl CudaExecutionGraph {
                 }
                 return Err(e);
             }
+            owned_target_graph = target_graph;
         } else {
             return Err(HalError::UnsupportedArch(
                 "loaded CUDA driver lacks cuStreamBeginCapture".into(),
@@ -513,23 +505,35 @@ impl CudaExecutionGraph {
             "cuStreamEndCapture",
         );
 
-        if let Err(e) = record_res {
-            if !captured.is_null() {
-                // SAFETY: Destroy captured graph handle before returning `record_ops` error.
+        let destroy_captured_or_target = |captured: CUgraph, target: CUgraph| {
+            let to_destroy = if !captured.is_null() {
+                captured
+            } else {
+                target
+            };
+            if !to_destroy.is_null() {
+                // SAFETY: `to_destroy` is owned by this capture attempt; when `captured` is
+                // non-null in the `begin_to_graph` branch, it aliases `target`, so we destroy
+                // at most one handle.
                 unsafe {
-                    let _ = destroy_graph(captured);
+                    let _ = destroy_graph(to_destroy);
                 }
             }
+        };
+
+        if let Err(e) = record_res {
+            destroy_captured_or_target(captured, owned_target_graph);
             return Err(e);
         }
         if let Err(e) = end_res {
-            if !captured.is_null() {
-                // SAFETY: Release any non-null graph handle returned alongside an error.
-                unsafe {
-                    let _ = destroy_graph(captured);
-                }
-            }
+            destroy_captured_or_target(captured, owned_target_graph);
             return Err(e);
+        }
+        if captured.is_null() {
+            destroy_captured_or_target(captured, owned_target_graph);
+            return Err(HalError::Internal(
+                "cuStreamEndCapture succeeded but returned a null CUgraph".into(),
+            ));
         }
 
         let mut exec: CUgraphExec = ptr::null_mut();
@@ -560,11 +564,7 @@ impl CudaExecutionGraph {
         let Some(upload_fn) = self.api.cu_graph_upload else {
             return Ok(());
         };
-        // SAFETY: Bind owning CUDA context before `cuGraphUpload`.
-        cu_check(
-            unsafe { (self.api.cu_ctx_set_current)(self.ctx) },
-            "cuCtxSetCurrent",
-        )?;
+        self.ctx.make_current()?;
         // SAFETY: `exec` is a valid instantiated `CUgraphExec` and `stream` is a valid `CUstream`.
         cu_check(
             unsafe { upload_fn(exec, stream.0 as usize as CUstream) },
@@ -574,10 +574,7 @@ impl CudaExecutionGraph {
 
     fn destroy_graphs_if_present(&mut self) {
         if self.graph_exec.is_some() || self.root_graph.is_some() {
-            // SAFETY: Bind owning CUDA context before destroying graph handles on this thread.
-            unsafe {
-                let _ = (self.api.cu_ctx_set_current)(self.ctx);
-            }
+            let _ = self.ctx.make_current();
         }
         if let Some(exec) = self.graph_exec.take() {
             if let Some(destroy_exec) = self.api.cu_graph_exec_destroy {
@@ -605,10 +602,7 @@ impl CudaExecutionGraph {
             || self.root_graph.is_some()
             || !self.control_host_ptr.is_null()
         {
-            // SAFETY: Bind owning CUDA context before releasing graph or pinned host resources.
-            unsafe {
-                let _ = (self.api.cu_ctx_set_current)(self.ctx);
-            }
+            let _ = self.ctx.make_current();
         }
         self.destroy_graphs_if_present();
         if !self.control_host_ptr.is_null() {
@@ -656,11 +650,7 @@ impl ExecutionGraph for CudaExecutionGraph {
                 "loaded CUDA driver lacks cuGraphLaunch".into(),
             ));
         };
-        // SAFETY: Bind owning CUDA context before launching the instantiated graph.
-        cu_check(
-            unsafe { (self.api.cu_ctx_set_current)(self.ctx) },
-            "cuCtxSetCurrent",
-        )?;
+        self.ctx.make_current()?;
         // SAFETY: `exec` is a valid instantiated `CUgraphExec` and `active_stream` is a valid
         // `CUstream` on `self.ctx`. Zero heap allocations occur in this hot path.
         cu_check(
@@ -695,23 +685,21 @@ pub const CUDA_PING_PONG_SLOTS: usize = 2;
 /// overlapping slot `s` compute with slot `s ^ 1` preparation.
 pub struct CudaPingPongGraphPool {
     api: Arc<CudaApi>,
-    ctx: CUcontext,
+    ctx: Arc<PrimaryCtxGuard>,
     num_chunks: usize,
     execs: Vec<[Option<CUgraphExec>; CUDA_PING_PONG_SLOTS]>,
 }
 
 // SAFETY: `CudaPingPongGraphPool` is owned exclusively by one GPU worker thread (`Send`), and
-// every captured `CUgraphExec` is destroyed on `invalidate_all` / `Drop`.
+// every captured `CUgraphExec` is destroyed on `invalidate_all` / `Drop` while `Arc<PrimaryCtxGuard>`
+// keeps the primary `CUcontext` alive.
 unsafe impl Send for CudaPingPongGraphPool {}
 
 impl CudaPingPongGraphPool {
     /// Creates an empty 2-slot ping-pong graph pool sized for `num_chunks` chunk steps.
-    ///
-    /// # Safety
-    /// `ctx` must be a valid retained `CUcontext` that outlives the returned pool.
-    pub unsafe fn new(
+    pub fn new(
         api: Arc<CudaApi>,
-        ctx: CUcontext,
+        ctx: Arc<PrimaryCtxGuard>,
         num_chunks: usize,
     ) -> Result<Self, HalError> {
         if num_chunks == 0 {
@@ -768,11 +756,7 @@ impl CudaPingPongGraphPool {
             ));
         };
 
-        // SAFETY: Bind owning CUDA primary context before stream capture.
-        cu_check(
-            unsafe { (self.api.cu_ctx_set_current)(self.ctx) },
-            "cuCtxSetCurrent",
-        )?;
+        self.ctx.make_current()?;
 
         let cu_stream = stream.0 as usize as CUstream;
         // SAFETY: `cu_stream` is a valid non-blocking `CUstream` on `self.ctx`.
@@ -868,11 +852,7 @@ impl CudaPingPongGraphPool {
                 "loaded CUDA driver lacks cuGraphLaunch".into(),
             ));
         };
-        // SAFETY: Bind owning CUDA context before launching graph.
-        cu_check(
-            unsafe { (self.api.cu_ctx_set_current)(self.ctx) },
-            "cuCtxSetCurrent",
-        )?;
+        self.ctx.make_current()?;
         // SAFETY: `exec` is a valid instantiated `CUgraphExec` and `stream` is a valid `CUstream`.
         cu_check(
             unsafe { launch_fn(exec, stream.0 as usize as CUstream) },
@@ -888,10 +868,7 @@ impl CudaPingPongGraphPool {
                 for slot in pair.iter_mut() {
                     if let Some(exec) = slot.take() {
                         if !ctx_bound {
-                            // SAFETY: Bind owning CUDA context before destroying graph handles.
-                            unsafe {
-                                let _ = (self.api.cu_ctx_set_current)(self.ctx);
-                            }
+                            let _ = self.ctx.make_current();
                             ctx_bound = true;
                         }
                         // SAFETY: `exec` is owned exclusively by `self` and destroyed once here.

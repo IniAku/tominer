@@ -38,6 +38,36 @@ impl PrlStatus {
             Self::ErrInternal => Err(HalError::Internal(context.to_string())),
         }
     }
+
+    /// Decodes a raw `u32` status returned across the `extern "C"` boundary into `Result<(), HalError>`.
+    pub fn from_raw_result(raw: u32, context: &str) -> Result<(), HalError> {
+        match Self::try_from(raw) {
+            Ok(status) => status.into_result(context),
+            Err(_) => Err(HalError::Internal(format!(
+                "{context}: unknown PRL_HAL_ABI_V1 status code {raw}"
+            ))),
+        }
+    }
+}
+
+impl TryFrom<u32> for PrlStatus {
+    type Error = HalError;
+
+    fn try_from(raw: u32) -> Result<Self, Self::Error> {
+        match raw {
+            0 => Ok(Self::Ok),
+            1 => Ok(Self::ErrDriverMissing),
+            2 => Ok(Self::ErrInvalidArg),
+            3 => Ok(Self::ErrBundleVerify),
+            4 => Ok(Self::ErrDeviceLost),
+            5 => Ok(Self::ErrOom),
+            6 => Ok(Self::ErrUnsupportedArch),
+            7 => Ok(Self::ErrInternal),
+            other => Err(HalError::Internal(format!(
+                "unknown PRL_HAL_ABI_V1 status code {other}"
+            ))),
+        }
+    }
 }
 
 /// C-ABI PCI Bus-Device-Function descriptor (`prl_pci_bdf_t`).
@@ -146,45 +176,45 @@ pub mod zig_extern {
 
     extern "C" {
         pub fn prl_hal_abi_version() -> u32;
-        pub fn prl_hal_init(flags: u32, out_ctx: *mut *mut PrlHalCtx) -> PrlStatus;
+        pub fn prl_hal_init(flags: u32, out_ctx: *mut *mut PrlHalCtx) -> u32;
         pub fn prl_hal_enumerate(
             ctx: *mut PrlHalCtx,
             buf: *mut PrlDeviceDesc,
             cap: u32,
             out_len: *mut u32,
-        ) -> PrlStatus;
+        ) -> u32;
         pub fn prl_hal_shutdown(ctx: *mut PrlHalCtx);
 
         pub fn prl_hal_device_open(
             ctx: *mut PrlHalCtx,
             bdf: *const PrlPciBdf,
             out_dev: *mut *mut PrlHalDev,
-        ) -> PrlStatus;
+        ) -> u32;
         pub fn prl_hal_module_load(
             dev: *mut PrlHalDev,
             code_obj: *const u8,
             len: usize,
             kind: u32,
             out_mod: *mut u64,
-        ) -> PrlStatus;
+        ) -> u32;
         pub fn prl_hal_l2_persist(
             dev: *mut PrlHalDev,
             stream: u64,
             ptr: u64,
             bytes: usize,
             hit_ratio: f32,
-        ) -> PrlStatus;
+        ) -> u32;
 
         pub fn prl_hal_graph_create(
             dev: *mut PrlHalDev,
             spec: *const PrlGraphSpec,
             out_graph: *mut *mut PrlHalGraph,
-        ) -> PrlStatus;
+        ) -> u32;
         pub fn prl_hal_graph_launch(
             graph: *mut PrlHalGraph,
             stream: u64,
             args: *const PrlSliceArgs,
-        ) -> PrlStatus;
+        ) -> u32;
         pub fn prl_hal_event_wait(
             dev: *mut PrlHalDev,
             event: u64,
@@ -192,14 +222,14 @@ pub mod zig_extern {
             expected_epoch: u32,
             mode: u32,
             out_wait_ns: *mut u64,
-        ) -> PrlStatus;
+        ) -> u32;
 
         pub fn prl_hal_vram_quarantine(
             dev: *mut PrlHalDev,
             margin_mib: u32,
             out_failed_mib: *mut u32,
             out_tested_mib: *mut u32,
-        ) -> PrlStatus;
+        ) -> u32;
     }
 
     /// Checks the linked `libtominer_hal.a` ABI version against `PRL_HAL_ABI_V1`.
@@ -229,5 +259,26 @@ mod tests {
         assert_eq!(std::mem::size_of::<PrlGraphSpec>(), 40);
         assert_eq!(PrlStatus::Ok as u32, 0);
         assert_eq!(PrlStatus::ErrDeviceLost as u32, 4);
+    }
+
+    #[test]
+    fn prl_status_try_from_u32_decodes_known_and_rejects_unknown() {
+        for raw in 0u32..=7 {
+            let status = PrlStatus::try_from(raw).expect("known status code");
+            assert_eq!(status as u32, raw);
+        }
+        assert!(PrlStatus::from_raw_result(0, "ok").is_ok());
+        assert!(matches!(
+            PrlStatus::from_raw_result(5, "oom"),
+            Err(HalError::Oom(_))
+        ));
+        assert!(matches!(
+            PrlStatus::try_from(8),
+            Err(HalError::Internal(_))
+        ));
+        assert!(matches!(
+            PrlStatus::from_raw_result(u32::MAX, "corrupt"),
+            Err(HalError::Internal(_))
+        ));
     }
 }

@@ -433,7 +433,9 @@ void prl_compact_schedule_b(
             }
             __syncthreads();
         }
-        if (s_improved == 0u) {
+        uint32_t improved = s_improved;
+        __syncthreads();
+        if (improved == 0u) {
             break;
         }
     }
@@ -665,7 +667,9 @@ void prl_compact_schedule_joint(
             }
             __syncthreads();
         }
-        if (s_improved == 0u) {
+        uint32_t improved = s_improved;
+        __syncthreads();
+        if (improved == 0u) {
             break;
         }
     }
@@ -887,6 +891,9 @@ __device__ __forceinline__ void k32_step_1x8_t(
     ldsm_16x32_imm<16u>(q0, q1, q2, q3, addr_qb);
     mma_m16n8k32_s8_inplace(acc[2][7][0], acc[2][7][1], acc[2][7][2], acc[2][7][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf2[0], bf2[1]);
     mma_m16n8k32_s8_inplace(acc[3][7][0], acc[3][7][1], acc[3][7][2], acc[3][7][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf3[0], bf3[1]);
+#if defined(__CUDA_ARCH__)
+    asm volatile("" ::: "memory");
+#endif
 }
 
 // Kernel 7: `prl_compact_gemm_jackpot`
@@ -920,7 +927,7 @@ void prl_compact_gemm_jackpot(
     uint32_t*       __restrict__ hit_count_ptr,
     uint32_t                     hit_ring_cap
 ) {
-    extern __shared__ __align__(4096) uint8_t dyn_smem[];
+    extern __shared__ __align__(16) uint8_t dyn_smem[];
 
     if (k == 0u || (k & 127u) != 0u || m_blk_count == 0u || n_blk_count == 0u || batch_size == 0u) {
         return;
@@ -994,7 +1001,6 @@ void prl_compact_gemm_jackpot(
             sts_u32_imm<SMEM_META_OFF + 68u>(cur_smem, m_blk);
             sts_u32_imm<SMEM_META_OFF + 72u>(cur_smem, n_blk);
             sts_u32_imm<SMEM_META_OFF + 76u>(cur_smem, work_idx);
-            sts_u32_imm<SMEM_META_OFF + 80u>(cur_smem, n_blk);
         }
 
         // Async 1-to-1 linear load of `U_A` (`16 KiB` = 4 uint4/th) + `U_B` (`48 KiB` = 12 uint4/th when `n_blk` changed).
@@ -1060,6 +1066,10 @@ void prl_compact_gemm_jackpot(
 
         cp_async_wait_group<0>();
         __syncthreads();
+        if (cur_tid == 0u) {
+            // Update `prev_n_blk` only after all 256 threads have finished reading it above.
+            sts_u32_imm<SMEM_META_OFF + 80u>(cur_smem, n_blk);
+        }
 
         uint32_t cur_lane = cur_tid & 31u;
         uint64_t sched_gcur = sched_joint_gaddr

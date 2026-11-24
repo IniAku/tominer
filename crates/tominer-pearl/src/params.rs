@@ -295,10 +295,11 @@ pub fn select_auto_geometry(
                 };
             }
             // Fallback to Main8192 -> DefaultArch -> SelfTestCompact when budget is extreme.
-            select_standard_fallback(budget, has_compact128_lane)
+            select_standard_fallback(budget)
         }
         GpuArch::CudaSm(sm) if sm == 90 || sm == 100 || sm == 103 => {
-            // TMA 2x64 lane: try 393216 first, then 262144 scaling N down in 256-col steps.
+            // TMA 2x64 lane (`DenseMacroTile`): try 393216 first, then scale N down in 256-col
+            // steps using dense VRAM estimates (`compact128 = false`).
             let tma_wide = PearlMiningParams {
                 m: 4_097,
                 n: 393_216,
@@ -307,17 +308,15 @@ pub fn select_auto_geometry(
                 rows_pattern: 2,
                 cols_pattern: 64,
             };
-            if let Some((params, est)) =
-                try_scale_n_to_fit(tma_wide, 32_768, has_compact128_lane, budget)
-            {
+            if let Some((params, est)) = try_scale_n_to_fit(tma_wide, 32_768, false, budget) {
                 return AutoGeometrySelection {
                     config: PearlMiningConfig::from_params(params),
-                    compact128: has_compact128_lane,
+                    compact128: false,
                     estimated_vram_bytes: est,
                     effective_budget_bytes: budget,
                 };
             }
-            select_standard_fallback(budget, has_compact128_lane)
+            select_standard_fallback(budget)
         }
         GpuArch::AmdGfx {
             major: 10,
@@ -349,7 +348,7 @@ pub fn select_auto_geometry(
                     effective_budget_bytes: budget,
                 };
             }
-            select_standard_fallback(budget, has_compact128_lane)
+            select_standard_fallback(budget)
         }
         GpuArch::AmdGfx { major: 11, .. } => {
             // RDNA3 (`gfx11xx`): when basis-resident rank-128 WMMA is available, select
@@ -377,7 +376,7 @@ pub fn select_auto_geometry(
                     effective_budget_bytes: budget,
                 };
             }
-            select_standard_fallback(budget, false)
+            select_standard_fallback(budget)
         }
         GpuArch::AmdGfx { major: 12, .. } => {
             // RDNA4 (`gfx12xx`): when basis-resident Wave64 rank-128 WMMA is available, select
@@ -404,13 +403,13 @@ pub fn select_auto_geometry(
                     effective_budget_bytes: budget,
                 };
             }
-            select_standard_fallback(budget, false)
+            select_standard_fallback(budget)
         }
-        _ => select_standard_fallback(budget, has_compact128_lane),
+        _ => select_standard_fallback(budget),
     }
 }
 
-fn select_standard_fallback(budget: u64, has_compact128_lane: bool) -> AutoGeometrySelection {
+fn select_standard_fallback(budget: u64) -> AutoGeometrySelection {
     let candidates = [
         QualifiedProfile::Main8192.params(),
         QualifiedProfile::DefaultArch.params(),
@@ -418,10 +417,10 @@ fn select_standard_fallback(budget: u64, has_compact128_lane: bool) -> AutoGeome
     ];
     for base in candidates {
         let min_n = if base.n >= 32_768 { 16_384 } else { 256 };
-        if let Some((params, est)) = try_scale_n_to_fit(base, min_n, has_compact128_lane, budget) {
+        if let Some((params, est)) = try_scale_n_to_fit(base, min_n, false, budget) {
             return AutoGeometrySelection {
                 config: PearlMiningConfig::from_params(params),
-                compact128: has_compact128_lane,
+                compact128: false,
                 estimated_vram_bytes: est,
                 effective_budget_bytes: budget,
             };
@@ -430,8 +429,8 @@ fn select_standard_fallback(budget: u64, has_compact128_lane: bool) -> AutoGeome
     let fallback = QualifiedProfile::SelfTestCompact.params();
     AutoGeometrySelection {
         config: PearlMiningConfig::from_params(fallback),
-        compact128: has_compact128_lane,
-        estimated_vram_bytes: estimate_vram_bytes(&fallback, has_compact128_lane),
+        compact128: false,
+        estimated_vram_bytes: estimate_vram_bytes(&fallback, false),
         effective_budget_bytes: budget,
     }
 }
@@ -665,5 +664,41 @@ mod tests {
         assert!(r3_tight.params().n < 262_144);
         assert_eq!(r3_tight.params().n % 256, 0);
         assert!(r3_tight.estimated_vram_bytes <= 1_500 * 1024 * 1024);
+    }
+
+    #[test]
+    fn dense_tma_and_standard_fallback_never_use_compact128_vram_estimate() {
+        // sm_100 / sm_103 (Blackwell Datacenter) dispatch via DenseMacroTile 2x64 even when
+        // `has_compact128_lane == true`, so VRAM estimates must use dense sizing (`compact128 = false`).
+        for sm in [100u16, 103u16] {
+            let full = select_auto_geometry(
+                GpuArch::CudaSm(sm),
+                80 * 1024 * 1024 * 1024,
+                None,
+                true,
+            );
+            assert!(!full.compact128, "sm_{sm} 2x64 TMA must set compact128=false");
+            assert!(
+                full.estimated_vram_bytes > 1024 * 1024 * 1024,
+                "sm_{sm} 2x64 dense estimate must reflect >1 GiB dense matrices, got {}",
+                full.estimated_vram_bytes
+            );
+
+            // Tight 1,200 MiB budget must scale N down rather than assuming ~80 MiB compact128.
+            let tight = select_auto_geometry(
+                GpuArch::CudaSm(sm),
+                80 * 1024 * 1024 * 1024,
+                Some(1_200),
+                true,
+            );
+            assert!(!tight.compact128);
+            assert!(tight.params().n < 393_216);
+            assert!(tight.estimated_vram_bytes <= 1_200 * 1024 * 1024);
+        }
+
+        // Standard fallback (e.g., sm_75 or extreme budget) must also report compact128 = false.
+        let turing = select_auto_geometry(GpuArch::CudaSm(75), 8 * 1024 * 1024 * 1024, None, true);
+        assert!(!turing.compact128);
+        assert!(turing.estimated_vram_bytes > 1024 * 1024 * 1024);
     }
 }

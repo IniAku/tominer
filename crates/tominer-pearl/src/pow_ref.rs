@@ -76,6 +76,9 @@ pub enum VerifyError {
     #[error("invalid geometry parameters: {0}")]
     InvalidParams(String),
 
+    #[error("unsupported cert_version {version} (max supported: {max_supported})")]
+    UnsupportedCertVersion { version: u32, max_supported: u32 },
+
     #[error("invalid proof structure: {0}")]
     InvalidProofStructure(String),
 
@@ -2508,7 +2511,7 @@ pub fn verify_plain_proof(
     if !r.is_power_of_two() || !(PEARL_BASE_RANK..=1024).contains(&r) {
         return Err(VerifyError::InvalidParams(format!("invalid rank {r}")));
     }
-    if k < 16 * r || k > (1 << 16) || k % 64 != 0 {
+    if k < 16 * r || k > (1 << 16) || k % 64 != 0 || k % r != 0 {
         return Err(VerifyError::InvalidParams(format!("invalid k={k} for r={r}")));
     }
     if h * w < 32 || h * w > 256 {
@@ -2549,7 +2552,12 @@ pub fn verify_plain_proof(
         .map(|v| v as usize)
         .collect();
 
-    let derivation = SeedDerivation::from_cert_version(job.cert_version);
+    let derivation = SeedDerivation::try_from_cert_version(job.cert_version).map_err(|_| {
+        VerifyError::UnsupportedCertVersion {
+            version: job.cert_version,
+            max_supported: tominer_core::protocol::MAX_SUPPORTED_CERT_VERSION,
+        }
+    })?;
     let commitment = compute_commitment_hash(
         &job_key,
         &proof.a.proof.root,
@@ -3443,5 +3451,54 @@ mod tests {
             assert!(pat.try_to_bytes().is_err());
             assert!(!pat.is_valid());
         }
+    }
+
+    #[test]
+    fn verify_plain_proof_rejects_k_not_divisible_by_rank_and_unsupported_cert_version() {
+        let params = QualifiedProfile::SelfTestCompact.params();
+        let header_76b = [0x3Cu8; 76];
+        let cfg = MiningConfiguration::from_params(&params).unwrap();
+        let job_key = derive_job_key(&header_76b, &cfg);
+        let a_tree = ZeroMatrixMerkleTree::build_zero_tree(job_key, a_leaf_count(&params) as usize);
+        let b_tree = ZeroMatrixMerkleTree::build_zero_tree(job_key, b_leaf_count(&params) as usize);
+        let nonce_leaf = nonce_leaf_index(&params) as usize;
+        let proof = build_dense_zero_plain_proof(
+            &params, &a_tree, &b_tree, nonce_leaf, 7, 0, 0,
+        )
+        .expect("build proof");
+        let mut easy_target = [0u8; 32];
+        easy_target[2] = 0x1f;
+        easy_target[3] = 0xff;
+        let job = ActiveJob {
+            job_generation: 1,
+            job_id: "ver-check".into(),
+            header_76b,
+            target_be: easy_target,
+            clean_jobs: true,
+            cert_version: 3,
+            height: Some(1),
+            diff: Some(1.0),
+            params,
+        };
+        assert!(verify_plain_proof(&job, &proof, None).is_ok());
+
+        // Unsupported cert_version > 3 must fail with VerifyError::UnsupportedCertVersion.
+        let mut bad_ver_job = job.clone();
+        bad_ver_job.cert_version = 4;
+        assert!(matches!(
+            verify_plain_proof(&bad_ver_job, &proof, None).unwrap_err(),
+            VerifyError::UnsupportedCertVersion { version: 4, .. }
+        ));
+
+        // k divisible by 64 but NOT divisible by rank (e.g. k = 4160, r = 256) must fail InvalidParams.
+        let mut bad_k_proof = proof.clone();
+        bad_k_proof.noise_rank = 256;
+        bad_k_proof.k = 4160; // 4160 >= 16*256 (4096), 4160 % 64 == 0, but 4160 % 256 == 64 != 0
+        bad_k_proof.a.proof.total_leaves = (bad_k_proof.m * bad_k_proof.k).div_ceil(MERKLE_CHUNK_BYTES);
+        bad_k_proof.bt.proof.total_leaves = (bad_k_proof.n * bad_k_proof.k).div_ceil(MERKLE_CHUNK_BYTES);
+        assert!(matches!(
+            verify_plain_proof(&job, &bad_k_proof, None).unwrap_err(),
+            VerifyError::InvalidParams(_)
+        ));
     }
 }

@@ -66,7 +66,7 @@ __device__ __forceinline__ uint4 pack_u4(uint32_t x, uint32_t y, uint32_t z, uin
 __device__ __forceinline__ uint32_t smem_ptr_to_u32(const void* ptr) {
 #if defined(__CUDA_ARCH__)
     uint64_t addr64;
-    asm("cvta.to.shared.u64 %0, %1;" : "=l"(addr64) : "l"(ptr));
+    asm volatile("cvta.to.shared.u64 %0, %1;" : "=l"(addr64) : "l"(ptr));
     return static_cast<uint32_t>(addr64);
 #else
     (void)ptr;

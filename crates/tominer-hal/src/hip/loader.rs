@@ -24,7 +24,7 @@ pub struct HipApi {
     pub hip_device_get_pci_bus_id: FnHipDeviceGetPciBusId,
     pub hip_device_get_attribute: FnHipDeviceGetAttribute,
     pub hip_device_get_name: Option<FnHipDeviceGetName>,
-    pub hip_get_device_properties: Option<FnHipGetDeviceProperties>,
+    pub hip_get_device_properties: FnHipGetDeviceProperties,
     pub hip_device_synchronize: FnHipDeviceSynchronize,
 
     pub hip_malloc: FnHipMalloc,
@@ -150,11 +150,12 @@ impl HipApi {
             hip_device_get_pci_bus_id: load_sym!("hipDeviceGetPCIBusId", FnHipDeviceGetPciBusId),
             hip_device_get_attribute: load_sym!("hipDeviceGetAttribute", FnHipDeviceGetAttribute),
             hip_device_get_name: load_opt_sym!("hipDeviceGetName", FnHipDeviceGetName),
-            hip_get_device_properties: load_opt_sym!(
+            // Require ROCm 6.0+ `hipGetDevicePropertiesR0600` to guarantee exact layout match
+            // with `HIP_PROP_R0600_*` offsets (matching `min_driver: 6.2`).
+            hip_get_device_properties: load_sym!(
                 "hipGetDevicePropertiesR0600",
                 FnHipGetDeviceProperties
-            )
-            .or_else(|| load_opt_sym!("hipGetDeviceProperties", FnHipGetDeviceProperties)),
+            ),
             hip_device_synchronize: load_sym!("hipDeviceSynchronize", FnHipDeviceSynchronize),
 
             hip_malloc: load_sym!("hipMalloc", FnHipMalloc),

@@ -34,9 +34,9 @@ pub use ffi_seam::{verify_abi_version, PrlDeviceDesc, PrlGraphSpec, PrlPciBdf, P
 pub use mock::{MockBackend, MockDevice};
 pub use quarantine::{QuarantineConfig, QuarantineOps, QuarantineReport, VramQuarantineManager};
 pub use router::{
-    is_non_tensor_turing_pci_device, resolve_compact128_entry, resolve_role_entry,
-    select_gemm_route, specialized_lane_hint, LaneRoute, SpecializedDispatchKind,
-    SpecializedLaneHint,
+    is_non_tensor_turing_gpu, is_non_tensor_turing_pci_device, is_non_tensor_turing_sku_name,
+    resolve_compact128_candidates, resolve_compact128_entry, resolve_role_entry, select_gemm_route,
+    specialized_lane_hint, LaneRoute, SpecializedDispatchKind, SpecializedLaneHint,
 };
 pub use sync::{calibrate_os_wakeup_margin, AdaptiveEventSync, EventBackendOps};
 pub use traits::{
