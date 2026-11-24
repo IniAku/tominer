@@ -163,6 +163,19 @@ pub trait CompiledLane: Send {
     fn supports_basis_gather(&self) -> bool {
         false
     }
+    /// Returns `true` when this lane exposes the RDNA2 strided `8x16` (`base_fill=63`) rank-major
+    /// basis-gather kernel (`prl_gemm_rdna2_dot4_basis_strided_8x16`).
+    fn supports_rdna2_strided_8x16(&self) -> bool {
+        false
+    }
+    /// Returns `true` when this lane exposes RDNA3 (`gfx11xx`) packed-WMMA strided `8x16`.
+    fn supports_rdna3_wmma_packed(&self) -> bool {
+        false
+    }
+    /// Returns `true` when this lane exposes RDNA4 (`gfx12xx`) Wave64 packed-WMMA strided `8x16`.
+    fn supports_rdna4_wmma_packed(&self) -> bool {
+        false
+    }
     /// Returns `true` when this lane exposes RDNA4 WMMA variants (`Lean`/`Wave64`) (`P1-2`).
     fn supports_rdna4_variants(&self) -> bool {
         false

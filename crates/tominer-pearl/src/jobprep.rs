@@ -46,9 +46,13 @@ pub struct JobPrepOptions {
     /// Use `P0-1` rank-128 compact basis buffer sizing (`U_A`, `U_B`) instead of dense `N * K`.
     pub compact128: bool,
     /// Use rank-128 basis-only allocation (`U_A`, `U_B`, skipping dense `noise_b_t` expansion)
-    /// for backends such as AMD RDNA2 basis-gather (`prl_gemm_rdna2_dot4_basis_slice`) without
-    /// requiring strided `16x12` `compact128` geometry.
+    /// for backends such as AMD RDNA2 basis-gather (`prl_gemm_rdna2_dot4_basis_slice` /
+    /// `prl_gemm_rdna2_dot4_basis_strided_8x16`) without requiring strided `16x12` `compact128`
+    /// geometry.
     pub basis_only: bool,
+    /// Use constant `base_fill = +63` (`0x3F`) matrix base fill (enables SWAR unsigned `[0..63]`
+    /// difference packing on RDNA2 strided `8x16` as well as CUDA `compact128`).
+    pub use_base_fill_63: bool,
 }
 
 impl Default for JobPrepOptions {
@@ -60,6 +64,7 @@ impl Default for JobPrepOptions {
             cols_pattern_spec: None,
             compact128: false,
             basis_only: false,
+            use_base_fill_63: false,
         }
     }
 }
@@ -425,6 +430,23 @@ impl PreparedGpuJob {
         )
     }
 
+    /// Releases `noise_b_t_buf` early (e.g. after packing B into a backend-specific layout on
+    /// RDNA3/4) to reclaim dense `N * K` VRAM while preserving all Merkle trees and metadata.
+    pub fn release_noise_b_t(&mut self, dev: &dyn GpuDevice) {
+        if self.noise_b_t_buf.ptr != 0 {
+            let _ = dev.free_device(self.noise_b_t_buf);
+            self.noise_b_t_buf = DeviceBuf { ptr: 0, bytes: 0 };
+        }
+    }
+
+    /// Releases `noise_a_buf` early when a backend owns dedicated packed per-slot A buffers.
+    pub fn release_noise_a(&mut self, dev: &dyn GpuDevice) {
+        if self.noise_a_buf.ptr != 0 {
+            let _ = dev.free_device(self.noise_a_buf);
+            self.noise_a_buf = DeviceBuf { ptr: 0, bytes: 0 };
+        }
+    }
+
     /// Releases all GPU device buffers owned by this job.
     pub fn free_all(mut self, dev: &dyn GpuDevice) {
         self.free_inner(dev);
@@ -514,7 +536,11 @@ pub fn prepare_gpu_job_with_options(
         validate_compact128_geometry(&config, &params)?;
     }
 
-    let base_fill: i8 = if opts.compact128 { 63 } else { 0 };
+    let base_fill: i8 = if opts.compact128 || opts.use_base_fill_63 {
+        63
+    } else {
+        0
+    };
     let header_hash = compute_header_hash(header_76b);
     let job_key = derive_job_key(header_76b, &config);
     let zero_cv_cache = compute_const_cv_cache(&job_key, base_fill);
@@ -1468,6 +1494,7 @@ mod tests {
                 cols_pattern_spec: cfg.cols_pattern_spec.clone(),
                 compact128: true,
                 basis_only: false,
+                use_base_fill_63: false,
             },
         )
         .expect("full compact128 jobprep");
@@ -1485,6 +1512,7 @@ mod tests {
                 cols_pattern_spec: cfg.cols_pattern_spec,
                 compact128: true,
                 basis_only: false,
+                use_base_fill_63: false,
             },
         )
         .expect("compact compact128 jobprep");

@@ -1014,3 +1014,625 @@ void prl_gemm_rdna2_dot4_basis_slice(
         }
     }
 }
+
+// -----------------------------------------------------------------------------
+// High-Throughput RDNA2 Strided 8x16 Rank-128 Basis-Gather Kernel (`base_fill = +63`)
+// -----------------------------------------------------------------------------
+// Macro-tile: 128 M x 256 N (256 tiles/WG = 1 thread per strided 8x16 tile, 0 wave shuffles).
+// Geometry: Wave32, 256 threads/WG, 8x16 = 128 int32 accumulators per thread, exact 56 KiB LDS:
+//   [0x0000..0x4000) 16 KiB: B_stage[2][8 kw][64 slots] uint4 (slot s = cols 4s..4s+3, K-packed)
+//   [0x4000..0x8000) 16 KiB: jp[16][256]                (thread-private jackpot ring columns)
+//   [0x8000..0xC000) 16 KiB: U_A[128 rank][32] uint32   (rank-major unsigned [0..63], 4 rows/dword)
+//   [0xC000..0xE000)  8 KiB: A_stage[2][8 kw][32 slots] uint4 (slot s = rows 4s..4s+3, K-packed)
+// U_B never enters LDS as a basis: each wave streams 8 rank rows/chunk straight from L1/L2/Infinity
+// Cache via one claused `s_clause 0x7` group of `global_load_dwordx2` (SGPR row base + shared
+// `lane*8` VGPR offset, 0 VALU address ops). Expansion uses `v_xad_u32`:
+//   value = 63 + (p - q) = p + (q ^ 63)  for p, q in [0, 63]  -> 4 packed bytes in [0, 126],
+//   zero cross-byte carry/borrow, bit-identical to `(u_pos + 0x3F3F3F3F) - u_neg`.
+// 4x4 byte transposes use 8 `v_perm_b32`; all producer work (3 transposes/wave/chunk) is
+// interleaved inside the `1024 x v_dot4c_i32_i8` hot loop with ONE `s_barrier` per K=32 chunk.
+//
+// U_B row layout (produced ONLY by `prl_hip_gen_basis_b_rm`): within each 256-byte rank row of an
+// N-tile, lane L's 8-byte group holds cols {4L..4L+3} (bytes 0..3) and {128+4L..128+4L+3}
+// (bytes 4..7), so both B_stage writes (`slot L`, `slot L+32`) are bank-conflict-free `ds_write_b128`.
+//
+// Canonical strided 8x16 PeriodicPatternSpec (100% bit-exact with `pow_ref.rs` at `base_fill = 63`):
+//   - Rows: `[(1, 4), (64, 2)]` (period 128, valid offsets 0,4,..,60; `row_base = m_block + ty*4`)
+//   - Cols: `[(1, 4), (64, 4)]` (period 256, valid offsets 0,4,..,60; `col_base = n_block + tx*4`)
+//
+// Launch: grid = (ceil(n / 256), ceil(row_count / 128), batch_size), block = (256, 1, 1),
+//         dynamic LDS = 0 (57,344 B static).
+
+static __device__ __forceinline__ void lds_workgroup_barrier() {
+    // LDS-only workgroup barrier (no `buffer_gl0_inv`, keeps read-only U_B resident in L0).
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+
+static __device__ __forceinline__ void lds_workgroup_barrier_pin(
+    uint64_t& p_b, uint64_t& p_a
+) {
+    // Pass 64-bit SGPR pairs directly (no 32-bit unpack before `s_waitcnt lgkmcnt(0)`!).
+    asm volatile(
+        "s_waitcnt lgkmcnt(0)\n\ts_barrier"
+        : "+s"(p_b), "+s"(p_a)
+        :
+        : "memory"
+    );
+}
+
+static __device__ __forceinline__ uint64_t s_load_u64_sgpr(
+    const void* s_base,
+    uint32_t    s_byte_off
+) {
+    uint64_t res;
+    asm volatile(
+        "s_load_dwordx2 %0, %1, %2"
+        : "=&s"(res)
+        : "s"(s_base), "s"(s_byte_off)
+        : "memory"
+    );
+    return res;
+}
+
+static __device__ __forceinline__ void wait_vmcnt0_u2x8(
+    uint2& r0, uint2& r1, uint2& r2, uint2& r3,
+    uint2& r4, uint2& r5, uint2& r6, uint2& r7
+) {
+    // Waits for the claused U_B loads AND binds their results so no SWAR consumer is hoisted
+    // above `s_waitcnt vmcnt(0)`.
+    asm volatile(
+        "s_waitcnt vmcnt(0)"
+        : "+v"(r0), "+v"(r1), "+v"(r2), "+v"(r3),
+          "+v"(r4), "+v"(r5), "+v"(r6), "+v"(r7)
+        :
+        : "memory"
+    );
+}
+
+static __device__ __forceinline__ void global_load_b64_x8_claused(
+    const void* p0, const void* q0,
+    const void* p1, const void* q1,
+    const void* p2, const void* q2,
+    const void* p3, const void* q3,
+    uint32_t    v_byte_off,
+    uint2& r_p0, uint2& r_q0,
+    uint2& r_p1, uint2& r_q1,
+    uint2& r_p2, uint2& r_q2,
+    uint2& r_p3, uint2& r_q3
+) {
+    // One 8-load VMEM clause: SGPR row bases (`saddr`) + shared VGPR lane offset. Earlyclobber
+    // outputs never alias `v_byte_off`.
+    asm volatile(
+        "s_clause 0x7\n\t"
+        "global_load_dwordx2 %0, %8, %9\n\t"
+        "global_load_dwordx2 %1, %8, %10\n\t"
+        "global_load_dwordx2 %2, %8, %11\n\t"
+        "global_load_dwordx2 %3, %8, %12\n\t"
+        "global_load_dwordx2 %4, %8, %13\n\t"
+        "global_load_dwordx2 %5, %8, %14\n\t"
+        "global_load_dwordx2 %6, %8, %15\n\t"
+        "global_load_dwordx2 %7, %8, %16"
+        : "=&v"(r_p0), "=&v"(r_q0), "=&v"(r_p1), "=&v"(r_q1),
+          "=&v"(r_p2), "=&v"(r_q2), "=&v"(r_p3), "=&v"(r_q3)
+        : "v"(v_byte_off),
+          "s"(p0), "s"(q0), "s"(p1), "s"(q1),
+          "s"(p2), "s"(q2), "s"(p3), "s"(q3)
+    );
+}
+
+static __device__ __forceinline__ uint32_t sgpr_const_u32(uint32_t val) {
+    uint32_t r;
+    asm("s_mov_b32 %0, %1" : "=s"(r) : "i"(val));
+    return r;
+}
+
+static __device__ __forceinline__ uint4 transpose_4x4_bytes_vperm(
+    uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3
+) {
+    // in : d_j = 4 rows/cols (bytes 0..3) for K-step j
+    // out: out.c = 4 K-steps (bytes 0..3) for row/col c
+    uint32_t t0 = __builtin_amdgcn_perm(d1, d0, 0x05010400u);
+    uint32_t t1 = __builtin_amdgcn_perm(d1, d0, 0x07030602u);
+    uint32_t t2 = __builtin_amdgcn_perm(d3, d2, 0x05010400u);
+    uint32_t t3 = __builtin_amdgcn_perm(d3, d2, 0x07030602u);
+    uint4 out;
+    out.x = __builtin_amdgcn_perm(t2, t0, 0x05040100u);
+    out.y = __builtin_amdgcn_perm(t2, t0, 0x07060302u);
+    out.z = __builtin_amdgcn_perm(t3, t1, 0x05040100u);
+    out.w = __builtin_amdgcn_perm(t3, t1, 0x07060302u);
+    return out;
+}
+
+// 63 + (p - q) per byte == p + (q ^ 63) for p, q in [0, 63]  ->  single 8-byte `v_xad_u32`.
+static __device__ __forceinline__ uint32_t swar_diff_plus63(
+    uint32_t u_pos, uint32_t u_neg, uint32_t s_c3f
+) {
+    return (u_neg ^ s_c3f) + u_pos;
+}
+
+static __device__ __forceinline__ void mma_8x8_block(
+    int32_t (&acc)[8][16],
+    uint32_t c_off,
+    const uint4& a_lo,
+    const uint4& a_hi,
+    const uint4& b_lo,
+    const uint4& b_hi
+) {
+    const int32_t a[8] = {
+        static_cast<int32_t>(a_lo.x), static_cast<int32_t>(a_lo.y),
+        static_cast<int32_t>(a_lo.z), static_cast<int32_t>(a_lo.w),
+        static_cast<int32_t>(a_hi.x), static_cast<int32_t>(a_hi.y),
+        static_cast<int32_t>(a_hi.z), static_cast<int32_t>(a_hi.w)
+    };
+    const int32_t b[8] = {
+        static_cast<int32_t>(b_lo.x), static_cast<int32_t>(b_lo.y),
+        static_cast<int32_t>(b_lo.z), static_cast<int32_t>(b_lo.w),
+        static_cast<int32_t>(b_hi.x), static_cast<int32_t>(b_hi.y),
+        static_cast<int32_t>(b_hi.z), static_cast<int32_t>(b_hi.w)
+    };
+    // Quadrants in operand-arrival order (a_lo x b_lo, a_lo x b_hi, then a_hi rows).
+    #pragma unroll
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        #pragma unroll
+        for (uint32_t ci = 0u; ci < 4u; ++ci) {
+            uint32_t c = (r & 1u) ? (3u - ci) : ci;
+            acc[r][c_off + c] = prl_sdot4_nowrap(a[r], b[c], acc[r][c_off + c]);
+        }
+    }
+    #pragma unroll
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        #pragma unroll
+        for (uint32_t ci = 0u; ci < 4u; ++ci) {
+            uint32_t c = (r & 1u) ? (7u - ci) : (4u + ci);
+            acc[r][c_off + c] = prl_sdot4_nowrap(a[r], b[c], acc[r][c_off + c]);
+        }
+    }
+    #pragma unroll
+    for (uint32_t r = 4u; r < 8u; ++r) {
+        #pragma unroll
+        for (uint32_t ci = 0u; ci < 8u; ++ci) {
+            uint32_t c = (r & 1u) ? (7u - ci) : ci;
+            acc[r][c_off + c] = prl_sdot4_nowrap(a[r], b[c], acc[r][c_off + c]);
+        }
+    }
+}
+
+static __device__ __forceinline__ uint32_t fold_acc_8x16(const int32_t acc[8][16]) {
+    // XOR of all 128 accumulators: 4 independent `v_xor3_b32` chains (no RAW stalls).
+    uint32_t x0 = static_cast<uint32_t>(acc[0][0]);
+    uint32_t x1 = static_cast<uint32_t>(acc[2][0]);
+    uint32_t x2 = static_cast<uint32_t>(acc[4][0]);
+    uint32_t x3 = static_cast<uint32_t>(acc[6][0]);
+    #pragma unroll
+    for (uint32_t c = 1u; c < 15u; c += 2u) {
+        x0 = xor3_u32(x0, static_cast<uint32_t>(acc[0][c]), static_cast<uint32_t>(acc[0][c + 1u]));
+        x1 = xor3_u32(x1, static_cast<uint32_t>(acc[2][c]), static_cast<uint32_t>(acc[2][c + 1u]));
+        x2 = xor3_u32(x2, static_cast<uint32_t>(acc[4][c]), static_cast<uint32_t>(acc[4][c + 1u]));
+        x3 = xor3_u32(x3, static_cast<uint32_t>(acc[6][c]), static_cast<uint32_t>(acc[6][c + 1u]));
+    }
+    x0 = xor3_u32(x0, static_cast<uint32_t>(acc[0][15]), static_cast<uint32_t>(acc[1][0]));
+    x1 = xor3_u32(x1, static_cast<uint32_t>(acc[2][15]), static_cast<uint32_t>(acc[3][0]));
+    x2 = xor3_u32(x2, static_cast<uint32_t>(acc[4][15]), static_cast<uint32_t>(acc[5][0]));
+    x3 = xor3_u32(x3, static_cast<uint32_t>(acc[6][15]), static_cast<uint32_t>(acc[7][0]));
+    #pragma unroll
+    for (uint32_t c = 1u; c < 15u; c += 2u) {
+        x0 = xor3_u32(x0, static_cast<uint32_t>(acc[1][c]), static_cast<uint32_t>(acc[1][c + 1u]));
+        x1 = xor3_u32(x1, static_cast<uint32_t>(acc[3][c]), static_cast<uint32_t>(acc[3][c + 1u]));
+        x2 = xor3_u32(x2, static_cast<uint32_t>(acc[5][c]), static_cast<uint32_t>(acc[5][c + 1u]));
+        x3 = xor3_u32(x3, static_cast<uint32_t>(acc[7][c]), static_cast<uint32_t>(acc[7][c + 1u]));
+    }
+    x0 = xor3_u32(x0, static_cast<uint32_t>(acc[1][15]), x1);
+    x2 = xor3_u32(x2, static_cast<uint32_t>(acc[5][15]), x3);
+    x0 = xor3_u32(x0, static_cast<uint32_t>(acc[3][15]), static_cast<uint32_t>(acc[7][15]));
+    return x0 ^ x2;
+}
+
+static __device__ __forceinline__ uint32_t rotr32_b3(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+static __device__ __forceinline__ void blake3_g_compact(
+    uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d, uint32_t mx, uint32_t my
+) {
+    a = a + b + mx; d = rotr32_b3(d ^ a, 16u);
+    c = c + d;      b = rotr32_b3(b ^ c, 12u);
+    a = a + b + my; d = rotr32_b3(d ^ a, 8u);
+    c = c + d;      b = rotr32_b3(b ^ c, 7u);
+}
+
+// Compact rolled 7-round keyed BLAKE3 epilogue (~1 KiB vs ~5 KiB unrolled) so the entire
+// K=64 ping-pong kernel + epilogue stays well below RDNA2's 32 KiB L0 I$ (0 I$ evictions).
+static __device__ __forceinline__ void jackpot_hash_check_and_emit_compact(
+    const uint32_t               a_noise_seed_words[8],
+    const uint32_t               bound_le_words[8],
+    const uint32_t               jackpot_msg[16],
+    uint64_t                     nonce,
+    uint32_t                     tile_row,
+    uint32_t                     tile_col,
+    uint64_t                     job_gen,
+    HitRecord*      __restrict__ hit_ring,
+    uint32_t*       __restrict__ hit_count_ptr,
+    uint32_t                     hit_ring_cap
+) {
+    uint32_t m[16];
+    #pragma unroll
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        m[i] = jackpot_msg[i];
+    }
+
+    uint32_t s[16] = {
+        a_noise_seed_words[0], a_noise_seed_words[1], a_noise_seed_words[2], a_noise_seed_words[3],
+        a_noise_seed_words[4], a_noise_seed_words[5], a_noise_seed_words[6], a_noise_seed_words[7],
+        0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
+        0u, 0u, 64u, (1u | 2u | 8u | 16u) // CHUNK_START | CHUNK_END | ROOT | KEYED_HASH
+    };
+
+    #pragma nounroll
+    for (uint32_t r = 0u; r < 7u; ++r) {
+        blake3_g_compact(s[0], s[4], s[8],  s[12], m[0],  m[1]);
+        blake3_g_compact(s[1], s[5], s[9],  s[13], m[2],  m[3]);
+        blake3_g_compact(s[2], s[6], s[10], s[14], m[4],  m[5]);
+        blake3_g_compact(s[3], s[7], s[11], s[15], m[6],  m[7]);
+        blake3_g_compact(s[0], s[5], s[10], s[15], m[8],  m[9]);
+        blake3_g_compact(s[1], s[6], s[11], s[12], m[10], m[11]);
+        blake3_g_compact(s[2], s[7], s[8],  s[13], m[12], m[13]);
+        blake3_g_compact(s[3], s[4], s[9],  s[14], m[14], m[15]);
+        if (r < 6u) {
+            uint32_t t[16] = {
+                m[2], m[6], m[3], m[10], m[7], m[0], m[4], m[13],
+                m[1], m[11], m[12], m[5], m[9], m[14], m[15], m[8]
+            };
+            #pragma unroll
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                m[i] = t[i];
+            }
+        }
+    }
+
+    uint32_t hash_words[8];
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        hash_words[i] = s[i] ^ s[i + 8u];
+    }
+
+    if (meets_bound_le(hash_words, bound_le_words)) {
+        uint32_t slot = atomicAdd(hit_count_ptr, 1u);
+        if (slot < hit_ring_cap) {
+            HitRecord& rec = hit_ring[slot];
+            rec.nonce    = nonce;
+            rec.tile_row = tile_row;
+            rec.tile_col = tile_col;
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                tominer::blake3::store_le32(rec.ticket_digest + (i << 2), hash_words[i]);
+                rec.sample_words[i] = static_cast<int32_t>(jackpot_msg[i]);
+            }
+            rec.job_gen = job_gen;
+            rec._pad    = 0ull;
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 1)
+void prl_gemm_rdna2_dot4_basis_strided_8x16(
+    const uint8_t*  __restrict__ basis_a_rm,          // [batch_size][ceil(search_m/128)][128 rank][128 rows] u8 in [0,63]
+    const uint16_t* __restrict__ pairs_a,             // [batch_size][k] (pos | neg << 8)
+    const uint8_t*  __restrict__ basis_b_rm,          // [ceil(n/256)][128 rank][256] u8 in [0,63] (from prl_hip_gen_basis_b_rm)
+    const uint16_t* __restrict__ pairs_b,             // [k] (pos | neg << 8)
+    const uint32_t* __restrict__ a_noise_seeds_words, // [batch_size][8]
+    const uint32_t* __restrict__ bound_le_words,      // [8]
+    const uint64_t* __restrict__ nonces,              // [batch_size], or nullptr -> base_nonce + blockIdx.z
+    uint32_t                     search_m,
+    uint32_t                     n,
+    uint32_t                     k,                   // multiple of 128, >= 128
+    uint32_t                     rank,                // must be 128
+    uint32_t                     row_start,           // multiple of 128
+    uint32_t                     row_count,
+    uint32_t                     batch_size,          // == gridDim.z (>= 1)
+    uint64_t                     base_nonce,
+    uint64_t                     job_gen,
+    const uint32_t* __restrict__ cancel_epoch_ptr,    // nullable
+    uint32_t                     expected_epoch,
+    HitRecord*      __restrict__ hit_ring,
+    uint32_t*       __restrict__ hit_count_ptr,
+    uint32_t                     hit_ring_cap
+) {
+    if (rank != 128u || k == 0u || (k & 127u) != 0u || (row_start & 127u) != 0u) {
+        return;
+    }
+    const uint32_t batch_idx = blockIdx.z;
+    if (batch_idx >= batch_size) {
+        return;
+    }
+
+    // M-major CTA order (tile_m fastest): concurrently resident WGs share one 32 KiB U_B tile.
+    const uint32_t bid    = blockIdx.y * gridDim.x + blockIdx.x;
+    const uint32_t tile_n = bid / gridDim.y;
+    const uint32_t tile_m = bid - tile_n * gridDim.y;
+
+    uint32_t valid_rows_end = row_start + row_count;
+    if (search_m < valid_rows_end) {
+        valid_rows_end = search_m;
+    }
+    const uint32_t m_block_base = row_start + (tile_m << 7);
+    const uint32_t n_block_base = tile_n << 8;
+    if (m_block_base >= valid_rows_end || n_block_base >= n) {
+        return;
+    }
+
+    struct alignas(16) Strided8x16Lds {
+        uint4    b_stage[2][8][64];
+        uint32_t jp[16][256];
+        uint32_t u_a[128][32];
+        uint4    a_stage[2][8][32];
+    };
+    static_assert(sizeof(Strided8x16Lds) == 57344u, "Strided8x16Lds must be exactly 56 KiB");
+    __shared__ Strided8x16Lds s_lds;
+
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t wave_id = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const uint32_t lane    = tid & 31u;
+
+    const uint32_t num_m_tiles_total = (search_m + 127u) >> 7;
+    const uint8_t* u_a_tile_ptr = basis_a_rm
+        + static_cast<uint64_t>(batch_idx) * static_cast<uint64_t>(num_m_tiles_total) * 16384ull
+        + static_cast<uint64_t>(m_block_base >> 7) * 16384ull;
+    const void* pairs_a_base = pairs_a + static_cast<uint64_t>(batch_idx) * static_cast<uint64_t>(k);
+    const void* pairs_b_base = pairs_b;
+    const uint8_t* u_b_tile  = basis_b_rm + static_cast<uint64_t>(tile_n) * 32768ull;
+    const uint32_t lane_off8 = lane << 3;
+    const uint32_t wave_off8 = __builtin_amdgcn_readfirstlane(wave_id << 3);
+
+    const bool poll_enabled = (cancel_epoch_ptr != nullptr);
+
+    auto issue_ub_loads = [&](uint32_t px, uint32_t py,
+                              uint2& r_p0, uint2& r_q0, uint2& r_p1, uint2& r_q1,
+                              uint2& r_p2, uint2& r_q2, uint2& r_p3, uint2& r_q3)
+                              __attribute__((always_inline)) {
+        global_load_b64_x8_claused(
+            u_b_tile + ((px & 0x7Fu) << 8),         u_b_tile + (((px >> 8) & 0x7Fu) << 8),
+            u_b_tile + (((px >> 16) & 0x7Fu) << 8), u_b_tile + (((px >> 24) & 0x7Fu) << 8),
+            u_b_tile + ((py & 0x7Fu) << 8),         u_b_tile + (((py >> 8) & 0x7Fu) << 8),
+            u_b_tile + (((py >> 16) & 0x7Fu) << 8), u_b_tile + (((py >> 24) & 0x7Fu) << 8),
+            lane_off8,
+            r_p0, r_q0, r_p1, r_q1, r_p2, r_q2, r_p3, r_q3
+        );
+    };
+
+    // Hoisted SGPR constant for `v_xad_u32` (8-byte VOP3, keeps SGPRs <= 64).
+    const uint32_t s_c3f = sgpr_const_u32(0x3F3F3F3Fu);
+
+    // 1. One-shot coalesced U_A tile load (16 KiB) + zero the jackpot ring.
+    {
+        const uint4* src_u4 = reinterpret_cast<const uint4*>(u_a_tile_ptr);
+        uint4*       dst_u4 = reinterpret_cast<uint4*>(s_lds.u_a);
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            dst_u4[(i << 8) + tid] = src_u4[(i << 8) + tid];
+        }
+    }
+    #pragma unroll
+    for (uint32_t s = 0u; s < 16u; ++s) {
+        s_lds.jp[s][tid] = 0u;
+    }
+
+    // 2. Chunk-0 operands: U_B loads now; U_A gather after the U_A barrier.
+    uint64_t pb0_64 = s_load_u64_sgpr(pairs_b_base, wave_off8);
+    uint64_t pa0_64 = s_load_u64_sgpr(pairs_a_base, wave_off8);
+    lds_workgroup_barrier_pin(pb0_64, pa0_64); // U_A visible + pb0/pa0 landed!
+    {
+        const uint32_t pb0_x = static_cast<uint32_t>(pb0_64);
+        const uint32_t pb0_y = static_cast<uint32_t>(pb0_64 >> 32);
+        const uint32_t pa0_x = static_cast<uint32_t>(pa0_64);
+        const uint32_t pa0_y = static_cast<uint32_t>(pa0_64 >> 32);
+
+        uint2 ub_p0, ub_q0, ub_p1, ub_q1, ub_p2, ub_q2, ub_p3, ub_q3;
+        issue_ub_loads(pb0_x, pb0_y, ub_p0, ub_q0, ub_p1, ub_q1, ub_p2, ub_q2, ub_p3, ub_q3);
+
+        uint32_t ua_p0 = s_lds.u_a[pa0_x & 0x7Fu][lane];
+        uint32_t ua_q0 = s_lds.u_a[(pa0_x >> 8) & 0x7Fu][lane];
+        uint32_t ua_p1 = s_lds.u_a[(pa0_x >> 16) & 0x7Fu][lane];
+        uint32_t ua_q1 = s_lds.u_a[(pa0_x >> 24) & 0x7Fu][lane];
+        uint32_t ua_p2 = s_lds.u_a[pa0_y & 0x7Fu][lane];
+        uint32_t ua_q2 = s_lds.u_a[(pa0_y >> 8) & 0x7Fu][lane];
+        uint32_t ua_p3 = s_lds.u_a[(pa0_y >> 16) & 0x7Fu][lane];
+        uint32_t ua_q3 = s_lds.u_a[(pa0_y >> 24) & 0x7Fu][lane];
+        s_lds.a_stage[0][wave_id][lane] = transpose_4x4_bytes_vperm(
+            swar_diff_plus63(ua_p0, ua_q0, s_c3f), swar_diff_plus63(ua_p1, ua_q1, s_c3f),
+            swar_diff_plus63(ua_p2, ua_q2, s_c3f), swar_diff_plus63(ua_p3, ua_q3, s_c3f)
+        );
+        wait_vmcnt0_u2x8(ub_p0, ub_q0, ub_p1, ub_q1, ub_p2, ub_q2, ub_p3, ub_q3);
+        s_lds.b_stage[0][wave_id][lane] = transpose_4x4_bytes_vperm(
+            swar_diff_plus63(ub_p0.x, ub_q0.x, s_c3f), swar_diff_plus63(ub_p1.x, ub_q1.x, s_c3f),
+            swar_diff_plus63(ub_p2.x, ub_q2.x, s_c3f), swar_diff_plus63(ub_p3.x, ub_q3.x, s_c3f)
+        );
+        s_lds.b_stage[0][wave_id][lane + 32u] = transpose_4x4_bytes_vperm(
+            swar_diff_plus63(ub_p0.y, ub_q0.y, s_c3f), swar_diff_plus63(ub_p1.y, ub_q1.y, s_c3f),
+            swar_diff_plus63(ub_p2.y, ub_q2.y, s_c3f), swar_diff_plus63(ub_p3.y, ub_q3.y, s_c3f)
+        );
+    }
+
+    // 8x4 Wave32 tile mapping (wave covers 8 ty x 4 tx): conflict-free `ds_read_b128` on A and B.
+    const uint32_t ty = ((wave_id >> 2) << 3) | (lane >> 2); // 0..15
+    const uint32_t tx = ((wave_id & 3u) << 2) | (lane & 3u);  // 0..15
+
+    int32_t acc[8][16];
+    #pragma unroll
+    for (uint32_t r = 0u; r < 8u; ++r) {
+        #pragma unroll
+        for (uint32_t c = 0u; c < 16u; ++c) {
+            acc[r][c] = 0;
+        }
+    }
+
+    const uint32_t num_chunks = __builtin_amdgcn_readfirstlane(k >> 5); // K=32 per chunk
+    const uint32_t last_chunk = __builtin_amdgcn_readfirstlane(num_chunks - 1u);
+
+    // Loop-carried prefetched pairs (for the chunk after the one being computed).
+    const uint32_t off1 = __builtin_amdgcn_readfirstlane(64u + wave_off8);
+    uint64_t pb_cur = s_load_u64_sgpr(pairs_b_base, off1);
+    uint64_t pa_cur = s_load_u64_sgpr(pairs_a_base, off1);
+    lds_workgroup_barrier_pin(pb_cur, pa_cur);
+
+    // One K=32 chunk with compile-time ping-pong stages (`cur_st`, `nxt_st`) so all 48
+    // `ds_read_b128` and 3 `ds_write_b128` fold their stage bases into 16-bit immediate offsets
+    // (ZERO dynamic stage-address VALU!).
+    auto run_chunk_k32 = [&](uint32_t cur_st, uint32_t nxt_st,
+                             uint32_t chunk_id) __attribute__((always_inline)) {
+        // kw = 0 operands first (consumption order) so dot4 starts right after the barrier.
+        uint4 a_lo[2], a_hi[2];
+        a_lo[0]  = s_lds.a_stage[cur_st][0][ty + 0u];
+        uint4 b0 = s_lds.b_stage[cur_st][0][tx + 0u];
+        uint4 b1 = s_lds.b_stage[cur_st][0][tx + 16u];
+        a_hi[0]  = s_lds.a_stage[cur_st][0][ty + 16u];
+        uint4 b2 = s_lds.b_stage[cur_st][0][tx + 32u];
+        uint4 b3 = s_lds.b_stage[cur_st][0][tx + 48u];
+
+        const uint32_t pbx = static_cast<uint32_t>(pb_cur);
+        const uint32_t pby = static_cast<uint32_t>(pb_cur >> 32);
+        const uint32_t pax = static_cast<uint32_t>(pa_cur);
+        const uint32_t pay = static_cast<uint32_t>(pa_cur >> 32);
+
+        uint2 ub_p0{}, ub_q0{}, ub_p1{}, ub_q1{}, ub_p2{}, ub_q2{}, ub_p3{}, ub_q3{};
+        uint32_t ua_p0 = 0u, ua_q0 = 0u, ua_p1 = 0u, ua_q1 = 0u;
+        uint32_t ua_p2 = 0u, ua_q2 = 0u, ua_p3 = 0u, ua_q3 = 0u;
+        asm volatile("" ::: "memory");
+
+        #pragma unroll
+        for (uint32_t kw = 0u; kw < 8u; ++kw) {
+            const uint32_t cur_ab = kw & 1u;
+            const uint32_t nxt_ab = cur_ab ^ 1u;
+
+            mma_8x8_block(acc, 0u, a_lo[cur_ab], a_hi[cur_ab], b0, b1);
+
+            if (kw == 0u) {
+                // Next-chunk U_B: one 8-load clause, ~512+ dot4/SIMD ahead of its use at kw = 4.
+                issue_ub_loads(pbx, pby, ub_p0, ub_q0, ub_p1, ub_q1, ub_p2, ub_q2, ub_p3, ub_q3);
+            }
+            if (kw < 7u) {
+                const uint32_t nkw = kw + 1u;
+                a_lo[nxt_ab] = s_lds.a_stage[cur_st][nkw][ty + 0u];
+                b0           = s_lds.b_stage[cur_st][nkw][tx + 0u];
+                b1           = s_lds.b_stage[cur_st][nkw][tx + 16u];
+                a_hi[nxt_ab] = s_lds.a_stage[cur_st][nkw][ty + 16u];
+            }
+            if (kw == 1u) {
+                // Next-chunk U_A gather (8 x ds_read_b32, 4 rows each).
+                ua_p0 = s_lds.u_a[pax & 0x7Fu][lane];
+                ua_q0 = s_lds.u_a[(pax >> 8) & 0x7Fu][lane];
+                ua_p1 = s_lds.u_a[(pax >> 16) & 0x7Fu][lane];
+                ua_q1 = s_lds.u_a[(pax >> 24) & 0x7Fu][lane];
+                ua_p2 = s_lds.u_a[pay & 0x7Fu][lane];
+                ua_q2 = s_lds.u_a[(pay >> 8) & 0x7Fu][lane];
+                ua_p3 = s_lds.u_a[(pay >> 16) & 0x7Fu][lane];
+                ua_q3 = s_lds.u_a[(pay >> 24) & 0x7Fu][lane];
+            }
+            if (kw == 2u) {
+                s_lds.a_stage[nxt_st][wave_id][lane] = transpose_4x4_bytes_vperm(
+                    swar_diff_plus63(ua_p0, ua_q0, s_c3f), swar_diff_plus63(ua_p1, ua_q1, s_c3f),
+                    swar_diff_plus63(ua_p2, ua_q2, s_c3f), swar_diff_plus63(ua_p3, ua_q3, s_c3f)
+                );
+            }
+            if (kw == 4u) {
+                wait_vmcnt0_u2x8(ub_p0, ub_q0, ub_p1, ub_q1, ub_p2, ub_q2, ub_p3, ub_q3);
+                s_lds.b_stage[nxt_st][wave_id][lane] = transpose_4x4_bytes_vperm(
+                    swar_diff_plus63(ub_p0.x, ub_q0.x, s_c3f), swar_diff_plus63(ub_p1.x, ub_q1.x, s_c3f),
+                    swar_diff_plus63(ub_p2.x, ub_q2.x, s_c3f), swar_diff_plus63(ub_p3.x, ub_q3.x, s_c3f)
+                );
+            }
+            if (kw == 6u) {
+                s_lds.b_stage[nxt_st][wave_id][lane + 32u] = transpose_4x4_bytes_vperm(
+                    swar_diff_plus63(ub_p0.y, ub_q0.y, s_c3f), swar_diff_plus63(ub_p1.y, ub_q1.y, s_c3f),
+                    swar_diff_plus63(ub_p2.y, ub_q2.y, s_c3f), swar_diff_plus63(ub_p3.y, ub_q3.y, s_c3f)
+                );
+            }
+            if (kw == 7u) {
+                // Prefetch pairs for `chunk_id + 2` after all `kw = 7` LDS reads were issued at
+                // `kw = 6`, hiding SMEM latency behind the final 64 `v_dot4c` without blocking LDS.
+                uint32_t c2;
+                asm("s_min_u32 %0, %1, %2" : "=s"(c2) : "s"(chunk_id + 2u), "s"(last_chunk));
+                const uint32_t off2 = __builtin_amdgcn_readfirstlane((c2 << 6) + wave_off8);
+                pb_cur = s_load_u64_sgpr(pairs_b_base, off2);
+                pa_cur = s_load_u64_sgpr(pairs_a_base, off2);
+            }
+
+            mma_8x8_block(acc, 8u, a_lo[cur_ab], a_hi[cur_ab], b2, b3);
+
+            if (kw < 7u) {
+                const uint32_t nkw = kw + 1u;
+                b2 = s_lds.b_stage[cur_st][nkw][tx + 32u];
+                b3 = s_lds.b_stage[cur_st][nkw][tx + 48u];
+            }
+            asm volatile("" ::: "memory");
+        }
+    };
+
+    // Main loop: 2-chunk explicit ping-pong (K=64/iter, ~11 KiB loop + ~1 KiB compact epilogue
+    // << 32 KiB L0 I$ — zero I$ conflict misses across 2 resident WGs/WGP and zero dynamic
+    // stage-address VALU; `k` is guaranteed a multiple of 128).
+    uint32_t slice_idx_mod16 = 0u;
+    uint32_t cancelled       = 0u;
+
+    for (uint32_t chunk = 0u; chunk < num_chunks; chunk += 2u) {
+        run_chunk_k32(0u, 1u, chunk + 0u);
+        lds_workgroup_barrier_pin(pb_cur, pa_cur);
+
+        run_chunk_k32(1u, 0u, chunk + 1u);
+
+        // Every K=128 slice: fold all 128 cumulative accumulators into this thread's jp column.
+        // Issue `prev` load before `fold_acc_8x16` and pin `folded` so LDS hides behind 64 `v_xor3`.
+        if (((chunk + 2u) & 3u) == 0u) {
+            const uint32_t prev = s_lds.jp[slice_idx_mod16][tid];
+            uint32_t folded     = fold_acc_8x16(acc);
+            asm volatile("" : "+v"(folded));
+            s_lds.jp[slice_idx_mod16][tid] = rotl32(prev, 13u) ^ folded;
+            slice_idx_mod16 = (slice_idx_mod16 + 1u) & 15u;
+
+            // Optional cooperative cancellation probe every 8 slices (K=1024); exits via the single
+            // loop backedge so LLVM keeps a clean 1-exit loop without header flag branches.
+            if (poll_enabled && ((chunk & 31u) == 30u)) {
+                if (__builtin_amdgcn_readfirstlane(__atomic_load_n(cancel_epoch_ptr, __ATOMIC_RELAXED))
+                    != expected_epoch) {
+                    cancelled = 1u;
+                    chunk     = num_chunks - 2u;
+                }
+            }
+        }
+
+        lds_workgroup_barrier_pin(pb_cur, pa_cur);
+    }
+
+    if (cancelled != 0u) {
+        return;
+    }
+
+    // Epilogue: all 256 threads hash their own strided 8x16 tile (100% utilization).
+    //   rows: row_base + {0..3, 64..67}; cols: col_base + {0..3, 64..67, 128..131, 192..195}
+    const uint32_t row_base = m_block_base + (ty << 2);
+    const uint32_t col_base = n_block_base + (tx << 2);
+    if (row_base + 67u < valid_rows_end && col_base + 195u < n) {
+        if (poll_enabled && __atomic_load_n(cancel_epoch_ptr, __ATOMIC_RELAXED) != expected_epoch) {
+            return;
+        }
+        const uint32_t* seed_ptr = a_noise_seeds_words + static_cast<uint64_t>(batch_idx) * 8ull;
+        uint32_t seed_a[8];
+        uint32_t bound_le[8];
+        #pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            seed_a[i]   = __builtin_amdgcn_readfirstlane(seed_ptr[i]);
+            bound_le[i] = __builtin_amdgcn_readfirstlane(bound_le_words[i]);
+        }
+        uint32_t jp_msg[16];
+        #pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            jp_msg[i] = s_lds.jp[i][tid];
+        }
+        const uint64_t my_nonce = (nonces != nullptr)
+            ? nonces[batch_idx]
+            : (base_nonce + static_cast<uint64_t>(batch_idx));
+        jackpot_hash_check_and_emit_compact(
+            seed_a, bound_le, jp_msg, my_nonce, row_base, col_base, job_gen,
+            hit_ring, hit_count_ptr, hit_ring_cap
+        );
+    }
+}

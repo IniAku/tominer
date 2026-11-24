@@ -639,6 +639,22 @@ impl GpuDevice for MockDevice {
         };
 
         let hint = specialized_lane_hint(&self.identity);
+        let supports_rdna2_strided_8x16 = matches!(
+            self.identity.arch,
+            GpuArch::AmdGfx {
+                major: 10,
+                minor: 3,
+                ..
+            }
+        );
+        let supports_rdna3_wmma_packed = matches!(
+            self.identity.arch,
+            GpuArch::AmdGfx { major: 11, .. }
+        );
+        let supports_rdna4_wmma_packed = matches!(
+            self.identity.arch,
+            GpuArch::AmdGfx { major: 12, .. }
+        );
         Ok(Box::new(MockLane {
             artifact_id: gemm_entry.artifact_id.clone(),
             gemm_symbol: gemm_entry.primary_gemm_symbol("prl_gemm_rdna2_dot4_slice"),
@@ -649,6 +665,9 @@ impl GpuDevice for MockDevice {
             },
             requires_extended_selftest: route.requires_extended_selftest || used_fallback,
             supports_basis_gather: hint.supports_rdna2_basis_gather,
+            supports_rdna2_strided_8x16,
+            supports_rdna3_wmma_packed,
+            supports_rdna4_wmma_packed,
             supports_rdna4_variants: hint.supports_rdna4_variants,
             jobprep_mod,
             gemm_mod,
@@ -791,6 +810,9 @@ pub struct MockLane {
     profile: LaneProfile,
     requires_extended_selftest: bool,
     supports_basis_gather: bool,
+    supports_rdna2_strided_8x16: bool,
+    supports_rdna3_wmma_packed: bool,
+    supports_rdna4_wmma_packed: bool,
     supports_rdna4_variants: bool,
     jobprep_mod: ModuleHandle,
     gemm_mod: ModuleHandle,
@@ -838,6 +860,18 @@ impl CompiledLane for MockLane {
 
     fn supports_basis_gather(&self) -> bool {
         self.supports_basis_gather
+    }
+
+    fn supports_rdna2_strided_8x16(&self) -> bool {
+        self.supports_rdna2_strided_8x16
+    }
+
+    fn supports_rdna3_wmma_packed(&self) -> bool {
+        self.supports_rdna3_wmma_packed
+    }
+
+    fn supports_rdna4_wmma_packed(&self) -> bool {
+        self.supports_rdna4_wmma_packed
     }
 
     fn supports_rdna4_variants(&self) -> bool {

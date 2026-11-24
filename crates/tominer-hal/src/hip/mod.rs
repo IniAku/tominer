@@ -1301,18 +1301,60 @@ impl GpuDevice for HipDevice {
             gemm_mod
         };
 
-        let supports_basis_gather = matches!(
+        let is_rdna2 = matches!(
             self.identity.arch,
             GpuArch::AmdGfx {
                 major: 10,
                 minor: 3,
                 ..
             }
-        ) && self
-            .get_function(gemm_mod, HIP_SYMBOL_RDNA2_BASIS_SLICE)
-            .is_ok()
+        );
+        let supports_basis_gather = is_rdna2
+            && self
+                .get_function(gemm_mod, HIP_SYMBOL_RDNA2_BASIS_SLICE)
+                .is_ok()
             && self
                 .get_function(jobprep_mod, HIP_SYMBOL_GEN_BASIS_B)
+                .is_ok();
+        let supports_rdna2_strided_8x16 = is_rdna2
+            && self
+                .get_function(gemm_mod, HIP_SYMBOL_RDNA2_BASIS_STRIDED_8X16)
+                .is_ok()
+            && self
+                .get_function(jobprep_mod, HIP_SYMBOL_GEN_BASIS_B_RM)
+                .is_ok()
+            && self
+                .get_function(jobprep_mod, HIP_SYMBOL_SEEDS_PACK_A_RM)
+                .is_ok()
+            && self
+                .get_function(jobprep_mod, HIP_SYMBOL_GEN_PAIRS)
+                .is_ok()
+            && self
+                .get_function(jobprep_mod, "prl_jobprep_const_leaf_cvs")
+                .is_ok();
+        let supports_rdna3_wmma_packed = matches!(
+            self.identity.arch,
+            GpuArch::AmdGfx { major: 11, .. }
+        ) && self
+            .get_function(gemm_mod, HIP_SYMBOL_RDNA3_WMMA_STRIDED_8X16)
+            .is_ok()
+            && self
+                .get_function(jobprep_mod, HIP_SYMBOL_PACK_B_RDNA3_K16)
+                .is_ok()
+            && self
+                .get_function(jobprep_mod, HIP_SYMBOL_GEN_PACK_A_RDNA3_K16)
+                .is_ok();
+        let supports_rdna4_wmma_packed = matches!(
+            self.identity.arch,
+            GpuArch::AmdGfx { major: 12, .. }
+        ) && self
+            .get_function(gemm_mod, HIP_SYMBOL_RDNA4_WMMA_W64_STRIDED_8X16)
+            .is_ok()
+            && self
+                .get_function(jobprep_mod, HIP_SYMBOL_PACK_B_RDNA4_K64)
+                .is_ok()
+            && self
+                .get_function(jobprep_mod, HIP_SYMBOL_GEN_PACK_A_RDNA4_K64)
                 .is_ok();
 
         Ok(Box::new(HipLane {
@@ -1324,6 +1366,9 @@ impl GpuDevice for HipDevice {
             profile,
             requires_extended_selftest: extended_selftest,
             supports_basis_gather,
+            supports_rdna2_strided_8x16,
+            supports_rdna3_wmma_packed,
+            supports_rdna4_wmma_packed,
             jobprep_mod,
             gemm_mod,
             challenge_mod,
@@ -1358,13 +1403,22 @@ impl GpuDevice for HipDevice {
 /// and `gemm_rdna34_wmma.hip`.
 pub const HIP_SYMBOL_RDNA2_DENSE_SLICE: &str = "prl_gemm_rdna2_dot4_slice";
 pub const HIP_SYMBOL_RDNA2_BASIS_SLICE: &str = "prl_gemm_rdna2_dot4_basis_slice";
+pub const HIP_SYMBOL_RDNA2_BASIS_STRIDED_8X16: &str = "prl_gemm_rdna2_dot4_basis_strided_8x16";
 pub const HIP_SYMBOL_RDNA34_WMMA_SLICE: &str = "prl_gemm_rdna34_wmma_slice";
+pub const HIP_SYMBOL_RDNA3_WMMA_STRIDED_8X16: &str = "prl_gemm_rdna3_wmma_strided_8x16";
 pub const HIP_SYMBOL_RDNA4_LEAN_SLICE: &str = "prl_gemm_rdna4_wmma_lean_slice";
 pub const HIP_SYMBOL_RDNA4_WAVE64_SLICE: &str = "prl_gemm_rdna4_wmma_wave64_slice";
+pub const HIP_SYMBOL_RDNA4_WMMA_W64_STRIDED_8X16: &str = "prl_gemm_rdna4_wmma_w64_strided_8x16";
 pub const HIP_SYMBOL_GEN_BASIS_B: &str = "prl_hip_gen_basis_b";
+pub const HIP_SYMBOL_GEN_BASIS_B_RM: &str = "prl_hip_gen_basis_b_rm";
 pub const HIP_SYMBOL_GEN_PAIRS: &str = "prl_hip_gen_pairs";
 pub const HIP_SYMBOL_SEEDS_PACK_A: &str = "prl_hip_seeds_pack_a";
+pub const HIP_SYMBOL_SEEDS_PACK_A_RM: &str = "prl_hip_seeds_pack_a_rm";
 pub const HIP_SYMBOL_PACK_B_KMAJOR: &str = "prl_hip_pack_b_kmajor";
+pub const HIP_SYMBOL_PACK_B_RDNA3_K16: &str = "prl_hip_pack_b_rdna3_k16";
+pub const HIP_SYMBOL_GEN_PACK_A_RDNA3_K16: &str = "prl_hip_gen_pack_a_rdna3_k16";
+pub const HIP_SYMBOL_PACK_B_RDNA4_K64: &str = "prl_hip_pack_b_rdna4_k64";
+pub const HIP_SYMBOL_GEN_PACK_A_RDNA4_K64: &str = "prl_hip_gen_pack_a_rdna4_k64";
 
 /// Selects the primary 19-arg dense NoisyGEMM entry point from a verified `.prlkb` entry,
 /// ensuring multi-symbol HSACOs (basis-gather / RDNA4 variants) never displace the 19-arg ABI.
@@ -1769,6 +1823,580 @@ pub fn launch_hip_rdna4_variant_slice(
     unsafe { dev.launch_kernel(func, dims, 0, stream, &mut params) }
 }
 
+/// Byte size for rank-major RDNA2 `U_B` buffer (`ceil(num_cols / 256) * rank * 256`).
+pub const fn rdna2_basis_b_rm_bytes(num_cols: u32, rank: u32) -> usize {
+    (num_cols.div_ceil(256) as usize)
+        .saturating_mul(rank as usize)
+        .saturating_mul(256)
+}
+
+/// Byte size for rank-major RDNA2 `U_A` buffer (`batch_size * ceil(search_m / 128) * rank * 128`).
+pub const fn rdna2_basis_a_rm_bytes(search_m: u32, rank: u32, batch_size: u32) -> usize {
+    (batch_size as usize)
+        .saturating_mul(search_m.div_ceil(128) as usize)
+        .saturating_mul(rank as usize)
+        .saturating_mul(128)
+}
+
+/// Argument bundle for launching RDNA2 strided `8x16` (`base_fill=63`) rank-major basis GEMM
+/// (`prl_gemm_rdna2_dot4_basis_strided_8x16`, 21-arg ABI).
+#[derive(Debug, Clone, Copy)]
+pub struct HipRdna2BasisStrided8x16Args {
+    pub basis_a_rm_ptr: u64,
+    pub pairs_a_ptr: u64,
+    pub basis_b_rm_ptr: u64,
+    pub pairs_b_ptr: u64,
+    pub a_noise_seeds_ptr: u64,
+    pub bound_le_ptr: u64,
+    /// Optional `[batch_size]` device array of `uint64_t` nonces (`0` -> `base_nonce + blockIdx.z`).
+    pub nonces_ptr: u64,
+    pub search_m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub rank: u32,
+    pub row_start: u32,
+    pub row_count: u32,
+    pub batch_size: u32,
+    pub base_nonce: u64,
+    pub job_gen: u64,
+    pub cancel_epoch_ptr: u64,
+    pub expected_epoch: u32,
+    pub hit_ring_ptr: u64,
+    pub hit_count_ptr: u64,
+    pub hit_ring_cap: u32,
+}
+
+/// Argument bundle for launching RDNA3 (`prl_gemm_rdna3_wmma_strided_8x16`) or RDNA4
+/// (`prl_gemm_rdna4_wmma_w64_strided_8x16`) packed-WMMA strided `8x16` GEMM (18-arg ABI).
+#[derive(Debug, Clone, Copy)]
+pub struct HipWmmaStrided8x16Args {
+    pub a_packed_ptr: u64,
+    pub b_packed_ptr: u64,
+    pub a_noise_seeds_ptr: u64,
+    pub bound_le_ptr: u64,
+    pub nonces_ptr: u64,
+    pub search_m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub rank: u32,
+    pub row_start: u32,
+    pub row_count: u32,
+    pub batch_size: u32,
+    pub job_gen: u64,
+    pub cancel_epoch_ptr: u64,
+    pub expected_epoch: u32,
+    pub hit_ring_ptr: u64,
+    pub hit_count_ptr: u64,
+    pub hit_ring_cap: u32,
+}
+
+/// Launches `prl_hip_gen_basis_b_rm` to generate tile-blocked rank-major unsigned `[0..63]` `U_B`
+/// (`ceil(num_cols / 256) * rank * 256` bytes) for `prl_gemm_rdna2_dot4_basis_strided_8x16`.
+pub fn launch_hip_gen_basis_b_rm(
+    dev: &dyn GpuDevice,
+    jobprep_mod: ModuleHandle,
+    stream: StreamHandle,
+    b_key_buf: DeviceBuf,
+    num_cols: u32,
+    rank: u32,
+    out_basis_b_rm: DeviceBuf,
+) -> Result<(), HalError> {
+    if rank == 0 || (rank & 31) != 0 {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_gen_basis_b_rm requires non-zero multiple-of-32 rank, got {rank}"
+        )));
+    }
+    let needed = rdna2_basis_b_rm_bytes(num_cols, rank);
+    if out_basis_b_rm.bytes < needed {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_gen_basis_b_rm output buffer too small: {} < {needed}",
+            out_basis_b_rm.bytes
+        )));
+    }
+    let func = dev.get_function(jobprep_mod, HIP_SYMBOL_GEN_BASIS_B_RM)?;
+    let grid_x = num_cols.div_ceil(256).max(1);
+
+    let mut arg_key = b_key_buf.ptr;
+    let mut arg_cols = num_cols;
+    let mut arg_rank = rank;
+    let mut arg_out = out_basis_b_rm.ptr;
+    let mut params: [*mut c_void; 4] = [
+        (&mut arg_key as *mut u64).cast(),
+        (&mut arg_cols as *mut u32).cast(),
+        (&mut arg_rank as *mut u32).cast(),
+        (&mut arg_out as *mut u64).cast(),
+    ];
+    // SAFETY: `params` strictly matches `prl_hip_gen_basis_b_rm(const uint32_t*, uint32_t, uint32_t, uint8_t*)`.
+    unsafe { dev.launch_kernel(func, LaunchDims::linear(grid_x, 256), 0, stream, &mut params) }
+}
+
+/// Launches fused `prl_hip_seeds_pack_a_rm` to generate batched rank-major unsigned `[0..63]` `U_A`
+/// and/or `pairs_a` for `prl_gemm_rdna2_dot4_basis_strided_8x16`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_hip_seeds_pack_a_rm(
+    dev: &dyn GpuDevice,
+    jobprep_mod: ModuleHandle,
+    stream: StreamHandle,
+    a_keys_buf: DeviceBuf,
+    search_m: u32,
+    k: u32,
+    rank: u32,
+    batch_size: u32,
+    out_basis_a_rm: Option<DeviceBuf>,
+    out_pairs_a: Option<DeviceBuf>,
+) -> Result<(), HalError> {
+    if rank == 0 || rank > 256 || (rank & 31) != 0 || batch_size == 0 {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_seeds_pack_a_rm invalid args: rank={rank}, batch_size={batch_size}"
+        )));
+    }
+    let num_m_tiles = out_basis_a_rm
+        .map(|buf| {
+            let needed = rdna2_basis_a_rm_bytes(search_m, rank, batch_size);
+            if buf.bytes < needed {
+                Err(HalError::InvalidArg(format!(
+                    "prl_hip_seeds_pack_a_rm basis_a_rm buffer too small: {} < {needed}",
+                    buf.bytes
+                )))
+            } else {
+                Ok(search_m.div_ceil(128))
+            }
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let num_pair_wgs = out_pairs_a
+        .map(|buf| {
+            let needed = (batch_size as usize) * (k as usize) * 2;
+            if buf.bytes < needed {
+                Err(HalError::InvalidArg(format!(
+                    "prl_hip_seeds_pack_a_rm pairs_a buffer too small: {} < {needed}",
+                    buf.bytes
+                )))
+            } else {
+                Ok(k.div_ceil(8).div_ceil(256))
+            }
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let grid_x = num_m_tiles + num_pair_wgs;
+    if grid_x == 0 {
+        return Ok(());
+    }
+
+    let func = dev.get_function(jobprep_mod, HIP_SYMBOL_SEEDS_PACK_A_RM)?;
+    let dims = LaunchDims {
+        grid: [grid_x, 1, batch_size],
+        block: [256, 1, 1],
+    };
+    let mut arg_keys = a_keys_buf.ptr;
+    let mut arg_m = search_m;
+    let mut arg_k = k;
+    let mut arg_rank = rank;
+    let mut arg_basis_a = out_basis_a_rm.map_or(0, |b| b.ptr);
+    let mut arg_pairs_a = out_pairs_a.map_or(0, |b| b.ptr);
+    let mut params: [*mut c_void; 6] = [
+        (&mut arg_keys as *mut u64).cast(),
+        (&mut arg_m as *mut u32).cast(),
+        (&mut arg_k as *mut u32).cast(),
+        (&mut arg_rank as *mut u32).cast(),
+        (&mut arg_basis_a as *mut u64).cast(),
+        (&mut arg_pairs_a as *mut u64).cast(),
+    ];
+    // SAFETY: `params` strictly matches `prl_hip_seeds_pack_a_rm(const uint32_t*, uint32_t, uint32_t, uint32_t, uint8_t*, uint16_t*)`.
+    unsafe { dev.launch_kernel(func, dims, 0, stream, &mut params) }
+}
+
+/// Launches the 21-arg RDNA2 strided `8x16` (`base_fill=63`) rank-major basis GEMM kernel
+/// `prl_gemm_rdna2_dot4_basis_strided_8x16` (`128x256` macro-tile, 256 threads/WG).
+pub fn launch_hip_rdna2_basis_strided_8x16(
+    dev: &dyn GpuDevice,
+    func: FunctionHandle,
+    stream: StreamHandle,
+    args: &HipRdna2BasisStrided8x16Args,
+) -> Result<(), HalError> {
+    if args.rank != 128
+        || args.k < 128
+        || (args.k & 127) != 0
+        || (args.row_start & 127) != 0
+        || args.row_count == 0
+        || args.batch_size == 0
+    {
+        return Err(HalError::InvalidArg(format!(
+            "prl_gemm_rdna2_dot4_basis_strided_8x16 invalid args: rank={} k={} row_start={} row_count={} batch={}",
+            args.rank, args.k, args.row_start, args.row_count, args.batch_size
+        )));
+    }
+    let dims = LaunchDims {
+        grid: [
+            args.n.div_ceil(256).max(1),
+            args.row_count.div_ceil(128).max(1),
+            args.batch_size,
+        ],
+        block: [256, 1, 1],
+    };
+
+    let mut a_basis_a = args.basis_a_rm_ptr;
+    let mut a_pairs_a = args.pairs_a_ptr;
+    let mut a_basis_b = args.basis_b_rm_ptr;
+    let mut a_pairs_b = args.pairs_b_ptr;
+    let mut a_seeds = args.a_noise_seeds_ptr;
+    let mut a_bound = args.bound_le_ptr;
+    let mut a_nonces = args.nonces_ptr;
+    let mut a_sm = args.search_m;
+    let mut a_n = args.n;
+    let mut a_k = args.k;
+    let mut a_rank = args.rank;
+    let mut a_rstart = args.row_start;
+    let mut a_rcount = args.row_count;
+    let mut a_batch = args.batch_size;
+    let mut a_base_nonce = args.base_nonce;
+    let mut a_jgen = args.job_gen;
+    let mut a_cptr = args.cancel_epoch_ptr;
+    let mut a_cepoch = args.expected_epoch;
+    let mut a_ring = args.hit_ring_ptr;
+    let mut a_hcnt = args.hit_count_ptr;
+    let mut a_hcap = args.hit_ring_cap;
+
+    let mut params: [*mut c_void; 21] = [
+        (&mut a_basis_a as *mut u64).cast(),
+        (&mut a_pairs_a as *mut u64).cast(),
+        (&mut a_basis_b as *mut u64).cast(),
+        (&mut a_pairs_b as *mut u64).cast(),
+        (&mut a_seeds as *mut u64).cast(),
+        (&mut a_bound as *mut u64).cast(),
+        (&mut a_nonces as *mut u64).cast(),
+        (&mut a_sm as *mut u32).cast(),
+        (&mut a_n as *mut u32).cast(),
+        (&mut a_k as *mut u32).cast(),
+        (&mut a_rank as *mut u32).cast(),
+        (&mut a_rstart as *mut u32).cast(),
+        (&mut a_rcount as *mut u32).cast(),
+        (&mut a_batch as *mut u32).cast(),
+        (&mut a_base_nonce as *mut u64).cast(),
+        (&mut a_jgen as *mut u64).cast(),
+        (&mut a_cptr as *mut u64).cast(),
+        (&mut a_cepoch as *mut u32).cast(),
+        (&mut a_ring as *mut u64).cast(),
+        (&mut a_hcnt as *mut u64).cast(),
+        (&mut a_hcap as *mut u32).cast(),
+    ];
+    // SAFETY: `params` strictly matches the 21-arg C ABI of `prl_gemm_rdna2_dot4_basis_strided_8x16`.
+    unsafe { dev.launch_kernel(func, dims, 0, stream, &mut params) }
+}
+
+/// Launches `prl_hip_pack_b_rdna3_k16` once per job to pack dense `noise_b_t` (`n * k` bytes) into
+/// RDNA3 Wave32 `16x16` K-panels (`n % 32 == 0, k % 128 == 0`).
+pub fn launch_hip_pack_b_rdna3_k16(
+    dev: &dyn GpuDevice,
+    jobprep_mod: ModuleHandle,
+    stream: StreamHandle,
+    noise_b_t: DeviceBuf,
+    n: u32,
+    k: u32,
+    out_b_packed: DeviceBuf,
+) -> Result<(), HalError> {
+    if n < 32 || (n & 31) != 0 || k < 128 || (k & 127) != 0 {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_pack_b_rdna3_k16 requires n%32==0 and k%128==0, got n={n} k={k}"
+        )));
+    }
+    let needed = (n as usize) * (k as usize);
+    if out_b_packed.bytes < needed {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_pack_b_rdna3_k16 output buffer too small: {} < {needed}",
+            out_b_packed.bytes
+        )));
+    }
+    let func = dev.get_function(jobprep_mod, HIP_SYMBOL_PACK_B_RDNA3_K16)?;
+    let dims = LaunchDims {
+        grid: [n >> 5, k >> 7, 1],
+        block: [256, 1, 1],
+    };
+    let mut arg_src = noise_b_t.ptr;
+    let mut arg_n = n;
+    let mut arg_k = k;
+    let mut arg_dst = out_b_packed.ptr;
+    let mut params: [*mut c_void; 4] = [
+        (&mut arg_src as *mut u64).cast(),
+        (&mut arg_n as *mut u32).cast(),
+        (&mut arg_k as *mut u32).cast(),
+        (&mut arg_dst as *mut u64).cast(),
+    ];
+    // SAFETY: `params` strictly matches `prl_hip_pack_b_rdna3_k16(const int8_t*, uint32_t, uint32_t, int8_t*)`.
+    unsafe { dev.launch_kernel(func, dims, 0, stream, &mut params) }
+}
+
+/// Launches fused `prl_hip_gen_pack_a_rdna3_k16` per nonce/batch to generate and pack `A` into
+/// RDNA3 Wave32 `128x32` K-panels (`search_m % 128 == 0, k % 32 == 0`, power-of-two `rank in 32..=1024`).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_hip_gen_pack_a_rdna3_k16(
+    dev: &dyn GpuDevice,
+    jobprep_mod: ModuleHandle,
+    stream: StreamHandle,
+    a_keys_buf: DeviceBuf,
+    search_m: u32,
+    k: u32,
+    rank: u32,
+    batch_size: u32,
+    out_a_packed: DeviceBuf,
+) -> Result<(), HalError> {
+    if search_m < 128
+        || (search_m & 127) != 0
+        || k < 32
+        || (k & 31) != 0
+        || !(32..=1024).contains(&rank)
+        || !rank.is_power_of_two()
+        || batch_size == 0
+    {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_gen_pack_a_rdna3_k16 invalid args: search_m={search_m} k={k} rank={rank} batch={batch_size}"
+        )));
+    }
+    let needed = (batch_size as usize) * (search_m as usize) * (k as usize);
+    if out_a_packed.bytes < needed {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_gen_pack_a_rdna3_k16 output buffer too small: {} < {needed}",
+            out_a_packed.bytes
+        )));
+    }
+    let func = dev.get_function(jobprep_mod, HIP_SYMBOL_GEN_PACK_A_RDNA3_K16)?;
+    let dims = LaunchDims {
+        grid: [search_m >> 4, 1, batch_size],
+        block: [256, 1, 1],
+    };
+    let mut arg_keys = a_keys_buf.ptr;
+    let mut arg_sm = search_m;
+    let mut arg_k = k;
+    let mut arg_rank = rank;
+    let mut arg_batch = batch_size;
+    let mut arg_out = out_a_packed.ptr;
+    let mut params: [*mut c_void; 6] = [
+        (&mut arg_keys as *mut u64).cast(),
+        (&mut arg_sm as *mut u32).cast(),
+        (&mut arg_k as *mut u32).cast(),
+        (&mut arg_rank as *mut u32).cast(),
+        (&mut arg_batch as *mut u32).cast(),
+        (&mut arg_out as *mut u64).cast(),
+    ];
+    // SAFETY: `params` strictly matches `prl_hip_gen_pack_a_rdna3_k16(const uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, int8_t*)`.
+    unsafe { dev.launch_kernel(func, dims, 0, stream, &mut params) }
+}
+
+/// Launches `prl_hip_pack_b_rdna4_k64` once per job to pack dense `noise_b_t` (`n * k` bytes) into
+/// RDNA4 Wave64 `16x64` quad-step K-panels (`n % 64 == 0, k % 64 == 0`).
+pub fn launch_hip_pack_b_rdna4_k64(
+    dev: &dyn GpuDevice,
+    jobprep_mod: ModuleHandle,
+    stream: StreamHandle,
+    noise_b_t: DeviceBuf,
+    n: u32,
+    k: u32,
+    out_b_packed: DeviceBuf,
+) -> Result<(), HalError> {
+    if n < 64 || (n & 63) != 0 || k < 64 || (k & 63) != 0 {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_pack_b_rdna4_k64 requires n%64==0 and k%64==0, got n={n} k={k}"
+        )));
+    }
+    let needed = (n as usize) * (k as usize);
+    if out_b_packed.bytes < needed {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_pack_b_rdna4_k64 output buffer too small: {} < {needed}",
+            out_b_packed.bytes
+        )));
+    }
+    let func = dev.get_function(jobprep_mod, HIP_SYMBOL_PACK_B_RDNA4_K64)?;
+    let dims = LaunchDims {
+        grid: [n >> 6, k >> 6, 1],
+        block: [256, 1, 1],
+    };
+    let mut arg_src = noise_b_t.ptr;
+    let mut arg_n = n;
+    let mut arg_k = k;
+    let mut arg_dst = out_b_packed.ptr;
+    let mut params: [*mut c_void; 4] = [
+        (&mut arg_src as *mut u64).cast(),
+        (&mut arg_n as *mut u32).cast(),
+        (&mut arg_k as *mut u32).cast(),
+        (&mut arg_dst as *mut u64).cast(),
+    ];
+    // SAFETY: `params` strictly matches `prl_hip_pack_b_rdna4_k64(const int8_t*, uint32_t, uint32_t, int8_t*)`.
+    unsafe { dev.launch_kernel(func, dims, 0, stream, &mut params) }
+}
+
+/// Launches fused `prl_hip_gen_pack_a_rdna4_k64` per nonce/batch to generate and pack `A` into
+/// RDNA4 Wave64 `256x64` quad-step K-panels (`search_m % 256 == 0, k % 64 == 0`, power-of-two `rank in 32..=1024`).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_hip_gen_pack_a_rdna4_k64(
+    dev: &dyn GpuDevice,
+    jobprep_mod: ModuleHandle,
+    stream: StreamHandle,
+    a_keys_buf: DeviceBuf,
+    search_m: u32,
+    k: u32,
+    rank: u32,
+    batch_size: u32,
+    out_a_packed: DeviceBuf,
+) -> Result<(), HalError> {
+    if search_m < 256
+        || (search_m & 255) != 0
+        || k < 64
+        || (k & 63) != 0
+        || !(32..=1024).contains(&rank)
+        || !rank.is_power_of_two()
+        || batch_size == 0
+    {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_gen_pack_a_rdna4_k64 invalid args: search_m={search_m} k={k} rank={rank} batch={batch_size}"
+        )));
+    }
+    let needed = (batch_size as usize) * (search_m as usize) * (k as usize);
+    if out_a_packed.bytes < needed {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_gen_pack_a_rdna4_k64 output buffer too small: {} < {needed}",
+            out_a_packed.bytes
+        )));
+    }
+    let func = dev.get_function(jobprep_mod, HIP_SYMBOL_GEN_PACK_A_RDNA4_K64)?;
+    let dims = LaunchDims {
+        grid: [search_m >> 4, 1, batch_size],
+        block: [256, 1, 1],
+    };
+    let mut arg_keys = a_keys_buf.ptr;
+    let mut arg_sm = search_m;
+    let mut arg_k = k;
+    let mut arg_rank = rank;
+    let mut arg_batch = batch_size;
+    let mut arg_out = out_a_packed.ptr;
+    let mut params: [*mut c_void; 6] = [
+        (&mut arg_keys as *mut u64).cast(),
+        (&mut arg_sm as *mut u32).cast(),
+        (&mut arg_k as *mut u32).cast(),
+        (&mut arg_rank as *mut u32).cast(),
+        (&mut arg_batch as *mut u32).cast(),
+        (&mut arg_out as *mut u64).cast(),
+    ];
+    // SAFETY: `params` strictly matches `prl_hip_gen_pack_a_rdna4_k64(const uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, int8_t*)`.
+    unsafe { dev.launch_kernel(func, dims, 0, stream, &mut params) }
+}
+
+/// Shared 18-arg launch helper for `prl_gemm_rdna3_wmma_strided_8x16` and
+/// `prl_gemm_rdna4_wmma_w64_strided_8x16`.
+fn launch_hip_wmma_strided_common(
+    dev: &dyn GpuDevice,
+    func: FunctionHandle,
+    dims: LaunchDims,
+    stream: StreamHandle,
+    args: &HipWmmaStrided8x16Args,
+) -> Result<(), HalError> {
+    let mut a_ap = args.a_packed_ptr;
+    let mut a_bp = args.b_packed_ptr;
+    let mut a_seeds = args.a_noise_seeds_ptr;
+    let mut a_bound = args.bound_le_ptr;
+    let mut a_nonces = args.nonces_ptr;
+    let mut a_sm = args.search_m;
+    let mut a_n = args.n;
+    let mut a_k = args.k;
+    let mut a_rank = args.rank;
+    let mut a_rstart = args.row_start;
+    let mut a_rcount = args.row_count;
+    let mut a_batch = args.batch_size;
+    let mut a_jgen = args.job_gen;
+    let mut a_cptr = args.cancel_epoch_ptr;
+    let mut a_cepoch = args.expected_epoch;
+    let mut a_ring = args.hit_ring_ptr;
+    let mut a_hcnt = args.hit_count_ptr;
+    let mut a_hcap = args.hit_ring_cap;
+
+    let mut params: [*mut c_void; 18] = [
+        (&mut a_ap as *mut u64).cast(),
+        (&mut a_bp as *mut u64).cast(),
+        (&mut a_seeds as *mut u64).cast(),
+        (&mut a_bound as *mut u64).cast(),
+        (&mut a_nonces as *mut u64).cast(),
+        (&mut a_sm as *mut u32).cast(),
+        (&mut a_n as *mut u32).cast(),
+        (&mut a_k as *mut u32).cast(),
+        (&mut a_rank as *mut u32).cast(),
+        (&mut a_rstart as *mut u32).cast(),
+        (&mut a_rcount as *mut u32).cast(),
+        (&mut a_batch as *mut u32).cast(),
+        (&mut a_jgen as *mut u64).cast(),
+        (&mut a_cptr as *mut u64).cast(),
+        (&mut a_cepoch as *mut u32).cast(),
+        (&mut a_ring as *mut u64).cast(),
+        (&mut a_hcnt as *mut u64).cast(),
+        (&mut a_hcap as *mut u32).cast(),
+    ];
+    // SAFETY: `params` strictly matches the 18-arg C ABI of `prl_gemm_rdna3_wmma_strided_8x16`
+    // and `prl_gemm_rdna4_wmma_w64_strided_8x16`.
+    unsafe { dev.launch_kernel(func, dims, 0, stream, &mut params) }
+}
+
+/// Launches RDNA3 (`gfx11xx`) Wave32 packed-WMMA strided `8x16` (`128x256` macro-tile, 256 th/WG).
+pub fn launch_hip_rdna3_wmma_strided_8x16(
+    dev: &dyn GpuDevice,
+    func: FunctionHandle,
+    stream: StreamHandle,
+    args: &HipWmmaStrided8x16Args,
+) -> Result<(), HalError> {
+    if args.search_m < 128
+        || (args.search_m & 127) != 0
+        || (args.row_start & 127) != 0
+        || args.row_count == 0
+        || (args.row_count & 127) != 0
+        || args.n < 256
+        || (args.n & 255) != 0
+        || args.k < 128
+        || (args.k & 127) != 0
+        || args.rank < 128
+        || !args.rank.is_power_of_two()
+        || args.batch_size == 0
+    {
+        return Err(HalError::InvalidArg(format!(
+            "prl_gemm_rdna3_wmma_strided_8x16 invalid args: search_m={} n={} k={} rank={} row_start={} row_count={} batch={}",
+            args.search_m, args.n, args.k, args.rank, args.row_start, args.row_count, args.batch_size
+        )));
+    }
+    let dims = LaunchDims {
+        grid: [args.n >> 8, args.row_count >> 7, args.batch_size],
+        block: [256, 1, 1],
+    };
+    launch_hip_wmma_strided_common(dev, func, dims, stream, args)
+}
+
+/// Launches RDNA4 (`gfx12xx`) Wave64 packed-WMMA strided `8x16` (`256x256` macro-tile, 512 th/WG).
+pub fn launch_hip_rdna4_wmma_w64_strided_8x16(
+    dev: &dyn GpuDevice,
+    func: FunctionHandle,
+    stream: StreamHandle,
+    args: &HipWmmaStrided8x16Args,
+) -> Result<(), HalError> {
+    if args.search_m < 256
+        || (args.search_m & 255) != 0
+        || (args.row_start & 255) != 0
+        || args.row_count == 0
+        || (args.row_count & 255) != 0
+        || args.n < 256
+        || (args.n & 255) != 0
+        || args.k < 128
+        || (args.k & 127) != 0
+        || args.rank < 128
+        || !args.rank.is_power_of_two()
+        || args.batch_size == 0
+    {
+        return Err(HalError::InvalidArg(format!(
+            "prl_gemm_rdna4_wmma_w64_strided_8x16 invalid args: search_m={} n={} k={} rank={} row_start={} row_count={} batch={}",
+            args.search_m, args.n, args.k, args.rank, args.row_start, args.row_count, args.batch_size
+        )));
+    }
+    let dims = LaunchDims {
+        grid: [args.n >> 8, args.row_count >> 8, args.batch_size],
+        block: [512, 1, 1],
+    };
+    launch_hip_wmma_strided_common(dev, func, dims, stream, args)
+}
+
 /// Loaded AMD HIP `CompiledLane`.
 pub struct HipLane {
     api: Arc<HipApi>,
@@ -1779,6 +2407,9 @@ pub struct HipLane {
     profile: LaneProfile,
     requires_extended_selftest: bool,
     supports_basis_gather: bool,
+    supports_rdna2_strided_8x16: bool,
+    supports_rdna3_wmma_packed: bool,
+    supports_rdna4_wmma_packed: bool,
     jobprep_mod: ModuleHandle,
     gemm_mod: ModuleHandle,
     challenge_mod: ModuleHandle,
@@ -1856,6 +2487,18 @@ impl CompiledLane for HipLane {
 
     fn supports_basis_gather(&self) -> bool {
         self.supports_basis_gather
+    }
+
+    fn supports_rdna2_strided_8x16(&self) -> bool {
+        self.supports_rdna2_strided_8x16
+    }
+
+    fn supports_rdna3_wmma_packed(&self) -> bool {
+        self.supports_rdna3_wmma_packed
+    }
+
+    fn supports_rdna4_wmma_packed(&self) -> bool {
+        self.supports_rdna4_wmma_packed
     }
 
     fn supports_rdna4_variants(&self) -> bool {

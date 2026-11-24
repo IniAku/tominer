@@ -75,6 +75,130 @@ __device__ __forceinline__ uint32_t fold_i32x4(int32x4_t v) {
     );
 }
 
+__device__ __forceinline__ uint32_t prl_xor3_hw(uint32_t a, uint32_t b, uint32_t c) {
+    uint32_t d;
+    asm("v_xor3_b32 %0, %1, %2, %3" : "=v"(d) : "v"(a), "v"(b), "v"(c));
+    return d;
+}
+
+// 4-way interleaved `v_xor3_b32` reduction of 128 `int32` accumulators (`8 x 2 x int32x8_t`)
+// 4-way interleaved `v_xor3_b32` reduction of 128 `int32` accumulators (`8 x 2 x int32x8_t`)
+// with ZERO `s_delay_alu` dependency stalls (`63` `v_xor3_b32` + `1` final XOR).
+__device__ __forceinline__ uint32_t fold_128_rdna3_4way(const int32x8_t acc[8][2]) {
+    uint32_t w[128];
+    #pragma unroll
+    for (uint32_t m = 0u; m < 8u; ++m) {
+        #pragma unroll
+        for (uint32_t n = 0u; n < 2u; ++n) {
+            uint32_t base = (m * 2u + n) * 8u;
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                w[base + i] = static_cast<uint32_t>(acc[m][n][i]);
+            }
+        }
+    }
+    uint32_t x0 = prl_xor3_hw(w[0], w[1], w[2]);
+    uint32_t x1 = prl_xor3_hw(w[3], w[4], w[5]);
+    uint32_t x2 = prl_xor3_hw(w[6], w[7], w[8]);
+    uint32_t x3 = prl_xor3_hw(w[9], w[10], w[11]);
+    #pragma unroll
+    for (uint32_t p = 0u; p < 58u; ++p) {
+        uint32_t a = w[12u + 2u * p];
+        uint32_t b = w[12u + 2u * p + 1u];
+        uint32_t lane4 = p & 3u;
+        if (lane4 == 0u)      { x0 = prl_xor3_hw(x0, a, b); }
+        else if (lane4 == 1u) { x1 = prl_xor3_hw(x1, a, b); }
+        else if (lane4 == 2u) { x2 = prl_xor3_hw(x2, a, b); }
+        else                  { x3 = prl_xor3_hw(x3, a, b); }
+    }
+    x0 = prl_xor3_hw(x0, x1, x2);
+    return x0 ^ x3;
+}
+
+// 4-way interleaved `v_xor3_b32` reduction of 128 `int32` accumulators (`8 x 4 x int32x4_t`)
+// plus `init_word` (`rotl32(old_jp, 13)`) in exactly `64` `v_xor3_b32` with ZERO `s_delay_alu`.
+__device__ __forceinline__ uint32_t fold_128_rdna4_4way_with_init(
+    const int32x4_t acc[8][4],
+    uint32_t        init_word
+) {
+    uint32_t w[128];
+    #pragma unroll
+    for (uint32_t m = 0u; m < 8u; ++m) {
+        #pragma unroll
+        for (uint32_t n = 0u; n < 4u; ++n) {
+            uint32_t base = (m * 4u + n) * 4u;
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                w[base + i] = static_cast<uint32_t>(acc[m][n][i]);
+            }
+        }
+    }
+    uint32_t x0 = prl_xor3_hw(w[0], w[1], w[2]);
+    uint32_t x1 = prl_xor3_hw(w[3], w[4], w[5]);
+    uint32_t x2 = prl_xor3_hw(w[6], w[7], w[8]);
+    uint32_t x3 = prl_xor3_hw(w[9], w[10], w[11]);
+    #pragma unroll
+    for (uint32_t p = 0u; p < 58u; ++p) {
+        uint32_t a = w[12u + 2u * p];
+        uint32_t b = w[12u + 2u * p + 1u];
+        uint32_t lane4 = p & 3u;
+        if (lane4 == 0u)      { x0 = prl_xor3_hw(x0, a, b); }
+        else if (lane4 == 1u) { x1 = prl_xor3_hw(x1, a, b); }
+        else if (lane4 == 2u) { x2 = prl_xor3_hw(x2, a, b); }
+        else                  { x3 = prl_xor3_hw(x3, a, b); }
+    }
+    x0 = prl_xor3_hw(x0, x1, x2);
+    return prl_xor3_hw(x0, x3, init_word);
+}
+
+using prl_global_i8_t = const int8_t __attribute__((address_space(1)));
+using prl_global_u4_t = const uint4 __attribute__((address_space(1)));
+
+__device__ __forceinline__ prl_global_i8_t* prl_uniform_global_ptr(const int8_t* p) {
+    uint64_t bits = reinterpret_cast<uint64_t>(p);
+    uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(bits));
+    uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(bits >> 32));
+    return reinterpret_cast<prl_global_i8_t*>(
+        static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32)
+    );
+}
+
+__device__ __forceinline__ prl_global_i8_t* prl_advance_global_ptr(
+    prl_global_i8_t* p,
+    uint64_t         byte_delta
+) {
+    uint64_t bits = reinterpret_cast<uint64_t>(p) + byte_delta;
+    uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(bits));
+    uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(bits >> 32));
+    return reinterpret_cast<prl_global_i8_t*>(
+        static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32)
+    );
+}
+
+// Compiler-tracked `global_load_b128` via `address_space(1)` (SGPR base + 32-bit VGPR index +
+// immediate byte offset). Keeping `v_u4_idx` 32-bit (not 64-bit) enables AMDGPU `saddr` mode:
+// `global_load_b128 dst, voff, s[base] offset:imm_bytes` with `0` `v_add_co` and full
+// `SIInsertWaitcnts` dependency tracking!
+__device__ __forceinline__ uint4 prl_gload_b128(
+    prl_global_i8_t* s_base,
+    uint32_t         v_u4_idx,
+    uint32_t         imm_bytes
+) {
+    return reinterpret_cast<prl_global_u4_t*>(s_base + imm_bytes)[v_u4_idx];
+}
+
+__device__ __forceinline__ int32x4_t prl_gload_i32x4(
+    prl_global_i8_t* s_base,
+    uint32_t         v_u4_idx,
+    uint32_t         imm_bytes
+) {
+    uint4 v = prl_gload_b128(s_base, v_u4_idx, imm_bytes);
+    return int32x4_t{
+        static_cast<int32_t>(v.x), static_cast<int32_t>(v.y),
+        static_cast<int32_t>(v.z), static_cast<int32_t>(v.w)
+    };
+}
+
 // =============================================================================
 // WAVE32 TRANSLATION UNIT (RDNA3 `gfx11xx` + RDNA4 `gfx12xx` Standard & Lean)
 // =============================================================================
@@ -1002,6 +1126,298 @@ void prl_gemm_rdna4_wmma_lean_slice(
 }
 #endif // PRL_TARGET_GFX12
 
+// -----------------------------------------------------------------------------
+// RDNA3 (`gfx1100`/`gfx1101`/`gfx1102`/`gfx1103`): High-AI Strided `8x16` WMMA
+// -----------------------------------------------------------------------------
+// Wave32, `256` th/WG (`1` M-wave x `8` N-waves), `128x256` macro-tile, `8M x 2N = 16`
+// WMMAs/wave (`128` acc VGPRs), `20 KiB` A-only LDS (`0` B-LDS!), direct `B` Global/L2/IC ->
+// VGPR streaming (`global_load_b128`), full `K=128` unrolled loop (`128` `v_wmma_i32_16x16x16_iu8`),
+// swapped WMMA operands (`D_wmma = B * A^T`) -> 1 lane = 1 canonical strided `8x16` tile
+// (`0` `ds_bpermute_b32`, 100% 256/256 epilogue BLAKE3 utilization).
+//
+// Canonical `PeriodicPatternSpec` (verified against `pow_ref.rs`):
+//   - Rows: `[(16, 8)]`  (period `128`, valid offsets `0..15` mod 128; `tile_row = m_base + lane16`)
+//   - Cols: `[(2, 16)]`  (period `32`,  valid offsets `0, 1` mod 32;  `tile_col = n_base + w*32 + half`)
+//
+// Expects `a_packed` from `prl_hip_gen_pack_a_rdna3_k16` and `b_packed` from
+// `prl_hip_pack_b_rdna3_k16`. Supports multi-nonce batching via `blockIdx.z` (`batch_size >= 1`).
+// Launch: grid = (n / 256, row_count / 128, batch_size), block = (256, 1, 1).
+#if defined(PRL_TARGET_GFX11)
+__device__ __forceinline__ void prl_gfx11_lds_barrier() {
+    // Synchronize LDS stores/loads across the workgroup WITHOUT draining global `vmcnt`
+    // prefetches or invalidating the GL0 vector cache (`buffer_gl0_inv`) on read-only A/B.
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+
+extern "C" __global__ __launch_bounds__(256, 2)
+void prl_gemm_rdna3_wmma_strided_8x16(
+    const int8_t*   __restrict__ a_packed,
+    const int8_t*   __restrict__ b_packed,
+    const uint32_t* __restrict__ a_noise_seeds_words,
+    const uint32_t* __restrict__ bound_le_words,
+    const uint64_t* __restrict__ nonces,
+    uint32_t                     search_m,
+    uint32_t                     n,
+    uint32_t                     k,
+    uint32_t                     rank,
+    uint32_t                     row_start,
+    uint32_t                     row_count,
+    uint32_t                     batch_size,
+    uint64_t                     job_gen,
+    const uint32_t* __restrict__ cancel_epoch_ptr,
+    uint32_t                     expected_epoch,
+    HitRecord*      __restrict__ hit_ring,
+    uint32_t*       __restrict__ hit_count_ptr,
+    uint32_t                     hit_ring_cap
+) {
+    uint32_t b_idx = blockIdx.z;
+    if (b_idx >= batch_size || k == 0u || (k & 127u) != 0u || rank < 128u || (rank & (rank - 1u)) != 0u) {
+        return;
+    }
+
+    uint32_t valid_rows_end = row_start + row_count;
+    if (search_m < valid_rows_end) {
+        valid_rows_end = search_m;
+    }
+
+    uint32_t tile_m = 0u, tile_n = 0u;
+    prl_swizzle_cta_mn(tile_m, tile_n);
+    uint32_t macro_row_base = row_start + (tile_m << 7);
+    uint32_t macro_col_base = tile_n << 8;
+    if (macro_row_base >= valid_rows_end || macro_col_base >= n) {
+        return;
+    }
+
+    // Exact `20,480 B` (`20.0 KiB`) static LDS -> 2 WGs/CU (8 waves/SIMD = 50% occ).
+    // `jp[12][256]` is slot-major so `jp[slot][tid]` has 0 bank conflicts; slots `12..15` stay in 4 VGPRs.
+    __shared__ alignas(16) struct {
+        uint32_t jp[12][256];      // [0x0000..0x3000) 12 KiB
+        uint4    a_stage[2][256];  // [0x3000..0x5000)  8 KiB (`2` stages x `128 rows x 32 K`)
+    } s_mem;
+
+    uint32_t tid     = threadIdx.x; // 0..255
+    uint32_t wave_id = __builtin_amdgcn_readfirstlane(tid >> 5); // uniform 0..7 in SGPR!
+    uint32_t lane16  = tid & 15u;   // 0..15
+
+    #pragma unroll
+    for (uint32_t s = 0u; s < 12u; ++s) {
+        s_mem.jp[s][tid] = 0u;
+    }
+    uint32_t jp12 = 0u, jp13 = 0u, jp14 = 0u, jp15 = 0u;
+
+    uint32_t num_m128 = search_m >> 7;
+    uint32_t num_k16  = k >> 4;
+    uint32_t num_k32  = k >> 5;
+    uint32_t m128     = macro_row_base >> 7;
+    uint32_t n32      = (macro_col_base >> 5) + wave_id;
+
+    // Uniform 64-bit SGPR global (`address_space(1)`) base pointers + 32-bit VGPR offsets!
+    prl_global_i8_t* a_base = prl_uniform_global_ptr(
+        a_packed + ((static_cast<uint64_t>(b_idx) * static_cast<uint64_t>(num_m128) + m128)
+                    * static_cast<uint64_t>(num_k32)) * 4096ull
+    );
+    prl_global_i8_t* b_base = prl_uniform_global_ptr(
+        b_packed + (static_cast<uint64_t>(n32) * static_cast<uint64_t>(num_k16)) * 512ull
+    );
+
+    uint32_t a_idx = tid & 255u;   // 0..255 (`a_idx << 4` in 0..4080 B; 32-bit for `saddr`!)
+    uint32_t b_idx_u4 = lane16;    // 0..15  (`b_idx_u4 << 4` in 0..240 B; 32-bit for `saddr`!)
+
+    auto load_a_lds = [&](uint32_t st, uint32_t ks, uint32_t m_i) -> int32x4_t {
+        uint4 v = s_mem.a_stage[st][(ks << 7) + (m_i << 4) + b_idx_u4];
+        return int32x4_t{
+            static_cast<int32_t>(v.x), static_cast<int32_t>(v.y),
+            static_cast<int32_t>(v.z), static_cast<int32_t>(v.w)
+        };
+    };
+
+    int32x8_t acc[8][2];
+    #pragma unroll
+    for (uint32_t m_i = 0u; m_i < 8u; ++m_i) {
+        acc[m_i][0] = {0, 0, 0, 0, 0, 0, 0, 0};
+        acc[m_i][1] = {0, 0, 0, 0, 0, 0, 0, 0};
+    }
+
+    auto compute_k16 = [&](uint32_t st, uint32_t ks, int32x4_t b0, int32x4_t b1) __attribute__((always_inline)) {
+        // 4+4 M-tile double-buffering with last-loaded-first consumption (`b1` before `b0`,
+        // `a3` before `a0`, `a7` before `a4`): ONLY 2 `s_waitcnt` per K16 step (`16` per K=128!),
+        // `a4..a7` hidden behind 4 WMMAs (`64` cycles), peak A live set `<= 24` VGPRs (`<= 192` total!).
+        int32x4_t a0 = load_a_lds(st, ks, 0u);
+        int32x4_t a1 = load_a_lds(st, ks, 1u);
+        int32x4_t a2 = load_a_lds(st, ks, 2u);
+        int32x4_t a3 = load_a_lds(st, ks, 3u);
+        __builtin_amdgcn_sched_barrier(0);
+        acc[3][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b1, true, a3, acc[3][1], false);
+        acc[3][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b0, true, a3, acc[3][0], false);
+        acc[2][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b1, true, a2, acc[2][1], false);
+        acc[2][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b0, true, a2, acc[2][0], false);
+        __builtin_amdgcn_sched_barrier(0);
+        int32x4_t a4 = load_a_lds(st, ks, 4u);
+        int32x4_t a5 = load_a_lds(st, ks, 5u);
+        int32x4_t a6 = load_a_lds(st, ks, 6u);
+        int32x4_t a7 = load_a_lds(st, ks, 7u);
+        __builtin_amdgcn_sched_barrier(0);
+        acc[1][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b1, true, a1, acc[1][1], false);
+        acc[1][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b0, true, a1, acc[1][0], false);
+        acc[0][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b1, true, a0, acc[0][1], false);
+        acc[0][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b0, true, a0, acc[0][0], false);
+        __builtin_amdgcn_sched_barrier(0);
+        acc[7][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b1, true, a7, acc[7][1], false);
+        acc[7][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b0, true, a7, acc[7][0], false);
+        acc[6][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b1, true, a6, acc[6][1], false);
+        acc[6][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b0, true, a6, acc[6][0], false);
+        acc[5][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b1, true, a5, acc[5][1], false);
+        acc[5][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b0, true, a5, acc[5][0], false);
+        acc[4][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b1, true, a4, acc[4][1], false);
+        acc[4][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b0, true, a4, acc[4][0], false);
+        __builtin_amdgcn_sched_barrier(0);
+    };
+
+    auto fold_and_update_jp = [&](uint32_t& s_idx) __attribute__((always_inline)) {
+        uint32_t xored = fold_128_rdna3_4way(acc);
+        uint32_t slot  = __builtin_amdgcn_readfirstlane(s_idx & 15u);
+        if (slot < 12u) {
+            uint32_t old = s_mem.jp[slot][a_idx];
+            s_mem.jp[slot][a_idx] = rotl32(old, 13u) ^ xored;
+        } else {
+            // Rotating 4-VGPR ring (`jp12` is always the active slot when `slot in 12..15`);
+            // returns to exact `(S12,S13,S14,S15)` every 4 updates (epilogue handles partial).
+            uint32_t nxt = rotl32(jp12, 13u) ^ xored;
+            jp12 = jp13;
+            jp13 = jp14;
+            jp14 = jp15;
+            jp15 = nxt;
+        }
+        s_idx = __builtin_amdgcn_readfirstlane(s_idx + 1u);
+    };
+
+    // Prologue: load first K=32 of A into stage 0 and first K=16 of B into `b_cur`.
+    s_mem.a_stage[0][a_idx] = prl_gload_b128(a_base, a_idx, 0u);
+    int32x4_t b_cur0 = prl_gload_i32x4(b_base, b_idx_u4, 0u);
+    int32x4_t b_cur1 = prl_gload_i32x4(b_base, b_idx_u4, 256u);
+    prl_gfx11_lds_barrier();
+
+    uint32_t num_slices       = k >> 7;
+    uint32_t last_slice       = num_slices - 1u;
+    uint32_t rank_slices_mask = (rank >> 7) - 1u;
+    uint32_t slice_idx        = 0u;
+    uint32_t cancelled        = 0u;
+    bool     check_cancel     = (cancel_epoch_ptr != nullptr);
+
+    // Hot loop: slices `0 .. num_slices - 2` (unconditional next-slice prefetches, ZERO
+    // `has_next_slice` branches, single clean back-edge!).
+    for (uint32_t s = 0u; s < last_slice; ++s) {
+        #pragma unroll
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            uint32_t st  = c & 1u;
+            uint32_t nst = st ^ 1u;
+            a_base = prl_advance_global_ptr(a_base, 4096ull);
+
+            uint4 next_a = prl_gload_b128(a_base, a_idx, 0u);
+
+            // ── ks = 0: prefetch `b_nxt0/1` for `ks = 1`, compute 16 WMMAs with `b_cur0/1` ──
+            int32x4_t b_nxt0 = prl_gload_i32x4(b_base, b_idx_u4, (2u * c + 1u) * 512u + 0u);
+            int32x4_t b_nxt1 = prl_gload_i32x4(b_base, b_idx_u4, (2u * c + 1u) * 512u + 256u);
+            compute_k16(st, 0u, b_cur0, b_cur1);
+
+            // ── ks = 1: prefetch `b_cur0/1` for next chunk's `ks = 0`, compute 16 WMMAs ──
+            if (c < 3u) {
+                b_cur0 = prl_gload_i32x4(b_base, b_idx_u4, (2u * c + 2u) * 512u + 0u);
+                b_cur1 = prl_gload_i32x4(b_base, b_idx_u4, (2u * c + 2u) * 512u + 256u);
+            } else {
+                b_base = prl_advance_global_ptr(b_base, 4096ull);
+                b_cur0 = prl_gload_i32x4(b_base, b_idx_u4, 0u);
+                b_cur1 = prl_gload_i32x4(b_base, b_idx_u4, 256u);
+            }
+            compute_k16(st, 1u, b_nxt0, b_nxt1);
+
+            if (c == 3u && (((s + 1u) & rank_slices_mask) == 0u)) {
+                fold_and_update_jp(slice_idx);
+            }
+
+            s_mem.a_stage[nst][a_idx] = next_a;
+            prl_gfx11_lds_barrier();
+        }
+
+        if (check_cancel && ((s & 7u) == 7u)) {
+            uint32_t cur_epoch = __builtin_amdgcn_readfirstlane(
+                __atomic_load_n(cancel_epoch_ptr, __ATOMIC_RELAXED)
+            );
+            if (cur_epoch != expected_epoch) {
+                cancelled = 1u;
+                s = last_slice; // single-exit termination on loop back-edge
+            }
+        }
+    }
+
+    if (cancelled != 0u) {
+        return;
+    }
+
+    // Peeled final slice (`s == num_slices - 1`, no out-of-bounds next-slice prefetches).
+    #pragma unroll
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        uint32_t st  = c & 1u;
+        uint32_t nst = st ^ 1u;
+        uint4 next_a;
+        if (c < 3u) {
+            a_base = prl_advance_global_ptr(a_base, 4096ull);
+            next_a = prl_gload_b128(a_base, a_idx, 0u);
+        }
+        int32x4_t b_nxt0 = prl_gload_i32x4(b_base, b_idx_u4, (2u * c + 1u) * 512u + 0u);
+        int32x4_t b_nxt1 = prl_gload_i32x4(b_base, b_idx_u4, (2u * c + 1u) * 512u + 256u);
+        compute_k16(st, 0u, b_cur0, b_cur1);
+        if (c < 3u) {
+            b_cur0 = prl_gload_i32x4(b_base, b_idx_u4, (2u * c + 2u) * 512u + 0u);
+            b_cur1 = prl_gload_i32x4(b_base, b_idx_u4, (2u * c + 2u) * 512u + 256u);
+        }
+        compute_k16(st, 1u, b_nxt0, b_nxt1);
+        if (c < 3u) {
+            s_mem.a_stage[nst][a_idx] = next_a;
+            prl_gfx11_lds_barrier();
+        } else if ((num_slices & rank_slices_mask) == 0u) {
+            fold_and_update_jp(slice_idx);
+        }
+    }
+
+    // Epilogue: 256/256 (100%) parallel BLAKE3 jackpot hash & hit emission.
+    uint32_t ep_tid    = a_idx;
+    uint32_t ep_lane16 = b_idx_u4;
+    uint32_t ep_half   = (ep_tid >> 4) & 1u;
+    uint32_t tile_row  = macro_row_base + ep_lane16;
+    uint32_t tile_col  = macro_col_base + (wave_id << 5) + ep_half;
+    if (tile_row + 112u < valid_rows_end && tile_col + 30u < n) {
+        uint32_t jp_msg[16];
+        #pragma unroll
+        for (uint32_t i = 0u; i < 12u; ++i) {
+            jp_msg[i] = s_mem.jp[i][ep_tid];
+        }
+        // Un-rotate `jp12..15` if `slice_idx % 16` stopped mid-way through `12..15` (`13, 14, 15`).
+        uint32_t rem16 = slice_idx & 15u;
+        uint32_t rot4  = (rem16 > 12u) ? (rem16 - 12u) : 0u;
+        uint32_t j_ring[4] = {jp12, jp13, jp14, jp15};
+        jp_msg[12] = j_ring[(4u - rot4) & 3u];
+        jp_msg[13] = j_ring[(5u - rot4) & 3u];
+        jp_msg[14] = j_ring[(6u - rot4) & 3u];
+        jp_msg[15] = j_ring[(7u - rot4) & 3u];
+
+        uint32_t seed_a[8];
+        uint32_t bound_le[8];
+        const uint32_t* seed_ptr = a_noise_seeds_words + (static_cast<uint64_t>(b_idx) << 3);
+        #pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            seed_a[i]   = seed_ptr[i];
+            bound_le[i] = bound_le_words[i];
+        }
+        uint64_t nonce = nonces[b_idx];
+        jackpot_hash_check_and_emit(
+            seed_a, bound_le, jp_msg, nonce, tile_row, tile_col, job_gen,
+            hit_ring, hit_count_ptr, hit_ring_cap
+        );
+    }
+}
+#endif // PRL_TARGET_GFX11
+
 #else
 // =============================================================================
 // WAVE64 TRANSLATION UNIT (RDNA4 `gfx1200`/`gfx1201` Variant B: 512 th, 64 KiB)
@@ -1418,6 +1834,344 @@ void prl_gemm_rdna4_wmma_wave64_slice(
                 );
             }
         }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// RDNA4 (`gfx1200`/`gfx1201`): Wave64 `512`-th `256x256` Strided `8x16` WMMA
+// -----------------------------------------------------------------------------
+// Wave64, `512` th/WG (`8` Wave64s = `2` M-halves x `4` N-waves), `256x256` macro-tile,
+// `8M x 4N = 32` WMMAs/wave (`128` acc VGPRs), exact `64 KiB` (`65,536 B`) A-only + `jp` LDS
+// (`0` B-LDS!), K=64 quad-step packing (1 `global_load_b128` / 1 `ds_load_b128` feeds 4
+// consecutive `v_wmma_i32_16x16x16_iu8`), GFX12 split barriers (`s_barrier_signal -1` /
+// `s_barrier_wait -1` overlapped with 64 WMMAs), swapped WMMA operands (`D_wmma = B * A^T`) ->
+// 1 lane = 1 canonical strided `8x16` tile (`0` `ds_bpermute_b32`, 100% 512/512 epilogue util).
+//
+// Exact AMD GFX12 Wave64 `v_wmma_i32_16x16x16_iu8` lane mapping (verified via AMD
+// `amd_matrix_instruction_calculator -a rdna4 -w 64`):
+//   With swapped operands (`src0 = B`, `src1 = A`, `D_wmma[c, r] = C[r, c]`):
+//     lane16 = lane & 15
+//     q      = (((lane >> 4) & 1) << 1) | (lane >> 5)   // 0..3 -> {0, 8, 4, 12} cols!
+//     row_in_16 = lane16
+//     col_in_16 = 4 * q + {0, 1, 2, 3}
+//
+// Canonical `PeriodicPatternSpec` (verified against `pow_ref.rs`):
+//   - Rows: `[(16, 8)]`          (period `128`, valid offsets `0..15` mod 128;
+//                                 `tile_row = macro_row_base + wm*128 + lane16`)
+//   - Cols: `[(1, 4), (16, 4)]`  (period `64`,  valid offsets `0, 4, 8, 12` mod 64;
+//                                 `tile_col = macro_col_base + wn*64 + 4*q`)
+//
+// Expects `a_packed` from `prl_hip_gen_pack_a_rdna4_k64` and `b_packed` from
+// `prl_hip_pack_b_rdna4_k64`. Supports multi-nonce batching via `blockIdx.z` (`batch_size >= 1`).
+// Launch: grid = (n / 256, row_count / 256, batch_size), block = (512, 1, 1).
+__device__ __forceinline__ void prl_gfx12_split_barrier_signal() {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    // LDS-only split barrier: wait for DS writes (`s_wait_dscnt 0`) WITHOUT stalling
+    // outstanding global `loadcnt` prefetches or emitting `global_inv` on read-only A/B!
+    asm volatile("s_wait_dscnt 0\n\ts_barrier_signal -1" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
+__device__ __forceinline__ void prl_gfx12_split_barrier_wait() {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    asm volatile("s_barrier_wait -1" ::: "memory");
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(512, 1)
+void prl_gemm_rdna4_wmma_w64_strided_8x16(
+    const int8_t*   __restrict__ a_packed,
+    const int8_t*   __restrict__ b_packed,
+    const uint32_t* __restrict__ a_noise_seeds_words,
+    const uint32_t* __restrict__ bound_le_words,
+    const uint64_t* __restrict__ nonces,
+    uint32_t                     search_m,
+    uint32_t                     n,
+    uint32_t                     k,
+    uint32_t                     rank,
+    uint32_t                     row_start,
+    uint32_t                     row_count,
+    uint32_t                     batch_size,
+    uint64_t                     job_gen,
+    const uint32_t* __restrict__ cancel_epoch_ptr,
+    uint32_t                     expected_epoch,
+    HitRecord*      __restrict__ hit_ring,
+    uint32_t*       __restrict__ hit_count_ptr,
+    uint32_t                     hit_ring_cap
+) {
+    uint32_t b_idx = blockIdx.z;
+    if (b_idx >= batch_size || k == 0u || (k & 127u) != 0u || rank < 128u || (rank & (rank - 1u)) != 0u) {
+        return;
+    }
+
+    uint32_t valid_rows_end = row_start + row_count;
+    if (search_m < valid_rows_end) {
+        valid_rows_end = search_m;
+    }
+
+    uint32_t tile_m = 0u, tile_n = 0u;
+    prl_swizzle_cta_mn(tile_m, tile_n);
+    uint32_t macro_row_base = row_start + (tile_m << 8);
+    uint32_t macro_col_base = tile_n << 8;
+    if (macro_row_base >= valid_rows_end || macro_col_base >= n) {
+        return;
+    }
+
+    // Exact `65,536 B` (`64.0 KiB`) static LDS (`0` extra shared bytes!).
+    // `a_stage[2][2][512]`: 2 stages x 2 M-halves x 8 KiB = 32 KiB (`0..32768`).
+    // `jp[16][512]`: 32 KiB (`32768..65536`, 0 bank conflicts).
+    __shared__ alignas(16) struct {
+        uint4    a_stage[2][2][512]; // [0x0000..0x8000) 32 KiB
+        uint32_t jp[16][512];        // [0x8000..0x10000) 32 KiB
+    } s_mem;
+
+    uint32_t tid     = threadIdx.x; // 0..511
+    uint32_t wave_id = __builtin_amdgcn_readfirstlane(tid >> 6); // uniform 0..7 in SGPR!
+    uint32_t wm      = wave_id >> 2;                             // uniform 0..1 in SGPR!
+    uint32_t wn      = wave_id & 3u;                             // uniform 0..3 in SGPR!
+
+    #pragma unroll
+    for (uint32_t s = 0u; s < 16u; ++s) {
+        s_mem.jp[s][tid] = 0u;
+    }
+
+    uint32_t num_m256 = search_m >> 8;
+    uint32_t num_k64  = k >> 6;
+    uint32_t m256     = macro_row_base >> 8;
+    uint32_t n64      = (macro_col_base >> 6) + wn;
+
+    // Uniform 64-bit SGPR global (`address_space(1)`) base pointers + minimal 32-bit VGPR offsets!
+    prl_global_i8_t* a_base = prl_uniform_global_ptr(
+        a_packed + ((static_cast<uint64_t>(b_idx) * static_cast<uint64_t>(num_m256) + m256)
+                    * static_cast<uint64_t>(num_k64)) * 16384ull
+    );
+    prl_global_i8_t* b_base = prl_uniform_global_ptr(
+        b_packed + (static_cast<uint64_t>(n64) * static_cast<uint64_t>(num_k64)) * 4096ull
+    );
+
+    // 32-bit `uint4` indices enable AMDGPU `saddr` mode (`global_load_b128 dst, voff, s[base] offset:IMM`)
+    // with ZERO `v_add_co`! Passing explicit byte offset `a_voff = tid << 4` to LDS stores prevents
+    // LLVM from synthesizing a redundant `12*tid + 4*tid` VGPR pair.
+    uint32_t a_idx    = tid;        // 0..511 (`blockDim.x == 512`)
+    uint32_t a_voff   = tid << 4;   // 0..8176 B (shared by `global_load_b128` + `ds_store_b128`)
+    uint32_t b_idx_u4 = tid & 63u;  // 0..63
+
+    auto store_a_lds = [&](uint32_t st, uint32_t half_m, uint4 val) __attribute__((always_inline)) {
+        *reinterpret_cast<uint4*>(
+            reinterpret_cast<char*>(s_mem.a_stage[st][half_m]) + a_voff
+        ) = val;
+    };
+
+    auto load_b_quad = [&](prl_global_i8_t* base, uint32_t chunk_off, uint4 out_b[4]) {
+        out_b[0] = prl_gload_b128(base, b_idx_u4, chunk_off + 0u);
+        out_b[1] = prl_gload_b128(base, b_idx_u4, chunk_off + 1024u);
+        out_b[2] = prl_gload_b128(base, b_idx_u4, chunk_off + 2048u);
+        out_b[3] = prl_gload_b128(base, b_idx_u4, chunk_off + 3072u);
+    };
+
+    int32x4_t acc[8][4];
+    #pragma unroll
+    for (uint32_t m_i = 0u; m_i < 8u; ++m_i) {
+        acc[m_i][0] = {0, 0, 0, 0};
+        acc[m_i][1] = {0, 0, 0, 0};
+        acc[m_i][2] = {0, 0, 0, 0};
+        acc[m_i][3] = {0, 0, 0, 0};
+    }
+
+    auto compute_4m = [&](uint32_t st, uint32_t m_start, const uint4 bq[4]) {
+        #pragma unroll
+        for (uint32_t pair = 0u; pair < 2u; ++pair) {
+            uint32_t m0 = m_start + (pair << 1);
+            uint32_t m1 = m0 + 1u;
+            uint4 a0 = s_mem.a_stage[st][wm][(m0 << 6) + b_idx_u4];
+            uint4 a1 = s_mem.a_stage[st][wm][(m1 << 6) + b_idx_u4];
+            __builtin_amdgcn_sched_barrier(0);
+            // Last-loaded-first (`a1` before `a0`, `bq[3]` before `bq[0]`): ONE combined
+            // `s_wait_loadcnt_dscnt` / `s_wait_dscnt` retires all 4 `bq` + both `a0, a1` at once!
+            #pragma unroll
+            for (int n_i = 3; n_i >= 0; --n_i) {
+                acc[m1][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
+                    true, static_cast<int32_t>(bq[n_i].x), true, static_cast<int32_t>(a1.x), acc[m1][n_i], false);
+            }
+            #pragma unroll
+            for (int n_i = 3; n_i >= 0; --n_i) {
+                acc[m0][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
+                    true, static_cast<int32_t>(bq[n_i].x), true, static_cast<int32_t>(a0.x), acc[m0][n_i], false);
+            }
+            #pragma unroll
+            for (int n_i = 3; n_i >= 0; --n_i) {
+                acc[m1][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
+                    true, static_cast<int32_t>(bq[n_i].y), true, static_cast<int32_t>(a1.y), acc[m1][n_i], false);
+            }
+            #pragma unroll
+            for (int n_i = 3; n_i >= 0; --n_i) {
+                acc[m0][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
+                    true, static_cast<int32_t>(bq[n_i].y), true, static_cast<int32_t>(a0.y), acc[m0][n_i], false);
+            }
+            #pragma unroll
+            for (int n_i = 3; n_i >= 0; --n_i) {
+                acc[m1][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
+                    true, static_cast<int32_t>(bq[n_i].z), true, static_cast<int32_t>(a1.z), acc[m1][n_i], false);
+            }
+            #pragma unroll
+            for (int n_i = 3; n_i >= 0; --n_i) {
+                acc[m0][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
+                    true, static_cast<int32_t>(bq[n_i].z), true, static_cast<int32_t>(a0.z), acc[m0][n_i], false);
+            }
+            #pragma unroll
+            for (int n_i = 3; n_i >= 0; --n_i) {
+                acc[m1][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
+                    true, static_cast<int32_t>(bq[n_i].w), true, static_cast<int32_t>(a1.w), acc[m1][n_i], false);
+            }
+            #pragma unroll
+            for (int n_i = 3; n_i >= 0; --n_i) {
+                acc[m0][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
+                    true, static_cast<int32_t>(bq[n_i].w), true, static_cast<int32_t>(a0.w), acc[m0][n_i], false);
+            }
+        }
+    };
+
+    auto fold_and_update_jp = [&](uint32_t& s_idx) __attribute__((always_inline)) {
+        uint32_t slot = __builtin_amdgcn_readfirstlane(s_idx & 15u);
+        uint32_t old  = s_mem.jp[slot][a_idx];
+        uint32_t rot  = rotl32(old, 13u);
+        s_mem.jp[slot][a_idx] = fold_128_rdna4_4way_with_init(acc, rot);
+        s_idx = __builtin_amdgcn_readfirstlane(s_idx + 1u);
+    };
+
+    // Prologue: load first K=64 of A into stage 0 (`16 KiB` via 2 x `global_load_b128`),
+    // fire GFX12 split barrier signal, overlap first K=64 quad of B (`4 x global_load_b128`).
+    {
+        uint4 ga0_p = prl_gload_b128(a_base, a_idx, 0u);
+        uint4 ga1_p = prl_gload_b128(a_base, a_idx, 8192u);
+        store_a_lds(0u, 1u, ga1_p);
+        store_a_lds(0u, 0u, ga0_p);
+    }
+    prl_gfx12_split_barrier_signal();
+
+    uint4 b_cur[4];
+    load_b_quad(b_base, 0u, b_cur);
+    prl_gfx12_split_barrier_wait();
+
+    uint32_t num_slices       = k >> 7;
+    uint32_t last_slice       = num_slices - 1u;
+    uint32_t rank_slices_mask = (rank >> 7) - 1u;
+    uint32_t slice_idx        = 0u;
+    uint32_t cancelled        = 0u;
+    bool     check_cancel     = (cancel_epoch_ptr != nullptr);
+
+    // Hot loop: slices `0 .. num_slices - 2` (unconditional prefetches -> `b_cur` dies cleanly
+    // at end of Half 0 saving 16 VGPRs, ZERO `has_next_slice` branches, single clean back-edge!).
+    for (uint32_t s = 0u; s < last_slice; ++s) {
+        // ── Half 0 (`K=0..63` of this slice): stage 0 -> stage 1 ──
+        uint4 ga0_h0 = prl_gload_b128(a_base, a_idx, 16384u);
+        uint4 ga1_h0 = prl_gload_b128(a_base, a_idx, 24576u);
+
+        compute_4m(0u, 0u, b_cur); // 64 WMMAs hiding `ga0_h0`/`ga1_h0` global latency
+
+        store_a_lds(1u, 1u, ga1_h0);
+        store_a_lds(1u, 0u, ga0_h0);
+        prl_gfx12_split_barrier_signal();
+
+        uint4 b_nxt[4];
+        load_b_quad(b_base, 4096u, b_nxt);
+
+        compute_4m(0u, 4u, b_cur); // 64 WMMAs hiding BOTH `b_nxt` AND split barrier (`b_cur` dies!)
+        __builtin_amdgcn_sched_barrier(0); // force `b_cur` (16 VGPRs) to die BEFORE Half 1's loads!
+        prl_gfx12_split_barrier_wait();
+
+        // ── Half 1 (`K=64..127` of this slice): stage 1 -> stage 0 ──
+        a_base = prl_advance_global_ptr(a_base, 32768ull);
+        b_base = prl_advance_global_ptr(b_base, 8192ull);
+
+        uint4 ga0_h1 = prl_gload_b128(a_base, a_idx, 0u);
+        uint4 ga1_h1 = prl_gload_b128(a_base, a_idx, 8192u);
+
+        compute_4m(1u, 0u, b_nxt); // 64 WMMAs hiding next slice's `ga0_h1`/`ga1_h1`
+
+        store_a_lds(0u, 1u, ga1_h1);
+        store_a_lds(0u, 0u, ga0_h1);
+        prl_gfx12_split_barrier_signal();
+
+        load_b_quad(b_base, 0u, b_cur);
+
+        compute_4m(1u, 4u, b_nxt); // 64 WMMAs hiding next slice's `b_cur` AND split barrier!
+        __builtin_amdgcn_sched_barrier(0); // force `b_nxt` (16 VGPRs) to die BEFORE fold & Half 0!
+
+        // Slice XOR fold (4-way `v_xor3_b32`, 0 shuffles!) overlapped with split barrier!
+        if (((s + 1u) & rank_slices_mask) == 0u) {
+            fold_and_update_jp(slice_idx);
+        }
+
+        prl_gfx12_split_barrier_wait();
+
+        if (check_cancel && ((s & 7u) == 7u)) {
+            uint32_t cur_epoch = __builtin_amdgcn_readfirstlane(
+                __atomic_load_n(cancel_epoch_ptr, __ATOMIC_RELAXED)
+            );
+            if (cur_epoch != expected_epoch) {
+                cancelled = 1u;
+                s = last_slice; // single-exit termination on loop back-edge
+            }
+        }
+    }
+
+    if (cancelled != 0u) {
+        return;
+    }
+
+    // Peeled final slice (`s == num_slices - 1`, no out-of-bounds next-slice prefetches).
+    {
+        uint4 ga0_f = prl_gload_b128(a_base, a_idx, 16384u);
+        uint4 ga1_f = prl_gload_b128(a_base, a_idx, 24576u);
+        compute_4m(0u, 0u, b_cur);
+        store_a_lds(1u, 1u, ga1_f);
+        store_a_lds(1u, 0u, ga0_f);
+        prl_gfx12_split_barrier_signal();
+
+        uint4 b_nxt[4];
+        load_b_quad(b_base, 4096u, b_nxt);
+        compute_4m(0u, 4u, b_cur);
+        __builtin_amdgcn_sched_barrier(0);
+        prl_gfx12_split_barrier_wait();
+
+        compute_4m(1u, 0u, b_nxt);
+        compute_4m(1u, 4u, b_nxt);
+        __builtin_amdgcn_sched_barrier(0);
+        if ((num_slices & rank_slices_mask) == 0u) {
+            fold_and_update_jp(slice_idx);
+        }
+    }
+
+    // Epilogue: 512/512 (100%) parallel BLAKE3 jackpot hash & hit emission.
+    uint32_t ep_tid    = tid;
+    uint32_t ep_lane   = tid & 63u;
+    uint32_t ep_lane16 = ep_lane & 15u;
+    uint32_t q         = (((ep_lane >> 4) & 1u) << 1) | (ep_lane >> 5); // exact GFX12 W64 col quarter!
+    uint32_t tile_row  = macro_row_base + (wm << 7) + ep_lane16;
+    uint32_t tile_col  = macro_col_base + (wn << 6) + (q << 2);
+    if (tile_row + 112u < valid_rows_end && tile_col + 51u < n) {
+        uint32_t jp_msg[16];
+        #pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            jp_msg[i] = s_mem.jp[i][ep_tid];
+        }
+
+        uint32_t seed_a[8];
+        uint32_t bound_le[8];
+        const uint32_t* seed_ptr = a_noise_seeds_words + (static_cast<uint64_t>(b_idx) << 3);
+        #pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            seed_a[i]   = seed_ptr[i];
+            bound_le[i] = bound_le_words[i];
+        }
+        uint64_t nonce = nonces[b_idx];
+        jackpot_hash_check_and_emit(
+            seed_a, bound_le, jp_msg, nonce, tile_row, tile_col, job_gen,
+            hit_ring, hit_count_ptr, hit_ring_cap
+        );
     }
 }
 #endif // PRL_TARGET_GFX12

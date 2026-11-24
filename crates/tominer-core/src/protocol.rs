@@ -552,6 +552,46 @@ impl PeriodicPatternSpec {
         }
     }
 
+    /// Canonical RDNA2 (`gfx103x`) strided 8-row pattern: `[(1, 4), (64, 2)]` (period `128`,
+    /// indices `[0, 1, 2, 3, 64, 65, 66, 67]`, valid offsets `0, 4, ..., 60` mod 128).
+    pub fn strided_rdna2_8_rows() -> Self {
+        Self {
+            strides: vec![(1, 4), (64, 2)],
+        }
+    }
+
+    /// Canonical RDNA2 (`gfx103x`) strided 16-col pattern: `[(1, 4), (64, 4)]` (period `256`,
+    /// indices `[0..=3, 64..=67, 128..=131, 192..=195]`, valid offsets `0, 4, ..., 60` mod 256).
+    pub fn strided_rdna2_16_cols() -> Self {
+        Self {
+            strides: vec![(1, 4), (64, 4)],
+        }
+    }
+
+    /// Canonical RDNA3/4 (`gfx11xx`/`gfx12xx`) WMMA strided 8-row pattern: `[(16, 8)]`
+    /// (period `128`, indices `[0, 16, 32, 48, 64, 80, 96, 112]`, valid offsets `0..=15` mod 128).
+    pub fn strided_rdna34_8_rows() -> Self {
+        Self {
+            strides: vec![(16, 8)],
+        }
+    }
+
+    /// Canonical RDNA3 (`gfx11xx`) Wave32 WMMA strided 16-col pattern: `[(2, 16)]`
+    /// (period `32`, indices `[0, 2, 4, ..., 30]`, valid offsets `0, 1` mod 32).
+    pub fn strided_rdna3_16_cols() -> Self {
+        Self {
+            strides: vec![(2, 16)],
+        }
+    }
+
+    /// Canonical RDNA4 (`gfx12xx`) Wave64 WMMA strided 16-col pattern: `[(1, 4), (16, 4)]`
+    /// (period `64`, indices `[0..=3, 16..=19, 32..=35, 48..=51]`, valid offsets `0, 4, 8, 12` mod 64).
+    pub fn strided_rdna4_16_cols() -> Self {
+        Self {
+            strides: vec![(1, 4), (16, 4)],
+        }
+    }
+
     /// Number of indices emitted by this pattern (`0` if empty or overflowing).
     pub fn len(&self) -> usize {
         if self.strides.is_empty() {
@@ -660,6 +700,61 @@ impl PearlMiningConfig {
     /// Canonical strided `16x12` config (`16385 x 65536 x 8192`, `rank=128`).
     pub fn gen_16x12() -> Self {
         Self::with_strided_16x12(PearlMiningParams::gen_16x12())
+    }
+
+    /// Creates a [`PearlMiningConfig`] with canonical RDNA2 (`gfx103x`) strided `8x16` patterns.
+    pub fn with_strided_rdna2_8x16(params: PearlMiningParams) -> Self {
+        Self {
+            params,
+            rows_pattern_spec: Some(PeriodicPatternSpec::strided_rdna2_8_rows()),
+            cols_pattern_spec: Some(PeriodicPatternSpec::strided_rdna2_16_cols()),
+        }
+    }
+
+    /// Creates a [`PearlMiningConfig`] with canonical RDNA3 (`gfx11xx`) Wave32 WMMA strided `8x16` patterns.
+    pub fn with_strided_rdna3_8x16(params: PearlMiningParams) -> Self {
+        Self {
+            params,
+            rows_pattern_spec: Some(PeriodicPatternSpec::strided_rdna34_8_rows()),
+            cols_pattern_spec: Some(PeriodicPatternSpec::strided_rdna3_16_cols()),
+        }
+    }
+
+    /// Creates a [`PearlMiningConfig`] with canonical RDNA4 (`gfx12xx`) Wave64 WMMA strided `8x16` patterns.
+    pub fn with_strided_rdna4_8x16(params: PearlMiningParams) -> Self {
+        Self {
+            params,
+            rows_pattern_spec: Some(PeriodicPatternSpec::strided_rdna34_8_rows()),
+            cols_pattern_spec: Some(PeriodicPatternSpec::strided_rdna4_16_cols()),
+        }
+    }
+
+    /// Returns `true` if this config uses the canonical RDNA2 strided `8x16` pattern pair.
+    pub fn is_strided_rdna2_8x16(&self) -> bool {
+        self.params.rows_pattern == 8
+            && self.params.cols_pattern == 16
+            && self.rows_pattern_spec.as_ref() == Some(&PeriodicPatternSpec::strided_rdna2_8_rows())
+            && self.cols_pattern_spec.as_ref() == Some(&PeriodicPatternSpec::strided_rdna2_16_cols())
+    }
+
+    /// Returns `true` if this config uses the canonical RDNA3 WMMA strided `8x16` pattern pair.
+    pub fn is_strided_rdna3_8x16(&self) -> bool {
+        self.params.rows_pattern == 8
+            && self.params.cols_pattern == 16
+            && self.rows_pattern_spec.as_ref()
+                == Some(&PeriodicPatternSpec::strided_rdna34_8_rows())
+            && self.cols_pattern_spec.as_ref()
+                == Some(&PeriodicPatternSpec::strided_rdna3_16_cols())
+    }
+
+    /// Returns `true` if this config uses the canonical RDNA4 WMMA strided `8x16` pattern pair.
+    pub fn is_strided_rdna4_8x16(&self) -> bool {
+        self.params.rows_pattern == 8
+            && self.params.cols_pattern == 16
+            && self.rows_pattern_spec.as_ref()
+                == Some(&PeriodicPatternSpec::strided_rdna34_8_rows())
+            && self.cols_pattern_spec.as_ref()
+                == Some(&PeriodicPatternSpec::strided_rdna4_16_cols())
     }
 
     /// Creates a [`PearlMiningConfig`] with explicit pattern overrides.
@@ -1379,5 +1474,63 @@ mod tests {
                 max_supported: 3
             })
         ));
+    }
+
+    #[test]
+    fn amd_strided_8x16_pattern_specs_validate_and_match_indices() {
+        let r2_rows = PeriodicPatternSpec::strided_rdna2_8_rows();
+        assert_eq!(r2_rows.len(), 8);
+        assert_eq!(r2_rows.indices(), vec![0, 1, 2, 3, 64, 65, 66, 67]);
+        assert!(r2_rows.validate().is_ok());
+
+        let r2_cols = PeriodicPatternSpec::strided_rdna2_16_cols();
+        assert_eq!(r2_cols.len(), 16);
+        assert_eq!(
+            r2_cols.indices(),
+            vec![0, 1, 2, 3, 64, 65, 66, 67, 128, 129, 130, 131, 192, 193, 194, 195]
+        );
+        assert!(r2_cols.validate().is_ok());
+
+        let r34_rows = PeriodicPatternSpec::strided_rdna34_8_rows();
+        assert_eq!(r34_rows.len(), 8);
+        assert_eq!(r34_rows.indices(), vec![0, 16, 32, 48, 64, 80, 96, 112]);
+        assert!(r34_rows.validate().is_ok());
+
+        let r3_cols = PeriodicPatternSpec::strided_rdna3_16_cols();
+        assert_eq!(r3_cols.len(), 16);
+        assert_eq!(
+            r3_cols.indices(),
+            (0..16).map(|i| i * 2).collect::<Vec<u32>>()
+        );
+        assert!(r3_cols.validate().is_ok());
+
+        let r4_cols = PeriodicPatternSpec::strided_rdna4_16_cols();
+        assert_eq!(r4_cols.len(), 16);
+        assert_eq!(
+            r4_cols.indices(),
+            vec![0, 1, 2, 3, 16, 17, 18, 19, 32, 33, 34, 35, 48, 49, 50, 51]
+        );
+        assert!(r4_cols.validate().is_ok());
+
+        let p_8x16 = PearlMiningParams {
+            m: 4_097,
+            n: 262_144,
+            k: 8_192,
+            rank: 128,
+            rows_pattern: 8,
+            cols_pattern: 16,
+        };
+        let cfg_r2 = PearlMiningConfig::with_strided_rdna2_8x16(p_8x16);
+        assert!(cfg_r2.validate().is_ok());
+        assert!(cfg_r2.is_strided_rdna2_8x16());
+        assert!(!cfg_r2.is_strided_rdna3_8x16());
+
+        let cfg_r3 = PearlMiningConfig::with_strided_rdna3_8x16(p_8x16);
+        assert!(cfg_r3.validate().is_ok());
+        assert!(cfg_r3.is_strided_rdna3_8x16());
+
+        let cfg_r4 = PearlMiningConfig::with_strided_rdna4_8x16(p_8x16);
+        assert!(cfg_r4.validate().is_ok());
+        assert!(cfg_r4.is_strided_rdna4_8x16());
     }
 }

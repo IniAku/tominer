@@ -222,6 +222,34 @@ fn try_scale_n_to_fit(
     None
 }
 
+/// Scales `N` downward in 256-col steps for RDNA3/4 packed-WMMA, accounting for transient
+/// `noise_b_t` + `b_packed` (`2 * N * K`) coexistence during one-shot `pack_b` before `noise_b_t`
+/// is released (leaving `~2.1 GiB` steady-state on `Main8192`).
+fn try_scale_n_to_fit_wmma_packed(
+    mut base: PearlMiningParams,
+    n_min: u32,
+    budget: u64,
+) -> Option<(PearlMiningParams, u64)> {
+    let step = lcm_u32(256, base.cols_pattern).max(256);
+    let mut n = (base.n / step) * step;
+    while n >= n_min.max(step) {
+        base.n = n;
+        if base.validate().is_ok() {
+            let dense_est = estimate_vram_bytes(&base, false);
+            let packed_b_bytes = (base.n as u64).saturating_mul(base.k as u64);
+            let peak_est = dense_est.saturating_add(packed_b_bytes);
+            if peak_est <= budget {
+                return Some((base, peak_est));
+            }
+        }
+        if n == step || n <= n_min {
+            break;
+        }
+        n = n.saturating_sub(step);
+    }
+    None
+}
+
 /// `vram-guard` auto-geometry selector per spec §4 `P0-2`.
 ///
 /// When the pool has not pushed `pearl.set_mining_params`, selects the highest-efficiency qualified
@@ -273,6 +301,63 @@ pub fn select_auto_geometry(
                 };
             }
             select_standard_fallback(budget, has_compact128_lane)
+        }
+        GpuArch::AmdGfx {
+            major: 10,
+            minor: 3,
+            ..
+        } => {
+            // RDNA2 (`gfx103x`): prefer Main8192 (`4097 x 262144 x 8192`, `8x16`) with canonical
+            // RDNA2 strided `8x16` patterns (`base_fill=63`, `32 MiB` rank-major `U_B` inside
+            // Infinity Cache when `has_compact128_lane` signals basis-capable RDNA2).
+            let preferred = QualifiedProfile::Main8192.params();
+            if has_compact128_lane {
+                if let Some((params, est)) = try_scale_n_to_fit(preferred, 256, true, budget) {
+                    return AutoGeometrySelection {
+                        config: PearlMiningConfig::with_strided_rdna2_8x16(params),
+                        compact128: true,
+                        estimated_vram_bytes: est,
+                        effective_budget_bytes: budget,
+                    };
+                }
+            }
+            if let Some((params, est)) = try_scale_n_to_fit(preferred, 256, false, budget) {
+                return AutoGeometrySelection {
+                    config: PearlMiningConfig::with_strided_rdna2_8x16(params),
+                    compact128: false,
+                    estimated_vram_bytes: est,
+                    effective_budget_bytes: budget,
+                };
+            }
+            select_standard_fallback(budget, has_compact128_lane)
+        }
+        GpuArch::AmdGfx { major: 11, .. } => {
+            // RDNA3 (`gfx11xx`): Main8192 (`4097 x 262144 x 8192`, `8x16`, `n % 256 == 0`,
+            // `search_m % 128 == 0`, `k % 128 == 0`) with Wave32 WMMA strided `8x16` patterns.
+            let preferred = QualifiedProfile::Main8192.params();
+            if let Some((params, est)) = try_scale_n_to_fit_wmma_packed(preferred, 256, budget) {
+                return AutoGeometrySelection {
+                    config: PearlMiningConfig::with_strided_rdna3_8x16(params),
+                    compact128: false,
+                    estimated_vram_bytes: est,
+                    effective_budget_bytes: budget,
+                };
+            }
+            select_standard_fallback(budget, false)
+        }
+        GpuArch::AmdGfx { major: 12, .. } => {
+            // RDNA4 (`gfx12xx`): Main8192 (`4097 x 262144 x 8192`, `8x16`, `n % 256 == 0`,
+            // `search_m % 256 == 0`, `k % 128 == 0`) with Wave64 WMMA strided `8x16` patterns.
+            let preferred = QualifiedProfile::Main8192.params();
+            if let Some((params, est)) = try_scale_n_to_fit_wmma_packed(preferred, 256, budget) {
+                return AutoGeometrySelection {
+                    config: PearlMiningConfig::with_strided_rdna4_8x16(params),
+                    compact128: false,
+                    estimated_vram_bytes: est,
+                    effective_budget_bytes: budget,
+                };
+            }
+            select_standard_fallback(budget, false)
         }
         _ => select_standard_fallback(budget, has_compact128_lane),
     }
@@ -416,7 +501,23 @@ mod tests {
         assert_eq!(h100.params().cols_pattern, 64);
         assert_eq!(h100.params().n, 393_216);
 
-        // AMD RDNA2 (RX 6700 XT, 12 GiB) dense path fits Main8192 (4097 x 262144 x 8192, 8x16).
+        // AMD RDNA2 (RX 6700 XT, 12 GiB) basis-capable selects Main8192 + RDNA2 strided 8x16 (~66 MiB).
+        let rx6700xt_basis = select_auto_geometry(
+            GpuArch::AmdGfx {
+                major: 10,
+                minor: 3,
+                stepping: 1,
+            },
+            12 * 1024 * 1024 * 1024,
+            None,
+            true,
+        );
+        assert_eq!(rx6700xt_basis.params(), QualifiedProfile::Main8192.params());
+        assert!(rx6700xt_basis.compact128);
+        assert!(rx6700xt_basis.config.is_strided_rdna2_8x16());
+        assert!(rx6700xt_basis.estimated_vram_bytes < 100 * 1024 * 1024);
+
+        // AMD RDNA2 dense VRAM estimate path still fits Main8192 on 12 GiB.
         let rx6700xt = select_auto_geometry(
             GpuArch::AmdGfx {
                 major: 10,
@@ -429,6 +530,41 @@ mod tests {
         );
         assert_eq!(rx6700xt.params(), QualifiedProfile::Main8192.params());
         assert!(!rx6700xt.compact128);
+        assert!(rx6700xt.config.is_strided_rdna2_8x16());
+
+        // AMD RDNA3 (RX 7600, 8 GiB) fits Main8192 + RDNA3 WMMA strided 8x16.
+        let rx7600 = select_auto_geometry(
+            GpuArch::AmdGfx {
+                major: 11,
+                minor: 0,
+                stepping: 2,
+            },
+            8 * 1024 * 1024 * 1024,
+            None,
+            false,
+        );
+        assert_eq!(rx7600.params(), QualifiedProfile::Main8192.params());
+        assert!(rx7600.config.is_strided_rdna3_8x16());
+        assert_eq!(rx7600.params().n % 256, 0);
+        assert_eq!(rx7600.params().search_m() % 128, 0);
+        assert_eq!(rx7600.params().k % 128, 0);
+
+        // AMD RDNA4 (RX 9060 XT / 9070 XT, 8-16 GiB) fits Main8192 + RDNA4 WMMA strided 8x16.
+        let rx9070xt = select_auto_geometry(
+            GpuArch::AmdGfx {
+                major: 12,
+                minor: 0,
+                stepping: 1,
+            },
+            8 * 1024 * 1024 * 1024,
+            None,
+            false,
+        );
+        assert_eq!(rx9070xt.params(), QualifiedProfile::Main8192.params());
+        assert!(rx9070xt.config.is_strided_rdna4_8x16());
+        assert_eq!(rx9070xt.params().n % 256, 0);
+        assert_eq!(rx9070xt.params().search_m() % 256, 0);
+        assert_eq!(rx9070xt.params().k % 128, 0);
 
         // Tight vram_budget_mib (1200 MiB) on dense path scales N down below 262144 while fitting budget.
         let constrained = select_auto_geometry(
@@ -444,5 +580,22 @@ mod tests {
         assert!(constrained.params().validate().is_ok());
         assert!(constrained.params().n < 262_144);
         assert!(constrained.estimated_vram_bytes <= 1_200 * 1024 * 1024);
+
+        // Tight vram_budget_mib (2500 MiB) on RDNA3 scales N down so transient pack_b never OOMs.
+        let r3_tight = select_auto_geometry(
+            GpuArch::AmdGfx {
+                major: 11,
+                minor: 0,
+                stepping: 2,
+            },
+            8 * 1024 * 1024 * 1024,
+            Some(2_500),
+            false,
+        );
+        assert!(r3_tight.params().validate().is_ok());
+        assert!(r3_tight.config.is_strided_rdna3_8x16());
+        assert!(r3_tight.params().n < 262_144);
+        assert_eq!(r3_tight.params().n % 256, 0);
+        assert!(r3_tight.estimated_vram_bytes <= 2_500 * 1024 * 1024);
     }
 }

@@ -18,7 +18,7 @@ use tominer_pearl::{
 };
 
 use crate::cli::SelfTestArgs;
-use crate::gpu_pipeline::{qualify_specialized_lanes, resolve_job_dispatch};
+use crate::gpu_pipeline::{qualify_specialized_lanes, resolve_job_dispatch, LaneDispatchCaps};
 use crate::gpu_runtime::discover_compute_targets;
 
 #[derive(Debug, Serialize)]
@@ -348,8 +348,7 @@ fn execute_gpu_self_test(
             id.arch,
             free_bytes,
             None,
-            compact128_mod.is_some(),
-            lane.supports_basis_gather(),
+            LaneDispatchCaps::from_lane(lane.as_ref(), compact128_mod.is_some()),
             &probe_job,
         );
         let ap = auto_disp.config.params;

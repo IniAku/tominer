@@ -71,9 +71,16 @@ const COMMON_HIP_KERNELS: &[KernelSpec] = &[
         gemm_flavor: GemmFlavor::None,
         symbols: &[
             "prl_hip_gen_basis_b",
+            "prl_hip_gen_basis_b_rm",
+            "prl_hip_gen_pack_a_rdna3_k16",
+            "prl_hip_gen_pack_a_rdna4_k64",
             "prl_hip_gen_pairs",
             "prl_hip_pack_b_kmajor",
+            "prl_hip_pack_b_rdna3_k16",
+            "prl_hip_pack_b_rdna4_k64",
             "prl_hip_seeds_pack_a",
+            "prl_hip_seeds_pack_a_rm",
+            "prl_jobprep_const_leaf_cvs",
             "prl_jobprep_expand_noise",
             "prl_jobprep_gen_perm",
             "prl_jobprep_merkle_level",
@@ -97,6 +104,7 @@ const RDNA2_GEMM_KERNEL: KernelSpec = KernelSpec {
     gemm_flavor: GemmFlavor::Rdna2Dot4,
     symbols: &[
         "prl_gemm_rdna2_dot4_basis_slice",
+        "prl_gemm_rdna2_dot4_basis_strided_8x16",
         "prl_gemm_rdna2_dot4_slice",
     ],
 };
@@ -106,7 +114,10 @@ const RDNA3_GEMM_KERNEL: KernelSpec = KernelSpec {
     id_suffix: "gemm-wmma-v1",
     role: "noisygemm",
     gemm_flavor: GemmFlavor::Rdna3Wmma,
-    symbols: &["prl_gemm_rdna34_wmma_slice"],
+    symbols: &[
+        "prl_gemm_rdna34_wmma_slice",
+        "prl_gemm_rdna3_wmma_strided_8x16",
+    ],
 };
 
 const RDNA4_GEMM_KERNEL: KernelSpec = KernelSpec {
@@ -117,6 +128,7 @@ const RDNA4_GEMM_KERNEL: KernelSpec = KernelSpec {
     symbols: &[
         "prl_gemm_rdna34_wmma_slice",
         "prl_gemm_rdna4_wmma_lean_slice",
+        "prl_gemm_rdna4_wmma_w64_strided_8x16",
         "prl_gemm_rdna4_wmma_wave64_slice",
     ],
 };
@@ -610,6 +622,7 @@ mod tests {
                 gemm.symbols,
                 &[
                     "prl_gemm_rdna2_dot4_basis_slice",
+                    "prl_gemm_rdna2_dot4_basis_strided_8x16",
                     "prl_gemm_rdna2_dot4_slice"
                 ]
             );
@@ -626,11 +639,18 @@ mod tests {
                     &[
                         "prl_gemm_rdna34_wmma_slice",
                         "prl_gemm_rdna4_wmma_lean_slice",
+                        "prl_gemm_rdna4_wmma_w64_strided_8x16",
                         "prl_gemm_rdna4_wmma_wave64_slice"
                     ]
                 );
             } else {
-                assert_eq!(gemm.symbols, &["prl_gemm_rdna34_wmma_slice"]);
+                assert_eq!(
+                    gemm.symbols,
+                    &[
+                        "prl_gemm_rdna34_wmma_slice",
+                        "prl_gemm_rdna3_wmma_strided_8x16"
+                    ]
+                );
             }
         }
     }

@@ -98,6 +98,115 @@ extern "C" __global__ void prl_jobprep_zero_leaf_cvs(
     }
 }
 
+// Hashes a 1024-byte constant-fill chunk (`fill_byte` across valid bytes up to `total_bytes`,
+// zero-padded beyond `total_bytes` on a partial final leaf) with KEYED_HASH (no ROOT flag).
+static __device__ __forceinline__ void blake3_keyed_const_chunk_cv_local(
+    const uint32_t key_words[8],
+    uint8_t fill_byte,
+    uint64_t total_bytes,
+    uint64_t chunk_counter,
+    uint32_t out_cv[8]
+) {
+    uint32_t cv[8];
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        cv[i] = key_words[i];
+    }
+
+    uint64_t leaf_start = chunk_counter << 10;
+    uint64_t rem_bytes = (total_bytes > leaf_start) ? (total_bytes - leaf_start) : 0ull;
+    uint32_t valid = (rem_bytes >= 1024ull) ? 1024u : static_cast<uint32_t>(rem_bytes);
+    uint32_t fill_word = 0x01010101u * static_cast<uint32_t>(fill_byte);
+
+    if (valid == 1024u) {
+        uint32_t block[16];
+        #pragma unroll
+        for (uint32_t w = 0u; w < 16u; ++w) {
+            block[w] = fill_word;
+        }
+        for (uint32_t blk = 0u; blk < 16u; ++blk) {
+            uint32_t flags = FLAG_KEYED_HASH
+                           | ((blk == 0u) ? FLAG_CHUNK_START : 0u)
+                           | ((blk == 15u) ? FLAG_CHUNK_END : 0u);
+            uint32_t out16[16];
+            blake3_compress(cv, block, chunk_counter, 64u, flags, out16);
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                cv[i] = out16[i];
+            }
+        }
+    } else {
+        for (uint32_t blk = 0u; blk < 16u; ++blk) {
+            uint32_t block[16];
+            uint32_t blk_start = blk << 6;
+            #pragma unroll
+            for (uint32_t w = 0u; w < 16u; ++w) {
+                uint32_t w_start = blk_start + (w << 2);
+                if (w_start + 4u <= valid) {
+                    block[w] = fill_word;
+                } else if (w_start >= valid) {
+                    block[w] = 0u;
+                } else {
+                    uint32_t rem = valid - w_start;
+                    uint32_t mask = (1u << (rem << 3)) - 1u;
+                    block[w] = fill_word & mask;
+                }
+            }
+            uint32_t flags = FLAG_KEYED_HASH
+                           | ((blk == 0u) ? FLAG_CHUNK_START : 0u)
+                           | ((blk == 15u) ? FLAG_CHUNK_END : 0u);
+            uint32_t out16[16];
+            blake3_compress(cv, block, chunk_counter, 64u, flags, out16);
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                cv[i] = out16[i];
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        out_cv[i] = cv[i];
+    }
+}
+
+// Computes keyed BLAKE3 chunk chaining values for `total_leaves` constant-fill 1024-byte leaves
+// (`base_fill_u32 & 0xFF` across valid bytes up to `total_bytes`, zero-padded past `total_bytes`
+// on a partial final leaf). Matches `kernels/cuda/jobprep.cu::prl_jobprep_const_leaf_cvs`.
+extern "C" __global__ void prl_jobprep_const_leaf_cvs(
+    const uint32_t* __restrict__ k_job_words,
+    uint32_t*       __restrict__ out_leaf_cvs,
+    uint64_t                     total_leaves,
+    uint64_t                     total_bytes,
+    uint32_t                     base_fill_u32
+) {
+    __shared__ uint32_t s_k_job[8];
+    if (threadIdx.x < 8u) {
+        s_k_job[threadIdx.x] = k_job_words[threadIdx.x];
+    }
+    __syncthreads();
+
+    uint64_t leaf_idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (leaf_idx >= total_leaves) {
+        return;
+    }
+
+    uint32_t cv[8];
+    blake3_keyed_const_chunk_cv_local(
+        s_k_job,
+        static_cast<uint8_t>(base_fill_u32 & 0xFFu),
+        total_bytes,
+        leaf_idx,
+        cv
+    );
+
+    uint32_t* dst_cv = out_leaf_cvs + leaf_idx * 8ull;
+    #pragma unroll
+    for (uint32_t w = 0u; w < 8u; ++w) {
+        dst_cv[w] = cv[w];
+    }
+}
+
 // Folds one level of the binary keyed BLAKE3 Merkle tree.
 // Matches `pearl-blake3::MerkleTree`: odd trailing nodes are promoted unchanged (`out[last] = in[last]`).
 // Set `is_root != 0` on the final 2->1 reduction level.
@@ -496,3 +605,292 @@ extern "C" __global__ void prl_hip_pack_b_kmajor(
     uint64_t dst_off   = ((panel_idx << 5) + lane) << 3;
     *reinterpret_cast<uint2*>(out_b_packed + dst_off) = val;
 }
+
+// -----------------------------------------------------------------------------
+// Rank-Major Unsigned `[0..63]` Basis Generators for RDNA2 SWAR `base_fill = +63`
+// -----------------------------------------------------------------------------
+// Mathematical equivalence (per byte `p, q` from BLAKE3 digest):
+//   `((p & 63) + 63) - (q & 63) == 63 + (((p & 63) - 32) - ((q & 63) - 32))` in `[0, 126]`.
+// Across 4 packed bytes in a `uint32_t`, `(u_pos + 0x3F3F3F3Fu) - u_neg` has ZERO cross-byte
+// carry (each sum byte in `[63, 126]`) and ZERO cross-byte borrow (each diff byte in `[0, 126]`),
+// directly producing valid signed `int8_t` inputs for `v_dot4c_i32_i8` with `base_fill = +63`.
+
+// Generates tile-blocked rank-major unsigned `[0..63]` column basis `U_B`:
+//   layout: `out_basis_b_rm[n_tile_256][rank][256 B]` (`32 KiB`/tile at `rank = 128`,
+//           `32 MiB` total at `N = 262,144` — 100% resident in RX 6700 XT's 96 MiB Infinity Cache).
+// Within each 256-byte rank row, Wave32 lane `L in [0..31]`'s 8-byte `uint2` holds:
+//   - bytes `0..3` (`.x`): columns `4*L + {0, 1, 2, 3}`       (cols `0..127`)
+//   - bytes `4..7` (`.y`): columns `128 + 4*L + {0, 1, 2, 3}` (cols `128..255`)
+// so `prl_gemm_rdna2_dot4_basis_strided_8x16` streams 256 B/wave via coalesced `global_load_dwordx2`
+// and writes `B_stage` slots `L` and `L + 32` via bank-conflict-free `ds_write_b128`.
+// Out-of-bounds columns (`col >= num_cols`) are zero-padded.
+// Launch: grid=(ceil(num_cols / 256), 1, 1), block=(256, 1, 1).
+extern "C" __global__ __launch_bounds__(256, 2)
+void prl_hip_gen_basis_b_rm(
+    const uint32_t* __restrict__ b_key_words,
+    uint32_t                     num_cols,
+    uint32_t                     rank,
+    uint8_t*        __restrict__ out_basis_b_rm
+) {
+    if (rank == 0u || (rank & 31u) != 0u) {
+        return;
+    }
+    uint32_t n_tile = blockIdx.x;
+    uint32_t col_tile_base = n_tile << 8;
+    if (col_tile_base >= num_cols) {
+        return;
+    }
+
+    __shared__ uint32_t s_key[8];
+    __shared__ alignas(16) uint8_t s_buf[128][132]; // 64 lo cols + 64 hi cols (+128) x 128 ranks
+
+    uint32_t tid = threadIdx.x;
+    if (tid < 8u) {
+        s_key[tid] = b_key_words[tid];
+    }
+    __syncthreads();
+
+    uint32_t hashes_per_col = rank >> 5;
+    uint64_t tile_byte_base = static_cast<uint64_t>(n_tile) * static_cast<uint64_t>(rank) * 256ull;
+    uint8_t* tile_dst = out_basis_b_rm + tile_byte_base;
+
+    uint32_t c_in_q = tid >> 2; // 0..63
+    uint32_t h_loc  = tid & 3u; // 0..3
+
+    for (uint32_t r_base = 0u; r_base < rank; r_base += 128u) {
+        uint32_t h_base = r_base >> 5;
+        uint32_t h_rem  = hashes_per_col - h_base;
+        uint32_t h_cnt  = (h_rem < 4u) ? h_rem : 4u;
+        uint32_t r_cnt  = h_cnt << 5; // up to 128
+
+        // Two paired passes:
+        //   pass 0: lo = cols [0..63]   paired with hi = cols [128..191] -> lanes 0..15  (bytes 0..127)
+        //   pass 1: lo = cols [64..127] paired with hi = cols [192..255] -> lanes 16..31 (bytes 128..255)
+        #pragma unroll
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            if (h_loc < h_cnt) {
+                #pragma unroll
+                for (uint32_t half = 0u; half < 2u; ++half) {
+                    uint32_t col = col_tile_base + (half << 7) + (pass << 6) + c_in_q;
+                    uint32_t* dst32 = reinterpret_cast<uint32_t*>(&s_buf[(half << 6) + c_in_q][h_loc << 5]);
+                    if (col < num_cols) {
+                        uint32_t digest[8];
+                        get_random_hash_words(
+                            col * hashes_per_col + h_base + h_loc,
+                            1u,
+                            s_key,
+                            0u,
+                            digest
+                        );
+                        #pragma unroll
+                        for (uint32_t w = 0u; w < 8u; ++w) {
+                            dst32[w] = digest[w] & 0x3F3F3F3Fu;
+                        }
+                    } else {
+                        #pragma unroll
+                        for (uint32_t w = 0u; w < 8u; ++w) {
+                            dst32[w] = 0u;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
+            // Each uint4 packs 2 lanes (16 bytes): {lo[0..3], hi[0..3], lo[4..7], hi[4..7]}.
+            uint32_t total_u4 = r_cnt << 3; // r_cnt ranks x 8 strips of 16 B (= 128 B/rank)
+            for (uint32_t idx = tid; idx < total_u4; idx += 256u) {
+                uint32_t r_loc = idx >> 3;
+                uint32_t g     = idx & 7u;   // 0..7 -> 8-col group within 64-col half
+                uint32_t c0    = g << 3;
+                uint32_t w0 = static_cast<uint32_t>(s_buf[c0 + 0u][r_loc])
+                            | (static_cast<uint32_t>(s_buf[c0 + 1u][r_loc]) << 8)
+                            | (static_cast<uint32_t>(s_buf[c0 + 2u][r_loc]) << 16)
+                            | (static_cast<uint32_t>(s_buf[c0 + 3u][r_loc]) << 24);
+                uint32_t w1 = static_cast<uint32_t>(s_buf[64u + c0 + 0u][r_loc])
+                            | (static_cast<uint32_t>(s_buf[64u + c0 + 1u][r_loc]) << 8)
+                            | (static_cast<uint32_t>(s_buf[64u + c0 + 2u][r_loc]) << 16)
+                            | (static_cast<uint32_t>(s_buf[64u + c0 + 3u][r_loc]) << 24);
+                uint32_t w2 = static_cast<uint32_t>(s_buf[c0 + 4u][r_loc])
+                            | (static_cast<uint32_t>(s_buf[c0 + 5u][r_loc]) << 8)
+                            | (static_cast<uint32_t>(s_buf[c0 + 6u][r_loc]) << 16)
+                            | (static_cast<uint32_t>(s_buf[c0 + 7u][r_loc]) << 24);
+                uint32_t w3 = static_cast<uint32_t>(s_buf[64u + c0 + 4u][r_loc])
+                            | (static_cast<uint32_t>(s_buf[64u + c0 + 5u][r_loc]) << 8)
+                            | (static_cast<uint32_t>(s_buf[64u + c0 + 6u][r_loc]) << 16)
+                            | (static_cast<uint32_t>(s_buf[64u + c0 + 7u][r_loc]) << 24);
+                uint64_t out_off = static_cast<uint64_t>(r_base + r_loc) * 256ull
+                                 + static_cast<uint64_t>((pass << 7) + (g << 4));
+                *reinterpret_cast<uint4*>(tile_dst + out_off) = uint4{w0, w1, w2, w3};
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// Fused per-nonce generator producing tile-blocked rank-major unsigned `[0..63]` `U_A` AND
+// compact `pairs_a` (`k` packed `uint16_t`: low byte = pos_idx, high byte = neg_idx).
+// Supports multi-nonce batching via `blockIdx.z` (`0 .. batch_size - 1`):
+//   - `a_key_words`:    `[batch_size][8]`
+//   - `out_basis_a_rm`: `[batch_size][ceil(search_m / 128)][rank][128 rows]` (`16 KiB`/tile at `rank = 128`)
+//   - `out_pairs_a`:    `[batch_size][k]`
+// Either `out_basis_a_rm` or `out_pairs_a` may be nullptr to skip that output.
+// Launch:
+//   num_m_tiles  = out_basis_a_rm ? ceil(search_m / 128) : 0
+//   num_pair_wgs = out_pairs_a    ? ceil(ceil(k / 8) / 256) : 0
+//   grid  = (num_m_tiles + num_pair_wgs, 1, batch_size)
+//   block = (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256, 2)
+void prl_hip_seeds_pack_a_rm(
+    const uint32_t* __restrict__ a_key_words,
+    uint32_t                     search_m,
+    uint32_t                     k,
+    uint32_t                     rank,
+    uint8_t*        __restrict__ out_basis_a_rm,
+    uint16_t*       __restrict__ out_pairs_a
+) {
+    if (rank == 0u || rank > 256u || (rank & 31u) != 0u) {
+        return;
+    }
+
+    uint32_t batch_idx = blockIdx.z;
+    uint32_t tid       = threadIdx.x;
+
+    __shared__ uint32_t s_key[8];
+    if (tid < 8u) {
+        s_key[tid] = a_key_words[static_cast<uint64_t>(batch_idx) * 8ull + tid];
+    }
+    __syncthreads();
+
+    uint32_t num_m_tiles = (out_basis_a_rm != nullptr) ? ((search_m + 127u) >> 7) : 0u;
+
+    if (blockIdx.x < num_m_tiles) {
+        __shared__ alignas(16) uint8_t s_buf[64][132]; // 64 rows x 128 ranks (+4B pad)
+
+        uint32_t m_tile         = blockIdx.x;
+        uint32_t row_tile_base  = m_tile << 7;
+        uint32_t hashes_per_row = rank >> 5;
+        uint64_t nonce_stride   = static_cast<uint64_t>(num_m_tiles)
+                                * static_cast<uint64_t>(rank) * 128ull;
+        uint64_t tile_off       = static_cast<uint64_t>(m_tile)
+                                * static_cast<uint64_t>(rank) * 128ull;
+        uint8_t* tile_dst       = out_basis_a_rm
+                                + static_cast<uint64_t>(batch_idx) * nonce_stride
+                                + tile_off;
+
+        uint32_t r_in_64 = tid >> 2; // 0..63
+        uint32_t h_loc   = tid & 3u; // 0..3
+
+        for (uint32_t r_base = 0u; r_base < rank; r_base += 128u) {
+            uint32_t h_base = r_base >> 5;
+            uint32_t h_rem  = hashes_per_row - h_base;
+            uint32_t h_cnt  = (h_rem < 4u) ? h_rem : 4u;
+            uint32_t r_cnt  = h_cnt << 5;
+
+            #pragma unroll
+            for (uint32_t half = 0u; half < 2u; ++half) {
+                uint32_t row = row_tile_base + (half << 6) + r_in_64;
+                if (h_loc < h_cnt) {
+                    uint32_t* dst32 = reinterpret_cast<uint32_t*>(&s_buf[r_in_64][h_loc << 5]);
+                    if (row < search_m) {
+                        uint32_t digest[8];
+                        get_random_hash_words(
+                            row * hashes_per_row + h_base + h_loc,
+                            0u,
+                            s_key,
+                            0u,
+                            digest
+                        );
+                        #pragma unroll
+                        for (uint32_t w = 0u; w < 8u; ++w) {
+                            dst32[w] = digest[w] & 0x3F3F3F3Fu;
+                        }
+                    } else {
+                        #pragma unroll
+                        for (uint32_t w = 0u; w < 8u; ++w) {
+                            dst32[w] = 0u;
+                        }
+                    }
+                }
+                __syncthreads();
+
+                uint32_t total_u4 = r_cnt << 2; // r_cnt ranks x 4 strips of 16 rows
+                for (uint32_t idx = tid; idx < total_u4; idx += 256u) {
+                    uint32_t r_loc = idx >> 2;
+                    uint32_t m16   = (idx & 3u) << 4;
+                    uint32_t w0 = static_cast<uint32_t>(s_buf[m16 + 0u][r_loc])
+                                | (static_cast<uint32_t>(s_buf[m16 + 1u][r_loc]) << 8)
+                                | (static_cast<uint32_t>(s_buf[m16 + 2u][r_loc]) << 16)
+                                | (static_cast<uint32_t>(s_buf[m16 + 3u][r_loc]) << 24);
+                    uint32_t w1 = static_cast<uint32_t>(s_buf[m16 + 4u][r_loc])
+                                | (static_cast<uint32_t>(s_buf[m16 + 5u][r_loc]) << 8)
+                                | (static_cast<uint32_t>(s_buf[m16 + 6u][r_loc]) << 16)
+                                | (static_cast<uint32_t>(s_buf[m16 + 7u][r_loc]) << 24);
+                    uint32_t w2 = static_cast<uint32_t>(s_buf[m16 + 8u][r_loc])
+                                | (static_cast<uint32_t>(s_buf[m16 + 9u][r_loc]) << 8)
+                                | (static_cast<uint32_t>(s_buf[m16 + 10u][r_loc]) << 16)
+                                | (static_cast<uint32_t>(s_buf[m16 + 11u][r_loc]) << 24);
+                    uint32_t w3 = static_cast<uint32_t>(s_buf[m16 + 12u][r_loc])
+                                | (static_cast<uint32_t>(s_buf[m16 + 13u][r_loc]) << 8)
+                                | (static_cast<uint32_t>(s_buf[m16 + 14u][r_loc]) << 16)
+                                | (static_cast<uint32_t>(s_buf[m16 + 15u][r_loc]) << 24);
+                    uint64_t out_off = static_cast<uint64_t>(r_base + r_loc) * 128ull
+                                     + static_cast<uint64_t>((half << 6) + m16);
+                    *reinterpret_cast<uint4*>(tile_dst + out_off) = uint4{w0, w1, w2, w3};
+                }
+                __syncthreads();
+            }
+        }
+        return;
+    }
+
+    if (out_pairs_a == nullptr) {
+        return;
+    }
+
+    uint32_t num_hashes = (k + 7u) >> 3;
+    uint32_t p_wg       = blockIdx.x - num_m_tiles;
+    uint32_t p_idx      = (p_wg << 8) + tid;
+    if (p_idx >= num_hashes) {
+        return;
+    }
+
+    uint16_t* dst_pairs = out_pairs_a + static_cast<uint64_t>(batch_idx) * static_cast<uint64_t>(k);
+
+    uint32_t digest[8];
+    get_random_hash_words(p_idx, 0u, s_key, 1u, digest);
+    uint32_t rank_mask = rank - 1u;
+    uint32_t c_base    = p_idx << 3;
+    if (c_base + 8u <= k) {
+        uint32_t packed[4];
+        #pragma unroll
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            uint32_t r0 = digest[p * 2u + 0u];
+            uint32_t f0 = r0 & rank_mask;
+            uint32_t s0 = f0 ^ (1u + mul_hi_u32(rank_mask, r0));
+            uint32_t pair0 = (f0 & 0xFFu) | ((s0 & 0xFFu) << 8);
+
+            uint32_t r1 = digest[p * 2u + 1u];
+            uint32_t f1 = r1 & rank_mask;
+            uint32_t s1 = f1 ^ (1u + mul_hi_u32(rank_mask, r1));
+            uint32_t pair1 = (f1 & 0xFFu) | ((s1 & 0xFFu) << 8);
+
+            packed[p] = pair0 | (pair1 << 16);
+        }
+        *reinterpret_cast<uint4*>(dst_pairs + c_base) =
+            uint4{packed[0], packed[1], packed[2], packed[3]};
+    } else {
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            uint32_t c = c_base + j;
+            if (c < k) {
+                uint32_t r = digest[j];
+                uint32_t f = r & rank_mask;
+                uint32_t s = f ^ (1u + mul_hi_u32(rank_mask, r));
+                dst_pairs[c] = static_cast<uint16_t>((f & 0xFFu) | ((s & 0xFFu) << 8));
+            }
+        }
+    }
+}
+
+#include "jobprep_wmma_pack.h"
+

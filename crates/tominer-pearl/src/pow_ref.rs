@@ -3326,4 +3326,50 @@ mod tests {
             VerifyError::InvalidParams(_)
         ));
     }
+
+    #[test]
+    fn amd_strided_8x16_specs_roundtrip_and_valid_offsets_match_kernels() {
+        // RDNA2 rows: [(1, 4), (64, 2)], period 128, valid offsets 0, 4, ..., 60 mod 128.
+        let r2_rows = PeriodicPattern::from_spec(&PeriodicPatternSpec::strided_rdna2_8_rows())
+            .expect("RDNA2 8-row spec must be canonical");
+        assert_eq!(r2_rows.shape, [(1, 4), (64, 2), (128, 1)]);
+        let r2_row_offs = r2_rows.valid_offsets_in(128);
+        assert_eq!(r2_row_offs, (0..16).map(|ty| ty * 4).collect::<Vec<u32>>());
+        assert_eq!(r2_rows.valid_offsets_in(256).len(), 32);
+
+        // RDNA2 cols: [(1, 4), (64, 4)], period 256, valid offsets 0, 4, ..., 60 mod 256.
+        let r2_cols = PeriodicPattern::from_spec(&PeriodicPatternSpec::strided_rdna2_16_cols())
+            .expect("RDNA2 16-col spec must be canonical");
+        assert_eq!(r2_cols.shape, [(1, 4), (64, 4), (256, 1)]);
+        let r2_col_offs = r2_cols.valid_offsets_in(256);
+        assert_eq!(r2_col_offs, (0..16).map(|tx| tx * 4).collect::<Vec<u32>>());
+        assert_eq!(r2_cols.valid_offsets_in(512).len(), 32);
+
+        // RDNA3/4 rows: [(16, 8)], period 128, valid offsets 0..=15 mod 128.
+        let r34_rows = PeriodicPattern::from_spec(&PeriodicPatternSpec::strided_rdna34_8_rows())
+            .expect("RDNA3/4 8-row spec must be canonical");
+        assert_eq!(r34_rows.shape, [(16, 8), (128, 1), (128, 1)]);
+        assert_eq!(r34_rows.valid_offsets_in(128), (0..16).collect::<Vec<u32>>());
+        assert_eq!(r34_rows.valid_offsets_in(256).len(), 32);
+
+        // RDNA3 cols: [(2, 16)], period 32, valid offsets 0, 1 mod 32.
+        let r3_cols = PeriodicPattern::from_spec(&PeriodicPatternSpec::strided_rdna3_16_cols())
+            .expect("RDNA3 16-col spec must be canonical");
+        assert_eq!(r3_cols.shape, [(2, 16), (32, 1), (32, 1)]);
+        assert_eq!(r3_cols.valid_offsets_in(32), vec![0, 1]);
+        assert_eq!(r3_cols.valid_offsets_in(256).len(), 16);
+
+        // RDNA4 cols: [(1, 4), (16, 4)], period 64, valid offsets 0, 4, 8, 12 mod 64.
+        let r4_cols = PeriodicPattern::from_spec(&PeriodicPatternSpec::strided_rdna4_16_cols())
+            .expect("RDNA4 16-col spec must be canonical");
+        assert_eq!(r4_cols.shape, [(1, 4), (16, 4), (64, 1)]);
+        assert_eq!(r4_cols.valid_offsets_in(64), vec![0, 4, 8, 12]);
+        assert_eq!(r4_cols.valid_offsets_in(256).len(), 16);
+
+        // Verify byte round-trip for all 5 patterns.
+        for pat in [r2_rows, r2_cols, r34_rows, r3_cols, r4_cols] {
+            let bytes = pat.to_bytes();
+            assert_eq!(PeriodicPattern::from_bytes(&bytes).unwrap(), pat);
+        }
+    }
 }

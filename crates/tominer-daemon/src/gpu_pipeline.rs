@@ -9,9 +9,17 @@ use std::time::{Duration, Instant};
 use tominer_core::protocol::{ActiveJob, PearlMiningConfig, PearlMiningParams};
 use tominer_core::types::{ActiveGeometrySnapshot, GpuExtendedTelemetry, IterProfileSnapshot};
 use tominer_hal::hip::{
-    launch_hip_basis_slice, launch_hip_gen_basis_b, launch_hip_gen_pairs, launch_hip_seeds_pack_a,
-    rdna2_basis_macro_tile_dims, HipBasisSliceArgs, HIP_SYMBOL_GEN_BASIS_B,
-    HIP_SYMBOL_RDNA2_BASIS_SLICE,
+    launch_hip_basis_slice, launch_hip_gen_basis_b, launch_hip_gen_basis_b_rm,
+    launch_hip_gen_pack_a_rdna3_k16, launch_hip_gen_pack_a_rdna4_k64, launch_hip_gen_pairs,
+    launch_hip_pack_b_rdna3_k16, launch_hip_pack_b_rdna4_k64, launch_hip_rdna2_basis_strided_8x16,
+    launch_hip_rdna3_wmma_strided_8x16, launch_hip_rdna4_wmma_w64_strided_8x16,
+    launch_hip_seeds_pack_a, launch_hip_seeds_pack_a_rm, rdna2_basis_a_rm_bytes,
+    rdna2_basis_b_rm_bytes, rdna2_basis_macro_tile_dims, HipBasisSliceArgs,
+    HipRdna2BasisStrided8x16Args, HipWmmaStrided8x16Args, HIP_SYMBOL_GEN_BASIS_B,
+    HIP_SYMBOL_GEN_BASIS_B_RM, HIP_SYMBOL_GEN_PACK_A_RDNA3_K16, HIP_SYMBOL_GEN_PACK_A_RDNA4_K64,
+    HIP_SYMBOL_PACK_B_RDNA3_K16, HIP_SYMBOL_PACK_B_RDNA4_K64, HIP_SYMBOL_RDNA2_BASIS_SLICE,
+    HIP_SYMBOL_RDNA2_BASIS_STRIDED_8X16, HIP_SYMBOL_RDNA3_WMMA_STRIDED_8X16,
+    HIP_SYMBOL_RDNA4_WMMA_W64_STRIDED_8X16, HIP_SYMBOL_SEEDS_PACK_A_RM,
 };
 use tominer_hal::{
     CompiledLane, DeviceBuf, EventHandle, EventSync, FunctionHandle, GpuArch, GpuDevice, HalError,
@@ -44,8 +52,12 @@ pub const ADAPTIVE_MAX_BATCH: u32 = 64;
 pub enum ActiveDispatchMode {
     /// NVIDIA `sm_86`/`sm_89`/`sm_120` rank-128 basis-resident `compact128` (`128x384`, `96 KiB` SMEM).
     CudaCompact128,
-    /// AMD RDNA2 (`gfx103x`) rank-128 basis-gather (`prl_gemm_rdna2_dot4_basis_slice`).
+    /// AMD RDNA2 (`gfx103x`) rank-128 basis-gather (`prl_gemm_rdna2_dot4_basis_strided_8x16` or
+    /// legacy contiguous `prl_gemm_rdna2_dot4_basis_slice`).
     HipRdna2Basis,
+    /// AMD RDNA3/4 (`gfx11xx`/`gfx12xx`) K-panel packed-WMMA strided `8x16`
+    /// (`prl_gemm_rdna3_wmma_strided_8x16` / `prl_gemm_rdna4_wmma_w64_strided_8x16`).
+    HipWmmaPacked,
     /// Universal dense macro-tiled CUDA/HIP/Mock dispatch.
     DenseMacroTile,
 }
@@ -55,7 +67,30 @@ impl ActiveDispatchMode {
         match self {
             Self::CudaCompact128 => "compact128",
             Self::HipRdna2Basis => "rdna2-basis",
+            Self::HipWmmaPacked => "hip-wmma-packed",
             Self::DenseMacroTile => "dense-macro",
+        }
+    }
+}
+
+/// Capabilities probed from the loaded GPU lane + optional `compact128` module for dispatch routing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LaneDispatchCaps {
+    pub has_compact128: bool,
+    pub supports_rdna2_basis: bool,
+    pub supports_rdna2_strided_8x16: bool,
+    pub supports_rdna3_wmma_packed: bool,
+    pub supports_rdna4_wmma_packed: bool,
+}
+
+impl LaneDispatchCaps {
+    pub fn from_lane(lane: &dyn CompiledLane, has_compact128: bool) -> Self {
+        Self {
+            has_compact128,
+            supports_rdna2_basis: lane.supports_basis_gather(),
+            supports_rdna2_strided_8x16: lane.supports_rdna2_strided_8x16(),
+            supports_rdna3_wmma_packed: lane.supports_rdna3_wmma_packed(),
+            supports_rdna4_wmma_packed: lane.supports_rdna4_wmma_packed(),
         }
     }
 }
@@ -77,19 +112,19 @@ pub fn resolve_job_dispatch(
     arch: GpuArch,
     free_vram_bytes: u64,
     vram_budget_mib: Option<u64>,
-    has_compact128: bool,
-    supports_rdna2_basis: bool,
+    caps: LaneDispatchCaps,
     pool_job: &ActiveJob,
 ) -> ResolvedJobDispatch {
     let pool_explicit = pool_job.params != PearlMiningParams::default_arch();
     let effective_budget = effective_budget(free_vram_bytes, vram_budget_mib);
 
     if !pool_explicit {
-        let basis_capable = has_compact128 || supports_rdna2_basis;
+        let basis_capable =
+            caps.has_compact128 || caps.supports_rdna2_basis || caps.supports_rdna2_strided_8x16;
         let auto = select_auto_geometry(arch, free_vram_bytes, vram_budget_mib, basis_capable);
         let p = auto.config.params;
 
-        if has_compact128
+        if caps.has_compact128
             && auto.compact128
             && auto.config.rows_pattern_spec.is_some()
             && auto.config.cols_pattern_spec.is_some()
@@ -107,9 +142,11 @@ pub fn resolve_job_dispatch(
             };
         }
 
-        if supports_rdna2_basis
+        if caps.supports_rdna2_strided_8x16
+            && auto.config.is_strided_rdna2_8x16()
             && p.rank == 128
-            && rdna2_basis_macro_tile_dims(p.rows_pattern, p.cols_pattern).is_some()
+            && p.k >= 128
+            && p.k % 128 == 0
         {
             return ResolvedJobDispatch {
                 config: auto.config,
@@ -118,8 +155,57 @@ pub fn resolve_job_dispatch(
             };
         }
 
+        if caps.supports_rdna2_basis
+            && p.rank == 128
+            && rdna2_basis_macro_tile_dims(p.rows_pattern, p.cols_pattern).is_some()
+        {
+            return ResolvedJobDispatch {
+                config: PearlMiningConfig::from_params(p),
+                mode: ActiveDispatchMode::HipRdna2Basis,
+                auto_selected: true,
+            };
+        }
+
+        if caps.supports_rdna3_wmma_packed
+            && matches!(arch, GpuArch::AmdGfx { major: 11, .. })
+            && auto.config.is_strided_rdna3_8x16()
+            && p.rank >= 128
+            && p.rank.is_power_of_two()
+            && p.search_m() >= 128
+            && p.search_m() % 128 == 0
+            && p.n >= 256
+            && p.n % 256 == 0
+            && p.k >= 128
+            && p.k % 128 == 0
+        {
+            return ResolvedJobDispatch {
+                config: auto.config,
+                mode: ActiveDispatchMode::HipWmmaPacked,
+                auto_selected: true,
+            };
+        }
+
+        if caps.supports_rdna4_wmma_packed
+            && matches!(arch, GpuArch::AmdGfx { major: 12, .. })
+            && auto.config.is_strided_rdna4_8x16()
+            && p.rank >= 128
+            && p.rank.is_power_of_two()
+            && p.search_m() >= 256
+            && p.search_m() % 256 == 0
+            && p.n >= 256
+            && p.n % 256 == 0
+            && p.k >= 128
+            && p.k % 128 == 0
+        {
+            return ResolvedJobDispatch {
+                config: auto.config,
+                mode: ActiveDispatchMode::HipWmmaPacked,
+                auto_selected: true,
+            };
+        }
+
         return ResolvedJobDispatch {
-            config: auto.config,
+            config: PearlMiningConfig::from_params(p),
             mode: ActiveDispatchMode::DenseMacroTile,
             auto_selected: true,
         };
@@ -127,7 +213,7 @@ pub fn resolve_job_dispatch(
 
     // Pool pushed explicit `pearl.set_mining_params`: preserve exact `(m, n, k, rank, h, w)`.
     let p = pool_job.params;
-    if has_compact128
+    if caps.has_compact128
         && p.is_16x12()
         && p.rank == 128
         && p.search_m() >= 128
@@ -144,7 +230,7 @@ pub fn resolve_job_dispatch(
         };
     }
 
-    if supports_rdna2_basis
+    if caps.supports_rdna2_basis
         && p.rank == 128
         && rdna2_basis_macro_tile_dims(p.rows_pattern, p.cols_pattern).is_some()
     {
@@ -155,6 +241,54 @@ pub fn resolve_job_dispatch(
             return ResolvedJobDispatch {
                 config: PearlMiningConfig::from_params(p),
                 mode: ActiveDispatchMode::HipRdna2Basis,
+                auto_selected: false,
+            };
+        }
+    }
+
+    if caps.supports_rdna3_wmma_packed
+        && matches!(arch, GpuArch::AmdGfx { major: 11, .. })
+        && p.rows_pattern == 8
+        && p.cols_pattern == 16
+        && p.rank >= 128
+        && p.rank.is_power_of_two()
+        && p.search_m() >= 128
+        && p.search_m() % 128 == 0
+        && p.n >= 256
+        && p.n % 256 == 0
+        && p.k >= 128
+        && p.k % 128 == 0
+    {
+        let peak_vram = estimate_vram_bytes(&p, false)
+            .saturating_add((p.n as u64).saturating_mul(p.k as u64));
+        if peak_vram <= effective_budget {
+            return ResolvedJobDispatch {
+                config: PearlMiningConfig::with_strided_rdna3_8x16(p),
+                mode: ActiveDispatchMode::HipWmmaPacked,
+                auto_selected: false,
+            };
+        }
+    }
+
+    if caps.supports_rdna4_wmma_packed
+        && matches!(arch, GpuArch::AmdGfx { major: 12, .. })
+        && p.rows_pattern == 8
+        && p.cols_pattern == 16
+        && p.rank >= 128
+        && p.rank.is_power_of_two()
+        && p.search_m() >= 256
+        && p.search_m() % 256 == 0
+        && p.n >= 256
+        && p.n % 256 == 0
+        && p.k >= 128
+        && p.k % 128 == 0
+    {
+        let peak_vram = estimate_vram_bytes(&p, false)
+            .saturating_add((p.n as u64).saturating_mul(p.k as u64));
+        if peak_vram <= effective_budget {
+            return ResolvedJobDispatch {
+                config: PearlMiningConfig::with_strided_rdna4_8x16(p),
+                mode: ActiveDispatchMode::HipWmmaPacked,
                 auto_selected: false,
             };
         }
@@ -196,6 +330,7 @@ pub struct AdaptiveBatchTuner {
     search_m: u32,
     min_rows: u32,
     slice_rows: u32,
+    halve_thresh_ms: f64,
 }
 
 impl AdaptiveBatchTuner {
@@ -213,6 +348,7 @@ impl AdaptiveBatchTuner {
             search_m: 0,
             min_rows: 1,
             slice_rows: 1,
+            halve_thresh_ms: ADAPTIVE_HALVE_THRESH_MS,
         }
     }
 
@@ -240,7 +376,18 @@ impl AdaptiveBatchTuner {
             search_m: search_m.max(min_r),
             min_rows: min_r,
             slice_rows: init_aligned.max(min_r),
+            halve_thresh_ms: ADAPTIVE_HALVE_THRESH_MS,
         }
+    }
+
+    /// Overrides the step-duration halve threshold (e.g. `600 ms` for AMD kernels with
+    /// `< 2 ms` VRAM cooperative cancellation so full-nonce `4096`-row launches maximize
+    /// `U_B`/`B_packed` L2 reuse while staying safely below Windows WDDM's `2000 ms` TDR).
+    pub fn with_halve_thresh_ms(mut self, halve_ms: f64) -> Self {
+        if halve_ms.is_finite() && halve_ms > ADAPTIVE_DOUBLE_THRESH_MS {
+            self.halve_thresh_ms = halve_ms;
+        }
+        self
     }
 
     /// Current power-of-2 nonce batch size (`1..=64`).
@@ -283,7 +430,7 @@ impl AdaptiveBatchTuner {
                     self.slice_rows = aligned;
                     return true;
                 }
-            } else if step_ms >= ADAPTIVE_HALVE_THRESH_MS && self.slice_rows > self.min_rows {
+            } else if step_ms >= self.halve_thresh_ms && self.slice_rows > self.min_rows {
                 let next = (self.slice_rows / 2).max(self.min_rows);
                 let aligned = ((next / self.min_rows) * self.min_rows).max(self.min_rows);
                 if aligned < self.slice_rows {
@@ -771,8 +918,12 @@ impl Compact128JobState {
 }
 
 struct Rdna2BasisSlotBufs {
+    batch_cap: u32,
+    hit_ring_cap: u32,
     seed_a_dev: DeviceBuf,
+    nonces_dev: DeviceBuf,
     seed_a_pinned: PinnedBuf,
+    nonces_pinned: PinnedBuf,
     basis_a_buf: DeviceBuf,
     pairs_a_buf: DeviceBuf,
     hit_ring_buf: DeviceBuf,
@@ -782,13 +933,31 @@ struct Rdna2BasisSlotBufs {
 }
 
 impl Rdna2BasisSlotBufs {
-    fn alloc(dev: &dyn GpuDevice, params: &PearlMiningParams) -> Result<Self, HalError> {
-        let ring_bytes = (PIPELINE_HIT_RING_CAP as usize) * std::mem::size_of::<HitRecord>();
-        let basis_a_bytes = (params.search_m() as usize) * (params.rank as usize);
-        let pairs_a_bytes = (params.k as usize) * 2;
+    fn alloc(
+        dev: &dyn GpuDevice,
+        params: &PearlMiningParams,
+        strided_8x16: bool,
+        batch_cap: u32,
+        hit_ring_cap: u32,
+    ) -> Result<Self, HalError> {
+        let cap = hit_ring_cap.max(1);
+        let bcap = batch_cap.max(1);
+        let ring_bytes = (cap as usize) * std::mem::size_of::<HitRecord>();
+        let seeds_bytes = (bcap as usize) * 32;
+        let nonces_bytes = (bcap as usize) * 8;
+        let basis_a_bytes = if strided_8x16 {
+            rdna2_basis_a_rm_bytes(params.search_m(), params.rank, bcap)
+        } else {
+            (params.search_m() as usize) * (params.rank as usize)
+        };
+        let pairs_a_bytes = (bcap as usize) * (params.k as usize) * 2;
         Ok(Self {
-            seed_a_dev: dev.alloc_device(32, 64)?,
-            seed_a_pinned: dev.alloc_pinned_mapped(64)?,
+            batch_cap: bcap,
+            hit_ring_cap: cap,
+            seed_a_dev: dev.alloc_device(seeds_bytes.max(64), 64)?,
+            nonces_dev: dev.alloc_device(nonces_bytes.max(64), 64)?,
+            seed_a_pinned: dev.alloc_pinned_mapped(seeds_bytes.max(64))?,
+            nonces_pinned: dev.alloc_pinned_mapped(nonces_bytes.max(64))?,
             basis_a_buf: dev.alloc_device(basis_a_bytes.max(64), 256)?,
             pairs_a_buf: dev.alloc_device(pairs_a_bytes.max(64), 64)?,
             hit_ring_buf: dev.alloc_device(ring_bytes, 256)?,
@@ -804,18 +973,25 @@ impl Rdna2BasisSlotBufs {
         let _ = dev.free_device(self.hit_ring_buf);
         let _ = dev.free_device(self.pairs_a_buf);
         let _ = dev.free_device(self.basis_a_buf);
+        let _ = dev.free_pinned_mapped(self.nonces_pinned);
         let _ = dev.free_pinned_mapped(self.seed_a_pinned);
+        let _ = dev.free_device(self.nonces_dev);
         let _ = dev.free_device(self.seed_a_dev);
     }
 }
 
 struct Rdna2BasisJobState {
+    strided_8x16: bool,
     basis_fn: FunctionHandle,
     jobprep_mod: ModuleHandle,
     b_seed_buf: DeviceBuf,
     bound_le_buf: DeviceBuf,
     basis_b_buf: DeviceBuf,
     pairs_b_buf: DeviceBuf,
+    /// Device-VRAM cancel epoch mirror (avoids uncached host-PCIe coherent atomic stalls
+    /// on AMD GPUs while preserving `< 2 ms` cooperative cancellation via `shadow_stream`).
+    cancel_epoch_dev: DeviceBuf,
+    cancel_epoch_synced: Option<u32>,
     slots: [Rdna2BasisSlotBufs; 2],
 }
 
@@ -826,40 +1002,94 @@ impl Rdna2BasisJobState {
         shadow_stream: StreamHandle,
         gpu_job: &PreparedGpuJob,
         target_be: &[u8; 32],
+        strided_8x16: bool,
+    ) -> Result<Self, SelfTestError> {
+        Self::new_with_caps(
+            dev,
+            lane,
+            shadow_stream,
+            gpu_job,
+            target_be,
+            strided_8x16,
+            1,
+            PIPELINE_HIT_RING_CAP,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_caps(
+        dev: &dyn GpuDevice,
+        lane: &dyn CompiledLane,
+        shadow_stream: StreamHandle,
+        gpu_job: &PreparedGpuJob,
+        target_be: &[u8; 32],
+        strided_8x16: bool,
+        batch_cap: u32,
+        hit_ring_cap: u32,
     ) -> Result<Self, SelfTestError> {
         let p = gpu_job.params;
-        let basis_fn = dev.get_function(lane.gemm_module(), HIP_SYMBOL_RDNA2_BASIS_SLICE)?;
-        let _ = dev.get_function(lane.jobprep_module(), HIP_SYMBOL_GEN_BASIS_B)?;
+        let basis_fn = if strided_8x16 {
+            let f = dev.get_function(lane.gemm_module(), HIP_SYMBOL_RDNA2_BASIS_STRIDED_8X16)?;
+            let _ = dev.get_function(lane.jobprep_module(), HIP_SYMBOL_GEN_BASIS_B_RM)?;
+            let _ = dev.get_function(lane.jobprep_module(), HIP_SYMBOL_SEEDS_PACK_A_RM)?;
+            f
+        } else {
+            let f = dev.get_function(lane.gemm_module(), HIP_SYMBOL_RDNA2_BASIS_SLICE)?;
+            let _ = dev.get_function(lane.jobprep_module(), HIP_SYMBOL_GEN_BASIS_B)?;
+            f
+        };
+
+        let basis_b_bytes = if strided_8x16 {
+            rdna2_basis_b_rm_bytes(p.n, p.rank)
+        } else {
+            (p.n as usize) * (p.rank as usize)
+        };
 
         let b_seed_buf = dev.alloc_device(32, 64)?;
         let bound_le_buf = dev.alloc_device(32, 64)?;
-        let basis_b_buf = dev.alloc_device(((p.n as usize) * (p.rank as usize)).max(64), 256)?;
+        let basis_b_buf = dev.alloc_device(basis_b_bytes.max(64), 256)?;
         let pairs_b_buf = dev.alloc_device(((p.k as usize) * 2).max(64), 64)?;
-        let slot0 = Rdna2BasisSlotBufs::alloc(dev, &p)?;
-        let slot1 = Rdna2BasisSlotBufs::alloc(dev, &p)?;
+        let cancel_epoch_dev = dev.alloc_device(64, 64)?;
+        let slot0 = Rdna2BasisSlotBufs::alloc(dev, &p, strided_8x16, batch_cap, hit_ring_cap)?;
+        let slot1 = Rdna2BasisSlotBufs::alloc(dev, &p, strided_8x16, batch_cap, hit_ring_cap)?;
 
         let state = Self {
+            strided_8x16,
             basis_fn,
             jobprep_mod: lane.jobprep_module(),
             b_seed_buf,
             bound_le_buf,
             basis_b_buf,
             pairs_b_buf,
+            cancel_epoch_dev,
+            cancel_epoch_synced: None,
             slots: [slot0, slot1],
         };
 
         state.upload_bound(dev, shadow_stream, gpu_job, target_be)?;
         if !is_mock_dev(dev) {
             dev.memcpy_htod_async(state.b_seed_buf, &gpu_job.b_noise_seed, shadow_stream)?;
-            launch_hip_gen_basis_b(
-                dev,
-                state.jobprep_mod,
-                shadow_stream,
-                state.b_seed_buf,
-                p.n,
-                p.rank,
-                state.basis_b_buf,
-            )?;
+            if strided_8x16 {
+                launch_hip_gen_basis_b_rm(
+                    dev,
+                    state.jobprep_mod,
+                    shadow_stream,
+                    state.b_seed_buf,
+                    p.n,
+                    p.rank,
+                    state.basis_b_buf,
+                )?;
+            } else {
+                launch_hip_gen_basis_b(
+                    dev,
+                    state.jobprep_mod,
+                    shadow_stream,
+                    state.b_seed_buf,
+                    p.n,
+                    p.rank,
+                    state.basis_b_buf,
+                )?;
+            }
             launch_hip_gen_pairs(
                 dev,
                 state.jobprep_mod,
@@ -901,27 +1131,60 @@ impl Rdna2BasisJobState {
         slot: usize,
         gpu_job: &PreparedGpuJob,
         cert_version: u32,
-        nonce: u64,
+        nonces: &[u64],
     ) -> Result<(), SelfTestError> {
         let s = &self.slots[slot & 1];
-        let a_seed = gpu_job.compute_nonce_seed(nonce, cert_version)?;
-        // SAFETY: `seed_a_pinned` is 64 B pinned buffer owned exclusively by this GPU thread.
-        let seed_slice = unsafe { std::slice::from_raw_parts_mut(s.seed_a_pinned.host_ptr, 32) };
-        seed_slice.copy_from_slice(&a_seed);
+        let batch = nonces.len() as u32;
+        if batch == 0 || batch > s.batch_cap {
+            return Err(SelfTestError::InvalidGeometry(format!(
+                "RDNA2 basis batch {batch} exceeds slot capacity {}",
+                s.batch_cap
+            )));
+        }
+        let seed_bytes = nonces.len() * 32;
+        let nonce_bytes = nonces.len() * 8;
+        // SAFETY: `seed_a_pinned` and `nonces_pinned` are sized >= `batch_cap` and owned
+        // exclusively by this GPU thread while `slot` is idle.
+        let (seed_slice, nonce_slice) = unsafe {
+            let ss = std::slice::from_raw_parts_mut(s.seed_a_pinned.host_ptr, seed_bytes);
+            let ns = std::slice::from_raw_parts_mut(s.nonces_pinned.host_ptr, nonce_bytes);
+            (ss, ns)
+        };
+        for (i, &nonce) in nonces.iter().enumerate() {
+            let a_seed = gpu_job.compute_nonce_seed(nonce, cert_version)?;
+            seed_slice[i * 32..(i + 1) * 32].copy_from_slice(&a_seed);
+            nonce_slice[i * 8..(i + 1) * 8].copy_from_slice(&nonce.to_le_bytes());
+        }
 
         if !is_mock_dev(dev) {
             dev.memcpy_htod_async(s.seed_a_dev, seed_slice, shadow_stream)?;
-            launch_hip_seeds_pack_a(
-                dev,
-                self.jobprep_mod,
-                shadow_stream,
-                s.seed_a_dev,
-                gpu_job.params.search_m(),
-                gpu_job.params.k,
-                gpu_job.params.rank,
-                Some(s.basis_a_buf),
-                Some(s.pairs_a_buf),
-            )?;
+            if self.strided_8x16 {
+                dev.memcpy_htod_async(s.nonces_dev, nonce_slice, shadow_stream)?;
+                launch_hip_seeds_pack_a_rm(
+                    dev,
+                    self.jobprep_mod,
+                    shadow_stream,
+                    s.seed_a_dev,
+                    gpu_job.params.search_m(),
+                    gpu_job.params.k,
+                    gpu_job.params.rank,
+                    batch,
+                    Some(s.basis_a_buf),
+                    Some(s.pairs_a_buf),
+                )?;
+            } else {
+                launch_hip_seeds_pack_a(
+                    dev,
+                    self.jobprep_mod,
+                    shadow_stream,
+                    s.seed_a_dev,
+                    gpu_job.params.search_m(),
+                    gpu_job.params.k,
+                    gpu_job.params.rank,
+                    Some(s.basis_a_buf),
+                    Some(s.pairs_a_buf),
+                )?;
+            }
         }
         dev.event_record(s.prep_done, shadow_stream)?;
         Ok(())
@@ -936,6 +1199,7 @@ impl Rdna2BasisJobState {
         params: &PearlMiningParams,
         row_start: u32,
         row_count: u32,
+        batch_size: u32,
         job_gen: u64,
         cancel_ptr: u64,
         expected_epoch: u32,
@@ -945,40 +1209,404 @@ impl Rdna2BasisJobState {
         if is_mock_dev(dev) {
             return Ok(());
         }
-        let args = HipBasisSliceArgs {
-            basis_a_ptr: s.basis_a_buf.ptr,
-            pairs_a_ptr: s.pairs_a_buf.ptr,
-            basis_b_ptr: self.basis_b_buf.ptr,
-            pairs_b_ptr: self.pairs_b_buf.ptr,
-            a_noise_seed_ptr: s.seed_a_dev.ptr,
-            bound_le_ptr: self.bound_le_buf.ptr,
-            search_m: params.search_m(),
-            n: params.n,
-            k: params.k,
-            rank: params.rank,
-            tile_h: params.rows_pattern,
-            tile_w: params.cols_pattern,
-            row_start,
-            row_count,
-            nonce: 0, // Stamped per-slot on host upon rare hit readback to allow graph replay.
-            job_gen,
-            cancel_epoch_ptr: cancel_ptr,
-            expected_epoch,
-            hit_ring_ptr: s.hit_ring_buf.ptr,
-            hit_count_ptr: s.hit_count_buf.ptr,
-            hit_ring_cap: PIPELINE_HIT_RING_CAP,
-        };
-        launch_hip_basis_slice(dev, self.basis_fn, active_stream, &args)
+        if self.strided_8x16 {
+            let args = HipRdna2BasisStrided8x16Args {
+                basis_a_rm_ptr: s.basis_a_buf.ptr,
+                pairs_a_ptr: s.pairs_a_buf.ptr,
+                basis_b_rm_ptr: self.basis_b_buf.ptr,
+                pairs_b_ptr: self.pairs_b_buf.ptr,
+                a_noise_seeds_ptr: s.seed_a_dev.ptr,
+                bound_le_ptr: self.bound_le_buf.ptr,
+                nonces_ptr: s.nonces_dev.ptr,
+                search_m: params.search_m(),
+                n: params.n,
+                k: params.k,
+                rank: params.rank,
+                row_start,
+                row_count,
+                batch_size,
+                base_nonce: 0,
+                job_gen,
+                cancel_epoch_ptr: cancel_ptr,
+                expected_epoch,
+                hit_ring_ptr: s.hit_ring_buf.ptr,
+                hit_count_ptr: s.hit_count_buf.ptr,
+                hit_ring_cap: s.hit_ring_cap,
+            };
+            launch_hip_rdna2_basis_strided_8x16(dev, self.basis_fn, active_stream, &args)
+        } else {
+            let args = HipBasisSliceArgs {
+                basis_a_ptr: s.basis_a_buf.ptr,
+                pairs_a_ptr: s.pairs_a_buf.ptr,
+                basis_b_ptr: self.basis_b_buf.ptr,
+                pairs_b_ptr: self.pairs_b_buf.ptr,
+                a_noise_seed_ptr: s.seed_a_dev.ptr,
+                bound_le_ptr: self.bound_le_buf.ptr,
+                search_m: params.search_m(),
+                n: params.n,
+                k: params.k,
+                rank: params.rank,
+                tile_h: params.rows_pattern,
+                tile_w: params.cols_pattern,
+                row_start,
+                row_count,
+                nonce: 0, // Stamped per-slot on host upon rare hit readback to allow graph replay.
+                job_gen,
+                cancel_epoch_ptr: cancel_ptr,
+                expected_epoch,
+                hit_ring_ptr: s.hit_ring_buf.ptr,
+                hit_count_ptr: s.hit_count_buf.ptr,
+                hit_ring_cap: s.hit_ring_cap,
+            };
+            launch_hip_basis_slice(dev, self.basis_fn, active_stream, &args)
+        }
     }
 
     fn free_all(self, dev: &dyn GpuDevice) {
         let [s0, s1] = self.slots;
         s0.free_all(dev);
         s1.free_all(dev);
+        let _ = dev.free_device(self.cancel_epoch_dev);
         let _ = dev.free_device(self.pairs_b_buf);
         let _ = dev.free_device(self.basis_b_buf);
         let _ = dev.free_device(self.bound_le_buf);
         let _ = dev.free_device(self.b_seed_buf);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HipWmmaArch {
+    Rdna3,
+    Rdna4,
+}
+
+struct HipWmmaPackedSlotBufs {
+    batch_cap: u32,
+    hit_ring_cap: u32,
+    seeds_a_dev: DeviceBuf,
+    nonces_dev: DeviceBuf,
+    seeds_a_pinned: PinnedBuf,
+    nonces_pinned: PinnedBuf,
+    a_packed_buf: DeviceBuf,
+    hit_ring_buf: DeviceBuf,
+    hit_count_buf: DeviceBuf,
+    hit_staging: Vec<u8>,
+    prep_done: EventHandle,
+}
+
+impl HipWmmaPackedSlotBufs {
+    fn alloc(
+        dev: &dyn GpuDevice,
+        params: &PearlMiningParams,
+        batch_cap: u32,
+        hit_ring_cap: u32,
+    ) -> Result<Self, HalError> {
+        let bcap = batch_cap.max(1);
+        let cap = hit_ring_cap.max(1);
+        let ring_bytes = (cap as usize) * std::mem::size_of::<HitRecord>();
+        let seeds_bytes = (bcap as usize) * 32;
+        let nonces_bytes = (bcap as usize) * 8;
+        let a_packed_bytes = (bcap as usize)
+            .checked_mul(params.search_m() as usize)
+            .and_then(|v| v.checked_mul(params.k as usize))
+            .ok_or_else(|| HalError::InvalidArg("HipWmmaPacked a_packed overflow".into()))?;
+        Ok(Self {
+            batch_cap: bcap,
+            hit_ring_cap: cap,
+            seeds_a_dev: dev.alloc_device(seeds_bytes.max(64), 64)?,
+            nonces_dev: dev.alloc_device(nonces_bytes.max(64), 64)?,
+            seeds_a_pinned: dev.alloc_pinned_mapped(seeds_bytes.max(64))?,
+            nonces_pinned: dev.alloc_pinned_mapped(nonces_bytes.max(64))?,
+            a_packed_buf: dev.alloc_device(a_packed_bytes.max(64), 256)?,
+            hit_ring_buf: dev.alloc_device(ring_bytes, 256)?,
+            hit_count_buf: dev.alloc_device(4, 64)?,
+            hit_staging: vec![0u8; ring_bytes],
+            prep_done: dev.create_event(false)?,
+        })
+    }
+
+    fn free_all(self, dev: &dyn GpuDevice) {
+        let _ = dev.destroy_event(self.prep_done);
+        let _ = dev.free_device(self.hit_count_buf);
+        let _ = dev.free_device(self.hit_ring_buf);
+        let _ = dev.free_device(self.a_packed_buf);
+        let _ = dev.free_pinned_mapped(self.nonces_pinned);
+        let _ = dev.free_pinned_mapped(self.seeds_a_pinned);
+        let _ = dev.free_device(self.nonces_dev);
+        let _ = dev.free_device(self.seeds_a_dev);
+    }
+}
+
+struct HipWmmaPackedJobState {
+    wmma_arch: HipWmmaArch,
+    gemm_fn: FunctionHandle,
+    jobprep_mod: ModuleHandle,
+    bound_le_buf: DeviceBuf,
+    b_packed_buf: DeviceBuf,
+    /// Device-VRAM cancel epoch mirror (avoids uncached host-PCIe coherent atomic stalls
+    /// on AMD GPUs while preserving `< 2 ms` cooperative cancellation via `shadow_stream`).
+    cancel_epoch_dev: DeviceBuf,
+    cancel_epoch_synced: Option<u32>,
+    slots: [HipWmmaPackedSlotBufs; 2],
+}
+
+impl HipWmmaPackedJobState {
+    fn new(
+        dev: &dyn GpuDevice,
+        lane: &dyn CompiledLane,
+        shadow_stream: StreamHandle,
+        gpu_job: &mut PreparedGpuJob,
+        target_be: &[u8; 32],
+        wmma_arch: HipWmmaArch,
+    ) -> Result<Self, SelfTestError> {
+        let p = gpu_job.params;
+        let (gemm_sym, pack_b_sym, gen_a_sym) = match wmma_arch {
+            HipWmmaArch::Rdna3 => (
+                HIP_SYMBOL_RDNA3_WMMA_STRIDED_8X16,
+                HIP_SYMBOL_PACK_B_RDNA3_K16,
+                HIP_SYMBOL_GEN_PACK_A_RDNA3_K16,
+            ),
+            HipWmmaArch::Rdna4 => (
+                HIP_SYMBOL_RDNA4_WMMA_W64_STRIDED_8X16,
+                HIP_SYMBOL_PACK_B_RDNA4_K64,
+                HIP_SYMBOL_GEN_PACK_A_RDNA4_K64,
+            ),
+        };
+        let gemm_fn = dev.get_function(lane.gemm_module(), gemm_sym)?;
+        let jobprep_mod = lane.jobprep_module();
+        let _ = dev.get_function(jobprep_mod, pack_b_sym)?;
+        let _ = dev.get_function(jobprep_mod, gen_a_sym)?;
+
+        let b_packed_bytes = (p.n as usize)
+            .checked_mul(p.k as usize)
+            .ok_or_else(|| SelfTestError::InvalidGeometry("HipWmmaPacked b_packed overflow".into()))?;
+        let bound_le_buf = dev.alloc_device(32, 64)?;
+        let b_packed_buf = match dev.alloc_device(b_packed_bytes.max(64), 256) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = dev.free_device(bound_le_buf);
+                return Err(e.into());
+            }
+        };
+
+        // Pack dense `noise_b_t` once per job into K-panels, sync `shadow_stream`, then
+        // immediately free raw `noise_b_t` + `noise_a` to cut steady-state VRAM from ~4.3 GiB
+        // down to ~2.1 GiB on 8 GiB cards (RX 7600 / RX 9060 XT).
+        if !is_mock_dev(dev) {
+            let pack_res = match wmma_arch {
+                HipWmmaArch::Rdna3 => launch_hip_pack_b_rdna3_k16(
+                    dev,
+                    jobprep_mod,
+                    shadow_stream,
+                    gpu_job.noise_b_t_buf,
+                    p.n,
+                    p.k,
+                    b_packed_buf,
+                ),
+                HipWmmaArch::Rdna4 => launch_hip_pack_b_rdna4_k64(
+                    dev,
+                    jobprep_mod,
+                    shadow_stream,
+                    gpu_job.noise_b_t_buf,
+                    p.n,
+                    p.k,
+                    b_packed_buf,
+                ),
+            };
+            if let Err(e) = pack_res.and_then(|()| dev.stream_synchronize(shadow_stream)) {
+                let _ = dev.free_device(b_packed_buf);
+                let _ = dev.free_device(bound_le_buf);
+                return Err(e.into());
+            }
+        }
+        gpu_job.release_noise_b_t(dev);
+        gpu_job.release_noise_a(dev);
+
+        let slot0 = match HipWmmaPackedSlotBufs::alloc(dev, &p, 1, PIPELINE_HIT_RING_CAP) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = dev.free_device(b_packed_buf);
+                let _ = dev.free_device(bound_le_buf);
+                return Err(e.into());
+            }
+        };
+        let slot1 = match HipWmmaPackedSlotBufs::alloc(dev, &p, 1, PIPELINE_HIT_RING_CAP) {
+            Ok(s) => s,
+            Err(e) => {
+                slot0.free_all(dev);
+                let _ = dev.free_device(b_packed_buf);
+                let _ = dev.free_device(bound_le_buf);
+                return Err(e.into());
+            }
+        };
+
+        let cancel_epoch_dev = match dev.alloc_device(64, 64) {
+            Ok(b) => b,
+            Err(e) => {
+                slot1.free_all(dev);
+                slot0.free_all(dev);
+                let _ = dev.free_device(b_packed_buf);
+                let _ = dev.free_device(bound_le_buf);
+                return Err(e.into());
+            }
+        };
+
+        let state = Self {
+            wmma_arch,
+            gemm_fn,
+            jobprep_mod,
+            bound_le_buf,
+            b_packed_buf,
+            cancel_epoch_dev,
+            cancel_epoch_synced: None,
+            slots: [slot0, slot1],
+        };
+        if let Err(e) = state.upload_bound(dev, shadow_stream, gpu_job, target_be) {
+            state.free_all(dev);
+            return Err(e);
+        }
+        Ok(state)
+    }
+
+    fn upload_bound(
+        &self,
+        dev: &dyn GpuDevice,
+        stream: StreamHandle,
+        gpu_job: &PreparedGpuJob,
+        target_be: &[u8; 32],
+    ) -> Result<(), SelfTestError> {
+        let bound_le = penalized_target_bound_le(target_be, &gpu_job.config).ok_or_else(|| {
+            SelfTestError::InvalidGeometry("penalized target bound overflow".into())
+        })?;
+        let mut bound_bytes = [0u8; 32];
+        for (i, &w) in bound_le.iter().enumerate() {
+            bound_bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        dev.memcpy_htod_async(self.bound_le_buf, &bound_bytes, stream)?;
+        Ok(())
+    }
+
+    fn enqueue_prep(
+        &self,
+        dev: &dyn GpuDevice,
+        shadow_stream: StreamHandle,
+        slot: usize,
+        gpu_job: &PreparedGpuJob,
+        cert_version: u32,
+        nonces: &[u64],
+    ) -> Result<(), SelfTestError> {
+        let s = &self.slots[slot & 1];
+        let batch = nonces.len() as u32;
+        if batch == 0 || batch > s.batch_cap {
+            return Err(SelfTestError::InvalidGeometry(format!(
+                "HipWmmaPacked batch {batch} exceeds slot capacity {}",
+                s.batch_cap
+            )));
+        }
+        let seed_bytes = nonces.len() * 32;
+        let nonce_bytes = nonces.len() * 8;
+        // SAFETY: `seeds_a_pinned` and `nonces_pinned` have capacity >= `batch_cap` and are
+        // exclusively accessed by this GPU thread while `slot` is idle.
+        let (seed_slice, nonce_slice) = unsafe {
+            let ss = std::slice::from_raw_parts_mut(s.seeds_a_pinned.host_ptr, seed_bytes);
+            let ns = std::slice::from_raw_parts_mut(s.nonces_pinned.host_ptr, nonce_bytes);
+            (ss, ns)
+        };
+        for (i, &nonce) in nonces.iter().enumerate() {
+            let a_seed = gpu_job.compute_nonce_seed(nonce, cert_version)?;
+            seed_slice[i * 32..(i + 1) * 32].copy_from_slice(&a_seed);
+            nonce_slice[i * 8..(i + 1) * 8].copy_from_slice(&nonce.to_le_bytes());
+        }
+
+        if !is_mock_dev(dev) {
+            let p = gpu_job.params;
+            dev.memcpy_htod_async(s.seeds_a_dev, seed_slice, shadow_stream)?;
+            dev.memcpy_htod_async(s.nonces_dev, nonce_slice, shadow_stream)?;
+            match self.wmma_arch {
+                HipWmmaArch::Rdna3 => launch_hip_gen_pack_a_rdna3_k16(
+                    dev,
+                    self.jobprep_mod,
+                    shadow_stream,
+                    s.seeds_a_dev,
+                    p.search_m(),
+                    p.k,
+                    p.rank,
+                    batch,
+                    s.a_packed_buf,
+                )?,
+                HipWmmaArch::Rdna4 => launch_hip_gen_pack_a_rdna4_k64(
+                    dev,
+                    self.jobprep_mod,
+                    shadow_stream,
+                    s.seeds_a_dev,
+                    p.search_m(),
+                    p.k,
+                    p.rank,
+                    batch,
+                    s.a_packed_buf,
+                )?,
+            }
+        }
+        dev.event_record(s.prep_done, shadow_stream)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_chunk_ops(
+        &self,
+        dev: &dyn GpuDevice,
+        active_stream: StreamHandle,
+        slot: usize,
+        params: &PearlMiningParams,
+        row_start: u32,
+        row_count: u32,
+        batch_size: u32,
+        job_gen: u64,
+        cancel_ptr: u64,
+        expected_epoch: u32,
+    ) -> Result<(), HalError> {
+        let s = &self.slots[slot & 1];
+        dev.memset_d32_async(s.hit_count_buf, 0, 1, active_stream)?;
+        if is_mock_dev(dev) {
+            return Ok(());
+        }
+        let args = HipWmmaStrided8x16Args {
+            a_packed_ptr: s.a_packed_buf.ptr,
+            b_packed_ptr: self.b_packed_buf.ptr,
+            a_noise_seeds_ptr: s.seeds_a_dev.ptr,
+            bound_le_ptr: self.bound_le_buf.ptr,
+            nonces_ptr: s.nonces_dev.ptr,
+            search_m: params.search_m(),
+            n: params.n,
+            k: params.k,
+            rank: params.rank,
+            row_start,
+            row_count,
+            batch_size,
+            job_gen,
+            cancel_epoch_ptr: cancel_ptr,
+            expected_epoch,
+            hit_ring_ptr: s.hit_ring_buf.ptr,
+            hit_count_ptr: s.hit_count_buf.ptr,
+            hit_ring_cap: s.hit_ring_cap,
+        };
+        match self.wmma_arch {
+            HipWmmaArch::Rdna3 => {
+                launch_hip_rdna3_wmma_strided_8x16(dev, self.gemm_fn, active_stream, &args)
+            }
+            HipWmmaArch::Rdna4 => {
+                launch_hip_rdna4_wmma_w64_strided_8x16(dev, self.gemm_fn, active_stream, &args)
+            }
+        }
+    }
+
+    fn free_all(self, dev: &dyn GpuDevice) {
+        let [s0, s1] = self.slots;
+        s0.free_all(dev);
+        s1.free_all(dev);
+        let _ = dev.free_device(self.cancel_epoch_dev);
+        let _ = dev.free_device(self.b_packed_buf);
+        let _ = dev.free_device(self.bound_le_buf);
     }
 }
 
@@ -1258,14 +1886,55 @@ impl DensePingPongJobState {
 enum BackendJobState {
     Compact128(Compact128JobState),
     Rdna2Basis(Rdna2BasisJobState),
+    HipWmmaPacked(HipWmmaPackedJobState),
     Dense(DensePingPongJobState),
 }
 
 impl BackendJobState {
+    /// Ensures the device-VRAM `cancel_epoch` mirror matches `expected_epoch` on AMD HIP
+    /// backends and returns the device pointer to pass into kernels (falling back to the
+    /// caller's coherent pointer for CUDA / dense modes).
+    fn prepare_cancel_ptr(
+        &mut self,
+        dev: &dyn GpuDevice,
+        stream: StreamHandle,
+        fallback_ptr: u64,
+        expected_epoch: u32,
+    ) -> Result<u64, HalError> {
+        let (buf, synced) = match self {
+            Self::Rdna2Basis(s) => (s.cancel_epoch_dev, &mut s.cancel_epoch_synced),
+            Self::HipWmmaPacked(s) => (s.cancel_epoch_dev, &mut s.cancel_epoch_synced),
+            Self::Compact128(_) | Self::Dense(_) => return Ok(fallback_ptr),
+        };
+        if is_mock_dev(dev) || buf.ptr == 0 {
+            return Ok(fallback_ptr);
+        }
+        if *synced != Some(expected_epoch) {
+            dev.memset_d32_async(buf, expected_epoch, 1, stream)?;
+            *synced = Some(expected_epoch);
+        }
+        Ok(buf.ptr)
+    }
+
+    /// Writes the new `cur_epoch` into the device-VRAM `cancel_epoch` mirror on a separate
+    /// non-blocking stream (`shadow_stream`) so running AMD WGs abort cooperatively in `< 2 ms`.
+    fn signal_cancel_dev(&mut self, dev: &dyn GpuDevice, stream: StreamHandle, cur_epoch: u32) {
+        let (buf, synced) = match self {
+            Self::Rdna2Basis(s) => (s.cancel_epoch_dev, &mut s.cancel_epoch_synced),
+            Self::HipWmmaPacked(s) => (s.cancel_epoch_dev, &mut s.cancel_epoch_synced),
+            Self::Compact128(_) | Self::Dense(_) => return,
+        };
+        if !is_mock_dev(dev) && buf.ptr != 0 {
+            let _ = dev.memset_d32_async(buf, cur_epoch, 1, stream);
+            *synced = Some(cur_epoch);
+        }
+    }
+
     fn free_all(self, dev: &dyn GpuDevice) {
         match self {
             Self::Compact128(s) => s.free_all(dev),
             Self::Rdna2Basis(s) => s.free_all(dev),
+            Self::HipWmmaPacked(s) => s.free_all(dev),
             Self::Dense(s) => s.free_all(dev),
         }
     }
@@ -1444,6 +2113,9 @@ impl GpuExecutionPipeline {
                     BackendJobState::Rdna2Basis(b) => {
                         let _ = b.upload_bound(dev, active_stream, gpu_job, &job.target_be);
                     }
+                    BackendJobState::HipWmmaPacked(w) => {
+                        let _ = w.upload_bound(dev, active_stream, gpu_job, &job.target_be);
+                    }
                     BackendJobState::Dense(d) => {
                         let _ = d.upload_bound(dev, active_stream, gpu_job, &job.target_be);
                     }
@@ -1463,26 +2135,31 @@ impl GpuExecutionPipeline {
         let (free_vram, _total_vram) = dev
             .free_and_total_vram()
             .unwrap_or((dev.identity().total_vram_bytes, dev.identity().total_vram_bytes));
+        let caps = LaneDispatchCaps::from_lane(lane, self.compact128_mod.is_some());
         let dispatch = resolve_job_dispatch(
             dev.identity().arch,
             free_vram,
             self.vram_budget_mib,
-            self.compact128_mod.is_some(),
-            lane.supports_basis_gather(),
+            caps,
             &job,
         );
 
         let eff_params = dispatch.config.params;
+        let is_rdna2_strided = dispatch.mode == ActiveDispatchMode::HipRdna2Basis
+            && dispatch.config.is_strided_rdna2_8x16();
+        let is_rdna4_wmma = dispatch.mode == ActiveDispatchMode::HipWmmaPacked
+            && dispatch.config.is_strided_rdna4_8x16();
         let opts = JobPrepOptions {
             cert_version: job.cert_version,
             verify_merkle_parity: false, // P0-3 / B7: NEVER re-fold full Merkle on CPU live!
-            rows_pattern_spec: dispatch.config.rows_pattern_spec,
-            cols_pattern_spec: dispatch.config.cols_pattern_spec,
+            rows_pattern_spec: dispatch.config.rows_pattern_spec.clone(),
+            cols_pattern_spec: dispatch.config.cols_pattern_spec.clone(),
             compact128: dispatch.mode == ActiveDispatchMode::CudaCompact128,
             basis_only: dispatch.mode == ActiveDispatchMode::HipRdna2Basis,
+            use_base_fill_63: is_rdna2_strided,
         };
 
-        let prep = prepare_gpu_job_with_options(
+        let mut prep = prepare_gpu_job_with_options(
             dev,
             lane.jobprep_module(),
             shadow_stream,
@@ -1524,24 +2201,117 @@ impl GpuExecutionPipeline {
                 }
             }
             ActiveDispatchMode::HipRdna2Basis => {
-                match Rdna2BasisJobState::new(dev, lane, shadow_stream, &prep, &job.target_be) {
+                match Rdna2BasisJobState::new(
+                    dev,
+                    lane,
+                    shadow_stream,
+                    &prep,
+                    &job.target_be,
+                    is_rdna2_strided,
+                ) {
                     Ok(b) => {
-                        let (macro_h, _) =
-                            rdna2_basis_macro_tile_dims(eff_params.rows_pattern, eff_params.cols_pattern)
-                                .unwrap_or((128, 128));
-                        let initial_rows = 1024u32.min(eff_params.search_m()).max(macro_h);
+                        let macro_h = if is_rdna2_strided {
+                            128
+                        } else {
+                            rdna2_basis_macro_tile_dims(
+                                eff_params.rows_pattern,
+                                eff_params.cols_pattern,
+                            )
+                            .map(|(h, _)| h)
+                            .unwrap_or(128)
+                        };
+                        let initial_rows = if is_rdna2_strided {
+                            eff_params.search_m().max(macro_h)
+                        } else {
+                            1024u32.min(eff_params.search_m()).max(macro_h)
+                        };
+                        let mut tuner = AdaptiveBatchTuner::for_row_sliced(
+                            eff_params.search_m(),
+                            macro_h,
+                            initial_rows,
+                        );
+                        if is_rdna2_strided {
+                            tuner = tuner.with_halve_thresh_ms(600.0);
+                        }
                         (
                             BackendJobState::Rdna2Basis(b),
-                            AdaptiveBatchTuner::for_row_sliced(
-                                eff_params.search_m(),
-                                macro_h,
-                                initial_rows,
-                            ),
+                            tuner,
                             ActiveDispatchMode::HipRdna2Basis,
                         )
                     }
                     Err(e) => {
                         warn!(error = %e, "RDNA2 basis-gather init failed; falling back to dense");
+                        prep.free_all(dev);
+                        let dense_prep = prepare_gpu_job_with_options(
+                            dev,
+                            lane.jobprep_module(),
+                            shadow_stream,
+                            &job.header_76b,
+                            eff_params,
+                            JobPrepOptions {
+                                cert_version: job.cert_version,
+                                verify_merkle_parity: false,
+                                ..Default::default()
+                            },
+                        )?;
+                        let d = DensePingPongJobState::new(
+                            dev,
+                            lane,
+                            shadow_stream,
+                            &dense_prep,
+                            &job.target_be,
+                        )
+                        .map_err(|de| JobPrepError::InvalidGeometry(de.to_string()))?;
+                        let tile_cfg =
+                            lane.default_tile_config(&tominer_pearl::to_hal_geometry(&eff_params));
+                        let min_rows = d.macro_h.max(eff_params.rows_pattern);
+                        let init_rows = tile_cfg
+                            .slice_rows
+                            .min(eff_params.search_m())
+                            .max(min_rows);
+                        let tuner = AdaptiveBatchTuner::for_row_sliced(
+                            eff_params.search_m(),
+                            min_rows,
+                            init_rows,
+                        );
+                        self.finish_bind(dev, active_stream, job, dense_prep, BackendJobState::Dense(d), tuner, ActiveDispatchMode::DenseMacroTile, dispatch.auto_selected);
+                        return Ok(true);
+                    }
+                }
+            }
+            ActiveDispatchMode::HipWmmaPacked => {
+                let wmma_arch = if is_rdna4_wmma {
+                    HipWmmaArch::Rdna4
+                } else {
+                    HipWmmaArch::Rdna3
+                };
+                match HipWmmaPackedJobState::new(
+                    dev,
+                    lane,
+                    shadow_stream,
+                    &mut prep,
+                    &job.target_be,
+                    wmma_arch,
+                ) {
+                    Ok(w) => {
+                        let macro_h = match wmma_arch {
+                            HipWmmaArch::Rdna3 => 128u32,
+                            HipWmmaArch::Rdna4 => 256u32,
+                        };
+                        let initial_rows = eff_params.search_m().max(macro_h);
+                        (
+                            BackendJobState::HipWmmaPacked(w),
+                            AdaptiveBatchTuner::for_row_sliced(
+                                eff_params.search_m(),
+                                macro_h,
+                                initial_rows,
+                            )
+                            .with_halve_thresh_ms(600.0),
+                            ActiveDispatchMode::HipWmmaPacked,
+                        )
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "HIP packed-WMMA init failed; falling back to dense");
                         prep.free_all(dev);
                         let dense_prep = prepare_gpu_job_with_options(
                             dev,
@@ -1730,11 +2500,20 @@ impl GpuExecutionPipeline {
 
         // 2. Launch the current chunk of `slot` on `active_stream` if nothing is in-flight.
         if self.in_flight.is_none() {
+            let effective_cancel_ptr = match self.backend_state.as_mut() {
+                Some(st) => st.prepare_cancel_ptr(
+                    dev,
+                    active_stream,
+                    cancel_device_ptr,
+                    expected_epoch,
+                )?,
+                None => cancel_device_ptr,
+            };
             self.launch_prepared_chunk(
                 dev,
                 active_stream,
                 slot,
-                cancel_device_ptr,
+                effective_cancel_ptr,
                 expected_epoch,
             )?;
         }
@@ -1758,6 +2537,10 @@ impl GpuExecutionPipeline {
         let sync_wait_ms = sync_stats.total_wait.as_secs_f64() * 1_000.0;
 
         if sync_stats.cancelled {
+            let cur_epoch = cancel_atomic.load(Ordering::Acquire);
+            if let Some(st) = self.backend_state.as_mut() {
+                st.signal_cancel_dev(dev, shadow_stream, cur_epoch);
+            }
             let _ = dev.stream_synchronize(active_stream);
             self.prepared = [None, None];
             let meter_snapshot = self.meter.snapshot();
@@ -1891,7 +2674,10 @@ impl GpuExecutionPipeline {
                 c.enqueue_prep(dev, shadow_stream, slot, gpu_job, job.cert_version, &nonces)?;
             }
             Some(BackendJobState::Rdna2Basis(b)) => {
-                b.enqueue_prep(dev, shadow_stream, slot, gpu_job, job.cert_version, nonces[0])?;
+                b.enqueue_prep(dev, shadow_stream, slot, gpu_job, job.cert_version, &nonces)?;
+            }
+            Some(BackendJobState::HipWmmaPacked(w)) => {
+                w.enqueue_prep(dev, shadow_stream, slot, gpu_job, job.cert_version, &nonces)?;
             }
             Some(BackendJobState::Dense(d)) => {
                 d.enqueue_prep(dev, shadow_stream, slot, gpu_job, job.cert_version, nonces[0])?;
@@ -2026,7 +2812,8 @@ impl GpuExecutionPipeline {
                 let slice_rows_cfg = frozen_slice_rows;
                 let row_start = (chunk as u32) * slice_rows_cfg;
                 let row_count = slice_rows_cfg.min(search_m.saturating_sub(row_start));
-                step_tiles = ((row_count / p.rows_pattern) as u64)
+                step_tiles = (batch_size as u64)
+                    * ((row_count / p.rows_pattern) as u64)
                     * ((p.n / p.cols_pattern) as u64);
 
                 if let Some(ref mut graphs) = self.graphs {
@@ -2039,6 +2826,7 @@ impl GpuExecutionPipeline {
                                 &p,
                                 row_start,
                                 row_count,
+                                batch_size,
                                 job_gen,
                                 cancel_device_ptr,
                                 expected_epoch,
@@ -2057,6 +2845,7 @@ impl GpuExecutionPipeline {
                                 &p,
                                 row_start,
                                 row_count,
+                                batch_size,
                                 job_gen,
                                 cancel_device_ptr,
                                 expected_epoch,
@@ -2075,6 +2864,74 @@ impl GpuExecutionPipeline {
                         &p,
                         row_start,
                         row_count,
+                        batch_size,
+                        job_gen,
+                        cancel_device_ptr,
+                        expected_epoch,
+                    )?;
+                }
+            }
+            Some(BackendJobState::HipWmmaPacked(w)) => {
+                let s = &w.slots[slot & 1];
+                if chunk == 0 {
+                    dev.stream_wait_event(active_stream, s.prep_done)?;
+                }
+                let slice_rows_cfg = frozen_slice_rows;
+                let row_start = (chunk as u32) * slice_rows_cfg;
+                let row_count = slice_rows_cfg.min(search_m.saturating_sub(row_start));
+                step_tiles = (batch_size as u64)
+                    * ((row_count / p.rows_pattern) as u64)
+                    * ((p.n / p.cols_pattern) as u64);
+
+                if let Some(ref mut graphs) = self.graphs {
+                    if !graphs.is_slot_captured(chunk, slot) {
+                        let mut record = || {
+                            w.launch_chunk_ops(
+                                dev,
+                                active_stream,
+                                slot,
+                                &p,
+                                row_start,
+                                row_count,
+                                batch_size,
+                                job_gen,
+                                cancel_device_ptr,
+                                expected_epoch,
+                            )
+                        };
+                        if let Err(err) =
+                            graphs.capture_and_upload_slot(chunk, slot, active_stream, &mut record)
+                        {
+                            debug!(error = %err, "HIP packed-WMMA graph capture failed; using direct launch");
+                            self.use_graphs = false;
+                            self.graphs = None;
+                            w.launch_chunk_ops(
+                                dev,
+                                active_stream,
+                                slot,
+                                &p,
+                                row_start,
+                                row_count,
+                                batch_size,
+                                job_gen,
+                                cancel_device_ptr,
+                                expected_epoch,
+                            )?;
+                        } else {
+                            graphs.launch_slot(chunk, slot, active_stream)?;
+                        }
+                    } else {
+                        graphs.launch_slot(chunk, slot, active_stream)?;
+                    }
+                } else {
+                    w.launch_chunk_ops(
+                        dev,
+                        active_stream,
+                        slot,
+                        &p,
+                        row_start,
+                        row_count,
+                        batch_size,
                         job_gen,
                         cancel_device_ptr,
                         expected_epoch,
@@ -2175,28 +3032,57 @@ impl GpuExecutionPipeline {
         dev: &dyn GpuDevice,
         step: &InFlightStep,
     ) -> Result<Vec<HitRecord>, SelfTestError> {
-        let (hit_count_buf, hit_ring_buf, staging, stamp_single_nonce) = match self
+        let (hit_count_buf, hit_ring_buf, staging, hit_cap, stamp_single_nonce) = match self
             .backend_state
             .as_mut()
         {
             Some(BackendJobState::Compact128(c)) => {
                 let s = &mut c.slots[step.slot];
-                (s.hit_count_buf, s.hit_ring_buf, &mut s.hit_staging, false)
+                (
+                    s.hit_count_buf,
+                    s.hit_ring_buf,
+                    &mut s.hit_staging,
+                    PIPELINE_HIT_RING_CAP,
+                    false,
+                )
             }
             Some(BackendJobState::Rdna2Basis(b)) => {
+                let strided = b.strided_8x16;
                 let s = &mut b.slots[step.slot];
-                (s.hit_count_buf, s.hit_ring_buf, &mut s.hit_staging, true)
+                (
+                    s.hit_count_buf,
+                    s.hit_ring_buf,
+                    &mut s.hit_staging,
+                    s.hit_ring_cap,
+                    !strided,
+                )
+            }
+            Some(BackendJobState::HipWmmaPacked(w)) => {
+                let s = &mut w.slots[step.slot];
+                (
+                    s.hit_count_buf,
+                    s.hit_ring_buf,
+                    &mut s.hit_staging,
+                    s.hit_ring_cap,
+                    false,
+                )
             }
             Some(BackendJobState::Dense(d)) => {
                 let s = &mut d.slots[step.slot];
-                (s.hit_count_buf, s.hit_ring_buf, &mut s.hit_staging, true)
+                (
+                    s.hit_count_buf,
+                    s.hit_ring_buf,
+                    &mut s.hit_staging,
+                    PIPELINE_HIT_RING_CAP,
+                    true,
+                )
             }
             None => return Ok(Vec::new()),
         };
 
         let mut count_bytes = [0u8; 4];
         dev.memcpy_dtoh(&mut count_bytes, hit_count_buf)?;
-        let count = u32::from_le_bytes(count_bytes).min(PIPELINE_HIT_RING_CAP) as usize;
+        let count = u32::from_le_bytes(count_bytes).min(hit_cap) as usize;
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -2461,11 +3347,12 @@ pub fn qualify_specialized_lanes(
             diff: Some(1.0),
             params: p_basis,
         };
-        let mut basis_state = Rdna2BasisJobState::new(dev, lane, shadow_stream, &gpu_job, &target_be)?;
+        let mut basis_state =
+            Rdna2BasisJobState::new(dev, lane, shadow_stream, &gpu_job, &target_be, false)?;
         if !is_mock_dev(dev) {
             let mut found = 0usize;
             for nonce in [5u64, 6u64] {
-                basis_state.enqueue_prep(dev, shadow_stream, 0, &gpu_job, 3, nonce)?;
+                basis_state.enqueue_prep(dev, shadow_stream, 0, &gpu_job, 3, &[nonce])?;
                 dev.stream_wait_event(active_stream, basis_state.slots[0].prep_done)?;
                 basis_state.launch_chunk_ops(
                     dev,
@@ -2474,6 +3361,7 @@ pub fn qualify_specialized_lanes(
                     &p_basis,
                     0,
                     p_basis.search_m(),
+                    1,
                     2,
                     0,
                     0,
@@ -2516,6 +3404,113 @@ pub fn qualify_specialized_lanes(
         }
     }
 
+    // 2b. Qualify AMD RDNA2 strided `8x16` (`base_fill = 63`, `prl_gemm_rdna2_dot4_basis_strided_8x16`) when present.
+    if lane.supports_rdna2_strided_8x16() {
+        let p_strided = PearlMiningParams {
+            m: 129,
+            n: 256,
+            k: 2_048,
+            rank: 128,
+            rows_pattern: 8,
+            cols_pattern: 16,
+        };
+        let cfg_strided = PearlMiningConfig::with_strided_rdna2_8x16(p_strided);
+        let mut loose_target = [0u8; 32];
+        // `2^235 * (8*16*2048) = 2^253 = 1/8 * 2^256`: ~32/256 hits (well within 64-entry ring).
+        loose_target[2] = 0x08;
+        let gpu_job = prepare_gpu_job_with_options(
+            dev,
+            lane.jobprep_module(),
+            shadow_stream,
+            &header_76b,
+            p_strided,
+            JobPrepOptions {
+                cert_version: 3,
+                verify_merkle_parity: true,
+                rows_pattern_spec: cfg_strided.rows_pattern_spec,
+                cols_pattern_spec: cfg_strided.cols_pattern_spec,
+                compact128: false,
+                basis_only: true,
+                use_base_fill_63: true,
+            },
+        )?;
+        let active_job = ActiveJob {
+            job_generation: 22,
+            job_id: "selftest-rdna2-strided-8x16".into(),
+            header_76b,
+            target_be: loose_target,
+            clean_jobs: true,
+            cert_version: 3,
+            height: Some(1),
+            diff: Some(1.0),
+            params: p_strided,
+        };
+        let mut st_state =
+            Rdna2BasisJobState::new(dev, lane, shadow_stream, &gpu_job, &loose_target, true)?;
+        if !is_mock_dev(dev) {
+            st_state.enqueue_prep(dev, shadow_stream, 0, &gpu_job, 3, &[9u64])?;
+            dev.stream_wait_event(active_stream, st_state.slots[0].prep_done)?;
+            st_state.launch_chunk_ops(
+                dev,
+                active_stream,
+                0,
+                &p_strided,
+                0,
+                p_strided.search_m(),
+                1,
+                22,
+                0,
+                0,
+            )?;
+            dev.stream_synchronize(active_stream)?;
+            let mut cb = [0u8; 4];
+            dev.memcpy_dtoh(&mut cb, st_state.slots[0].hit_count_buf)?;
+            let raw_cnt = u32::from_le_bytes(cb) as usize;
+            let cnt = raw_cnt.min(PIPELINE_HIT_RING_CAP as usize);
+            let mut verified = 0usize;
+            if cnt > 0 {
+                let sz = std::mem::size_of::<HitRecord>();
+                let bytes = cnt * sz;
+                dev.memcpy_dtoh(
+                    &mut st_state.slots[0].hit_staging[..bytes],
+                    st_state.slots[0].hit_ring_buf,
+                )?;
+                for ch in st_state.slots[0].hit_staging[..bytes].chunks_exact(sz) {
+                    // SAFETY: `HitRecord` is `#[repr(C)]` POD of 96 bytes.
+                    let rec: HitRecord = unsafe { std::ptr::read_unaligned(ch.as_ptr().cast()) };
+                    let proof = gpu_job.open_plain_proof(rec.nonce, rec.tile_row, rec.tile_col)?;
+                    tominer_pearl::verify_plain_proof(
+                        &active_job,
+                        &proof,
+                        Some(&rec.sample_words),
+                    )?;
+                    verified += 1;
+                }
+            }
+            st_state.free_all(dev);
+            gpu_job.free_all(dev);
+            if verified == 0 || raw_cnt == 0 {
+                return Err(SelfTestError::DualHitCountMismatch {
+                    expected: 1,
+                    actual: raw_cnt,
+                });
+            }
+            rep.rdna2_basis_verified_hits = rep.rdna2_basis_verified_hits.max(verified);
+        } else {
+            let mut mock_job_ok = active_job;
+            let mut permissive = [0xFFu8; 32];
+            permissive[0] = 0x00;
+            permissive[1] = 0x00;
+            permissive[2] = 0x3F;
+            mock_job_ok.target_be = permissive;
+            let proof = gpu_job.open_plain_proof(9, 0, 0)?;
+            tominer_pearl::verify_plain_proof(&mock_job_ok, &proof, None)?;
+            st_state.free_all(dev);
+            gpu_job.free_all(dev);
+            rep.rdna2_basis_verified_hits = rep.rdna2_basis_verified_hits.max(1);
+        }
+    }
+
     // 3. Qualify CUDA `compact128` strided `16x12` (`129 x 768 x 2048`) with 100.0% GPU-vs-CPU
     //    hit-completeness parity across all 512 tiles (both `n_blk = 0` and `n_blk = 1`).
     if let Some((art_id, compact_mod)) = compact128_mod {
@@ -2546,6 +3541,7 @@ pub fn qualify_specialized_lanes(
                 cols_pattern_spec: c128_cfg.cols_pattern_spec,
                 compact128: true,
                 basis_only: false,
+                use_base_fill_63: false,
             },
         )?;
         let active_job = ActiveJob {
@@ -2721,16 +3717,18 @@ mod tests {
     }
 
     #[test]
-    fn resolve_job_dispatch_selects_compact128_on_sm120_and_rdna2_basis_on_gfx1031() {
+    fn resolve_job_dispatch_routes_cuda_rdna2_rdna3_rdna4_and_explicit_fallbacks() {
         let default_job = mock_job(PearlMiningParams::default_arch());
 
-        // RTX 5070 (sm_120, 12 GiB) with compact128 -> Gen16x12 strided compact128!
+        // 1. RTX 5070 (sm_120, 12 GiB) with compact128 -> Gen16x12 strided compact128!
         let d_nv = resolve_job_dispatch(
             GpuArch::CudaSm(120),
             12 * 1024 * 1024 * 1024,
             None,
-            true,
-            false,
+            LaneDispatchCaps {
+                has_compact128: true,
+                ..Default::default()
+            },
             &default_job,
         );
         assert_eq!(d_nv.mode, ActiveDispatchMode::CudaCompact128);
@@ -2740,22 +3738,457 @@ mod tests {
         assert_eq!(d_nv.config.params.k, 32_768);
         assert!(d_nv.config.rows_pattern_spec.is_some());
 
-        // RX 6700 XT (gfx1031, 12 GiB) with basis-gather -> Main8192 HipRdna2Basis!
-        let d_amd = resolve_job_dispatch(
-            GpuArch::AmdGfx {
-                major: 10,
-                minor: 3,
-                stepping: 1,
-            },
+        // 2. RX 6700 XT (gfx1031, 12 GiB) -> Main8192 HipRdna2Basis + strided RDNA2 8x16!
+        let rdna2_arch = GpuArch::AmdGfx {
+            major: 10,
+            minor: 3,
+            stepping: 1,
+        };
+        let rdna2_caps = LaneDispatchCaps {
+            supports_rdna2_basis: true,
+            supports_rdna2_strided_8x16: true,
+            ..Default::default()
+        };
+        let d_r2 = resolve_job_dispatch(
+            rdna2_arch,
             12 * 1024 * 1024 * 1024,
             None,
-            false,
-            true,
+            rdna2_caps,
             &default_job,
         );
-        assert_eq!(d_amd.mode, ActiveDispatchMode::HipRdna2Basis);
-        assert!(d_amd.auto_selected);
-        assert_eq!(d_amd.config.params.n, 262_144);
-        assert_eq!(d_amd.config.params.k, 8_192);
+        assert_eq!(d_r2.mode, ActiveDispatchMode::HipRdna2Basis);
+        assert!(d_r2.auto_selected);
+        assert_eq!(d_r2.config.params.n, 262_144);
+        assert_eq!(d_r2.config.params.k, 8_192);
+        assert!(d_r2.config.is_strided_rdna2_8x16());
+
+        // 3. RX 7600 (gfx1102, 8 GiB) -> Main8192 HipWmmaPacked + strided RDNA3 8x16!
+        let rdna3_arch = GpuArch::AmdGfx {
+            major: 11,
+            minor: 0,
+            stepping: 2,
+        };
+        let rdna3_caps = LaneDispatchCaps {
+            supports_rdna3_wmma_packed: true,
+            ..Default::default()
+        };
+        let d_r3 = resolve_job_dispatch(
+            rdna3_arch,
+            8 * 1024 * 1024 * 1024,
+            None,
+            rdna3_caps,
+            &default_job,
+        );
+        assert_eq!(d_r3.mode, ActiveDispatchMode::HipWmmaPacked);
+        assert!(d_r3.auto_selected);
+        assert_eq!(d_r3.config.params.n, 262_144);
+        assert_eq!(d_r3.config.params.k, 8_192);
+        assert!(d_r3.config.is_strided_rdna3_8x16());
+
+        // 4. RX 9070 / RX 9060 XT (gfx1200, 8 GiB) -> Main8192 HipWmmaPacked + strided RDNA4 8x16!
+        let rdna4_arch = GpuArch::AmdGfx {
+            major: 12,
+            minor: 0,
+            stepping: 0,
+        };
+        let rdna4_caps = LaneDispatchCaps {
+            supports_rdna4_wmma_packed: true,
+            ..Default::default()
+        };
+        let d_r4 = resolve_job_dispatch(
+            rdna4_arch,
+            8 * 1024 * 1024 * 1024,
+            None,
+            rdna4_caps,
+            &default_job,
+        );
+        assert_eq!(d_r4.mode, ActiveDispatchMode::HipWmmaPacked);
+        assert!(d_r4.auto_selected);
+        assert_eq!(d_r4.config.params.n, 262_144);
+        assert_eq!(d_r4.config.params.k, 8_192);
+        assert!(d_r4.config.is_strided_rdna4_8x16());
+
+        // 5. Explicit pool contiguous params:
+        //    - RDNA2 explicit 8x16 uses legacy contiguous HipRdna2Basis (no strided specs -> base_fill=0).
+        let explicit_8x16 = mock_job(PearlMiningParams {
+            m: 4_097,
+            n: 65_536,
+            k: 8_192,
+            rank: 128,
+            rows_pattern: 8,
+            cols_pattern: 16,
+        });
+        let d_r2_exp = resolve_job_dispatch(
+            rdna2_arch,
+            12 * 1024 * 1024 * 1024,
+            None,
+            rdna2_caps,
+            &explicit_8x16,
+        );
+        assert_eq!(d_r2_exp.mode, ActiveDispatchMode::HipRdna2Basis);
+        assert!(!d_r2_exp.auto_selected);
+        assert_eq!(d_r2_exp.config.rows_pattern_spec, None);
+        assert_eq!(d_r2_exp.config.cols_pattern_spec, None);
+
+        //    - RDNA3/4 explicit 16x16 falls back cleanly to DenseMacroTile contiguous.
+        let explicit_16x16 = mock_job(PearlMiningParams {
+            m: 4_097,
+            n: 65_536,
+            k: 8_192,
+            rank: 128,
+            rows_pattern: 16,
+            cols_pattern: 16,
+        });
+        for (arch, caps) in [(rdna3_arch, rdna3_caps), (rdna4_arch, rdna4_caps)] {
+            let d_exp = resolve_job_dispatch(
+                arch,
+                16 * 1024 * 1024 * 1024,
+                None,
+                caps,
+                &explicit_16x16,
+            );
+            assert_eq!(d_exp.mode, ActiveDispatchMode::DenseMacroTile);
+            assert!(!d_exp.auto_selected);
+            assert_eq!(d_exp.config.rows_pattern_spec, None);
+            assert_eq!(d_exp.config.cols_pattern_spec, None);
+        }
+
+        //    - RDNA3/4 explicit 8x16 upgrades to HipWmmaPacked strided 8x16 when aligned & in budget.
+        let d_r3_exp8x16 = resolve_job_dispatch(
+            rdna3_arch,
+            8 * 1024 * 1024 * 1024,
+            None,
+            rdna3_caps,
+            &explicit_8x16,
+        );
+        assert_eq!(d_r3_exp8x16.mode, ActiveDispatchMode::HipWmmaPacked);
+        assert!(d_r3_exp8x16.config.is_strided_rdna3_8x16());
+
+        let d_r4_exp8x16 = resolve_job_dispatch(
+            rdna4_arch,
+            8 * 1024 * 1024 * 1024,
+            None,
+            rdna4_caps,
+            &explicit_8x16,
+        );
+        assert_eq!(d_r4_exp8x16.mode, ActiveDispatchMode::HipWmmaPacked);
+        assert!(d_r4_exp8x16.config.is_strided_rdna4_8x16());
+    }
+
+    /// Permanent live RX 6700 XT (`gfx103x`) GPU-vs-CPU bit-exact parity gate for the strided
+    /// `8x16` + `base_fill = 63` RDNA2 pipeline (`M=257 (search_m=256), N=512, K=2048`).
+    ///
+    /// Verifies ALL `1024/1024` tiles across 2 row chunks (`row_start=0` and `row_start=128`) and
+    /// 2 N-tiles (`N=512`) against `pow_ref` CPU `verify_candidate` + `verify_plain_proof` with
+    /// 0 mismatches and 0 dropped hits, plus end-to-end `GpuExecutionPipeline` auto-dispatch +
+    /// HIP Graph capture/replay.
+    #[test]
+    fn live_rx6700xt_strided_8x16_base_fill_63_full_1024_tile_parity() {
+        use std::collections::BTreeSet;
+        use std::path::PathBuf;
+
+        use tominer_hal::hip::HipBackend;
+        use tominer_hal::{ComputeBackend, StreamPriority, VerifiedBundle};
+
+        let backend = match HipBackend::load() {
+            Ok(b) => b,
+            Err(HalError::DriverMissing(_)) | Err(HalError::PermissionDenied(_)) => return,
+            Err(e) => panic!("unexpected HipBackend::load error: {e}"),
+        };
+        let devs = backend.enumerate_devices().expect("enumerate_devices");
+        let Some(gpu) = devs.iter().find(|d| {
+            matches!(
+                d.arch,
+                GpuArch::AmdGfx {
+                    major: 10,
+                    minor: 3,
+                    ..
+                }
+            )
+        }) else {
+            return;
+        };
+
+        let bundle_path = std::env::var("TOMINER_BUNDLE_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../target/prlkb/tominer-hip.prlkb")
+            });
+        if !bundle_path.is_file() {
+            return;
+        }
+        let bundle = VerifiedBundle::from_file(&bundle_path)
+            .unwrap_or_else(|e| panic!("failed to load {}: {e}", bundle_path.display()));
+        let dev = backend.open_device(gpu).expect("open_device");
+        let active_stream = dev.create_stream(StreamPriority::High).expect("hi stream");
+        let shadow_stream = dev.create_stream(StreamPriority::Low).expect("lo stream");
+        let clock = dev.probe_loaded_clocks(active_stream).unwrap_or_default();
+        let lane = dev.load_lane(&bundle, clock, None).expect("load_lane");
+        assert!(
+            lane.supports_rdna2_strided_8x16(),
+            "rebuilt tominer-hip.prlkb must export RDNA2 strided 8x16 symbols"
+        );
+
+        let p = PearlMiningParams {
+            m: 257,
+            n: 512,
+            k: 2_048,
+            rank: 128,
+            rows_pattern: 8,
+            cols_pattern: 16,
+        };
+        let cfg = PearlMiningConfig::with_strided_rdna2_8x16(p);
+        let mut header_76b = [0u8; 76];
+        header_76b[..4].copy_from_slice(&0x2000_0007u32.to_le_bytes());
+        for (i, b) in header_76b[4..].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+        }
+
+        // Maximum non-overflowing 256-bit BE target for scale `8 * 16 * 2048 = 2^18`:
+        // `0x0000_3FFF_FFFF... * 2^18 = 0xFFFF_FFFF..._FC0000 < 2^256`, emitting all 1024/1024 tiles!
+        let mut permissive_target = [0xFFu8; 32];
+        permissive_target[0] = 0x00;
+        permissive_target[1] = 0x00;
+        permissive_target[2] = 0x3F;
+
+        let gpu_job = prepare_gpu_job_with_options(
+            dev.as_ref(),
+            lane.jobprep_module(),
+            shadow_stream,
+            &header_76b,
+            p,
+            JobPrepOptions {
+                cert_version: 3,
+                verify_merkle_parity: true,
+                rows_pattern_spec: cfg.rows_pattern_spec.clone(),
+                cols_pattern_spec: cfg.cols_pattern_spec.clone(),
+                compact128: false,
+                basis_only: true,
+                use_base_fill_63: true,
+            },
+        )
+        .expect("prepare_gpu_job_with_options(strided RDNA2 base_fill=63)");
+        assert_eq!(gpu_job.base_fill, 63);
+
+        let active_job = ActiveJob {
+            job_generation: 42,
+            job_id: "live-rdna2-strided-1024".into(),
+            header_76b,
+            target_be: permissive_target,
+            clean_jobs: true,
+            cert_version: 3,
+            height: Some(200_000),
+            diff: Some(1.0),
+            params: p,
+        };
+
+        let mut basis_state = Rdna2BasisJobState::new_with_caps(
+            dev.as_ref(),
+            lane.as_ref(),
+            shadow_stream,
+            &gpu_job,
+            &permissive_target,
+            true,
+            1,
+            1024,
+        )
+        .expect("Rdna2BasisJobState::new_with_caps(strided)");
+
+        let nonce = 0x0000_0000_1234_5678u64;
+        basis_state
+            .enqueue_prep(dev.as_ref(), shadow_stream, 0, &gpu_job, 3, &[nonce])
+            .expect("enqueue_prep");
+        dev.stream_wait_event(active_stream, basis_state.slots[0].prep_done)
+            .expect("stream_wait_event");
+
+        // Launch 2 chunks of 128 rows (`row_start = 0` and `row_start = 128`) -> 512 + 512 = 1024 tiles.
+        let mut all_hits: Vec<HitRecord> = Vec::with_capacity(1024);
+        for row_start in [0u32, 128u32] {
+            basis_state
+                .launch_chunk_ops(
+                    dev.as_ref(),
+                    active_stream,
+                    0,
+                    &p,
+                    row_start,
+                    128,
+                    1,
+                    active_job.job_generation,
+                    0,
+                    0,
+                )
+                .expect("launch_chunk_ops");
+            dev.stream_synchronize(active_stream)
+                .expect("stream_synchronize");
+
+            let mut cb = [0u8; 4];
+            dev.memcpy_dtoh(&mut cb, basis_state.slots[0].hit_count_buf)
+                .expect("memcpy hit_count");
+            let raw_cnt = u32::from_le_bytes(cb);
+            assert_eq!(
+                raw_cnt, 512,
+                "row_start={row_start}: expected all 512 tiles emitted with 0 dropped hits"
+            );
+            let rec_sz = std::mem::size_of::<HitRecord>();
+            let bytes = (raw_cnt as usize) * rec_sz;
+            dev.memcpy_dtoh(
+                &mut basis_state.slots[0].hit_staging[..bytes],
+                basis_state.slots[0].hit_ring_buf,
+            )
+            .expect("memcpy hit_ring");
+            for chunk in basis_state.slots[0].hit_staging[..bytes].chunks_exact(rec_sz) {
+                // SAFETY: `HitRecord` is `#[repr(C)]` POD of 96 bytes.
+                let rec: HitRecord = unsafe { std::ptr::read_unaligned(chunk.as_ptr().cast()) };
+                assert_eq!(rec.nonce, nonce, "kernel must stamp exact nonce from nonces_dev");
+                assert_eq!(rec.job_gen, active_job.job_generation);
+                all_hits.push(rec);
+            }
+        }
+        assert_eq!(all_hits.len(), 1024, "must collect all 1024/1024 tiles");
+
+        // Verify exact coordinate set matches canonical `PeriodicPattern::valid_offsets_in`.
+        let expected_coords: BTreeSet<(u32, u32)> = gpu_job
+            .config
+            .rows_pattern
+            .valid_offsets_in(p.search_m())
+            .into_iter()
+            .flat_map(|r| {
+                gpu_job
+                    .config
+                    .cols_pattern
+                    .valid_offsets_in(p.n)
+                    .into_iter()
+                    .map(move |c| (r, c))
+            })
+            .collect();
+        assert_eq!(expected_coords.len(), 1024);
+        let actual_coords: BTreeSet<(u32, u32)> =
+            all_hits.iter().map(|h| (h.tile_row, h.tile_col)).collect();
+        assert_eq!(actual_coords, expected_coords, "emitted tile coordinate set mismatch");
+
+        // Verify EVERY SINGLE ONE of the 1024 tiles via `build_dense_const_plain_proof_with_config(..., 63)`
+        // + `verify_candidate` + `verify_plain_proof` in parallel on CPU `pow_ref`.
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8);
+        let chunk_len = all_hits.len().div_ceil(threads).max(1);
+        std::thread::scope(|s| {
+            for slice in all_hits.chunks(chunk_len) {
+                let gj = &gpu_job;
+                let aj = &active_job;
+                s.spawn(move || {
+                    for rec in slice {
+                        let proof = gj
+                            .open_plain_proof(rec.nonce, rec.tile_row, rec.tile_col)
+                            .unwrap_or_else(|e| {
+                                panic!(
+                                    "open_plain_proof failed for ({}, {}): {e}",
+                                    rec.tile_row, rec.tile_col
+                                )
+                            });
+                        let digest = tominer_pearl::verify_candidate(
+                            aj,
+                            &proof,
+                            Some(&rec.sample_words),
+                        )
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "CPU pow_ref verify_candidate mismatch at ({}, {}): {e}",
+                                rec.tile_row, rec.tile_col
+                            )
+                        });
+                        assert_eq!(
+                            digest, rec.ticket_digest,
+                            "BLAKE3 ticket digest mismatch at ({}, {})",
+                            rec.tile_row, rec.tile_col
+                        );
+                        let digest2 = tominer_pearl::verify_plain_proof(
+                            aj,
+                            &proof,
+                            Some(&rec.sample_words),
+                        )
+                        .expect("verify_plain_proof must match");
+                        assert_eq!(digest2, rec.ticket_digest);
+                    }
+                });
+            }
+        });
+
+        basis_state.free_all(dev.as_ref());
+        gpu_job.free_all(dev.as_ref());
+
+        // Also exercise full `GpuExecutionPipeline::bind_job` + `step_ping_pong` (auto-geometry +
+        // HIP Graph capture/replay) on live RX 6700 XT and verify any emitted hit passes `verify_candidate`.
+        let mut pipe = GpuExecutionPipeline::new(dev.as_ref(), None, None, true)
+            .expect("GpuExecutionPipeline::new");
+        let mut auto_target = [0u8; 32];
+        // Loose enough to guarantee >= 1 hit inside a single `1024`-row chunk on `Main8192`
+        // (`scale = 8*16*8192 = 2^20`, `target = 2^230` -> `bound = 2^250` -> ~1/64 hit rate).
+        auto_target[3] = 0x40;
+        let auto_job = ActiveJob {
+            job_generation: 99,
+            job_id: "live-pipe-rdna2-strided".into(),
+            header_76b,
+            target_be: auto_target,
+            clean_jobs: true,
+            cert_version: 3,
+            height: Some(200_001),
+            diff: Some(1.0),
+            params: PearlMiningParams::default_arch(),
+        };
+        assert!(pipe
+            .bind_job(
+                dev.as_ref(),
+                lane.as_ref(),
+                active_stream,
+                shadow_stream,
+                auto_job
+            )
+            .expect("bind_job"));
+        assert_eq!(pipe.active_mode, Some(ActiveDispatchMode::HipRdna2Basis));
+        assert_eq!(pipe.active_gpu_job().unwrap().base_fill, 63);
+
+        let cancel = AtomicU32::new(0);
+        let mut next_nonce = 100u64;
+        // Run 2 steps so slot 0 captures and slot 1 / chunk 1 exercises overlapped prep + graph path.
+        let mut verified_pipe_hits = 0usize;
+        for _ in 0..2 {
+            let out = pipe
+                .step_ping_pong(
+                    dev.as_ref(),
+                    active_stream,
+                    shadow_stream,
+                    &cancel,
+                    0,
+                    |n| {
+                        let v: Vec<u64> = (next_nonce..next_nonce + n as u64).collect();
+                        next_nonce += n as u64;
+                        v
+                    },
+                )
+                .expect("step_ping_pong");
+            assert!(!out.cancelled);
+            let gj = pipe.active_gpu_job().unwrap();
+            let aj = pipe.active_job().unwrap();
+            for h in &out.hits {
+                let proof = gj
+                    .open_plain_proof(h.nonce, h.tile_row, h.tile_col)
+                    .expect("pipe open_plain_proof");
+                let d = tominer_pearl::verify_candidate(aj, &proof, Some(&h.sample_words))
+                    .expect("pipe verify_candidate");
+                assert_eq!(d, h.ticket_digest);
+                verified_pipe_hits += 1;
+            }
+        }
+        assert!(
+            verified_pipe_hits >= 1,
+            "expected at least 1 verified hit from GpuExecutionPipeline on Main8192"
+        );
+
+        pipe.teardown(dev.as_ref(), active_stream, shadow_stream);
+        dev.destroy_stream(shadow_stream).unwrap();
+        dev.destroy_stream(active_stream).unwrap();
     }
 }
