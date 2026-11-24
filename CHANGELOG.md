@@ -4,6 +4,31 @@ All notable changes to **`tominer`** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-11-24
+
+### Performance & VRAM
+- **NVIDIA `compact128` (`sm_80`/`sm_86`/`sm_89`/`sm_90`/`sm_120a`) throughput & alignment:**
+  - Extended `compact128` support to `sm_80` (Ampere datacenter) and `sm_90` (Hopper) alongside `sm_86`, `sm_89`, and `sm_120a`.
+  - Disabled depth-2 slot overlap on CUDA `compact128` to eliminate L2 persisting-cache window collisions across concurrent chunks and restored active-stream D2H hit readback when idle, raising RTX 5070 live throughput to **`123.99 TH/s`** (`124.97 TH/s` peak, `656 GH/J` @ `189 W`, `0–1%` mem bus).
+- **AMD RDNA2 (`gfx103x`) & RDNA3/4 (`gfx11xx`/`gfx12xx`) ultra-low-VRAM basis lanes:**
+  - Added basis-resident rank-128 `hip-wmma-basis` kernels for RDNA3 (`gfx11xx`) and RDNA4 (`gfx12xx`), reducing total process VRAM to **`< 150 MiB`** while retaining packed-WMMA fallback for `rank > 128` (`rank <= 256`).
+  - Fixed depth-2 `AdaptiveEventSync` EWMA doubling and blind predictive sleep across in-place job rebinds on AMD RDNA2 (`rebase_origin_now()`, `reset_warmup()`, and `<= 4 ms` early-exit `query_event()` probe), keeping RX 6700 XT steady at **`22.26–22.45 TH/s`** (`~170 MiB` VRAM, `96 MHz` mem) across live rebinds.
+
+### Kernel & Correctness Fixes (Full Adversarial Audit)
+- **CUDA `compact128` synchronization & alignment:** Fixed `prev_n_blk` write-after-read race across persistent CTA iterations, fixed `s_improved` write-after-read race in `schedule_b`/`schedule_joint`, added end-of-step compiler barrier in `k32_step_1x8_t`, raised `dyn_smem` alignment to `__align__(16)`, and marked `smem_ptr_to_u32` `asm volatile`.
+- **AMD RDNA4 (`gfx12xx`) WMMA barriers & Wave64 reduction:** Inserted `s_wait_dscnt 0` before `s_barrier_signal -1` in GFX12 split-barrier signaling and fixed GFX12 Wave64 D-matrix lane reduction (`delta = 32`, `q`-indexed `kw`, `lane < 32` + `+(grp & 1u)` epilogue spill).
+- **HAL, Pearl & Self-Test hardening:**
+  - Excluded auxiliary Turing/TMA helper symbols from `primary_gemm_symbol()` resolution, rejected interior NUL bytes in PTX payloads, added TU116/TU117 Windows SKU-name fallback routing, enforced `hipGetDevicePropertiesR0600`, fixed `CudaEventOps` context binding (`Arc<PrimaryCtxGuard>`), destroyed `target_graph` on capture error, guarded `AdaptiveEventSync` EWMA updates against cancelled slices, fixed `ChallengeGuard` difficulty/LRU accounting and drop synchronization, and added `k % rank == 0` / `try_from_cert_version` validation in `pow_ref`.
+  - Upgraded startup specialized-lane qualification (`qualify_specialized_lanes`) to exact 100% CPU-vs-GPU hit-set equality across RDNA2/3/4 basis + packed WMMA and CUDA `compact128` (exercising `m=257, n=1536, batch=2, compute_units=1` persistent CTA loops with non-null `cancel_epoch_dev`).
+  - Attached the `vram_check` kernel bundle prior to post-fault VRAM quarantine runs in both shared and `--isolate-gpus` workers and failed closed with `Oom` if zero slabs can be allocated.
+
+### Networking, Supervision, Telemetry, OC & Packaging Fixes
+- **Stratum & Core:** Fixed `failover.rs` sustained-session failure reset, `ActiveChallenge.challenge_id` race, V1 `set_difficulty` + `explicit_target` handling, `last_job_at` update gating, O(n) `BoundedLineReader` + pre-decode base64 cap, clamped `share_writer` drain timeout, `IncrementalFrameReader` for partial `PRLI` IPC frames, Windows drop-before-rename log rotation, hook proxy-credential scrubbing + concurrent stdout/stderr draining, and full `[[gpu]]` TOML override validation.
+- **Telemetry, OC, Daemon & API:**
+  - Wired `[[gpu]]` TOML overrides, Tier-2 `<state_dir>/tuned/*.toml` loading, live `GpuHardwareInfo` (PCI vendor/device, UUID, fan count, power limits), `--gpu-reset-oc` baseline recovery, cross-platform Unix/Windows `OcHelperClient`, `4 s` OC helper keepalive heartbeats, and live `/control/oc` hardware callbacks in both shared worker and `--isolate-gpus` broker modes.
+  - Forwarded `BrokerControlBridge` OC and overlay validation methods, isolated single-GPU OC rollback on fault/freeze (`exit 72`/`74`), quarantined broken `config.overlay.json` on `exit 73` reload failure, added `SetConsoleCtrlHandler` for graceful Windows Ctrl-C drain/rollback, eliminated Unix OC-helper socket `chmod` symlink TOCTOU, fixed `presets.toml` CMP 30HX/50HX IDs, and hardened `tominer tune` (`--state-dir`, `TOMINER_TUNE_LOSS`, hard trial deadline, `PR_SET_PDEATHSIG`/Job Objects, fail-fast on unprivileged OC skip).
+  - Updated `xtask` (`build-release`, `verify-release`, `package-release`, `ci-all`, `nvcc`) with explicit Linux/MSVC hardening linker flags, `--target` + `CARGO_TARGET_DIR` + `.exe`/MinGW support, relative-path host-scrubbed CUDA/PTX builds, and checked integer arithmetic in `.prlkb`/ELF64 auditors.
+
 ## [1.0.1] - 2026-11-24
 
 ### Fixed

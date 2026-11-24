@@ -4942,7 +4942,7 @@ pub fn qualify_specialized_lanes(
         rep.rdna2_basis_verified_hits = rep.rdna2_basis_verified_hits.max(res?);
     }
 
-    // 3. Qualify CUDA `compact128` strided `16x12` (`257 x 1152 x 2048`, `batch = 2`) with
+    // 3. Qualify CUDA `compact128` strided `16x12` (`257 x 1536 x 2048`, `batch = 2`) with
     //    `compute_units = 1` (forcing the persistent CTA loop across `b`, `m_blk`, and `prev_n_blk`
     //    reuse + reload transitions), non-null `cancel_epoch_dev`, and exact 100.0% GPU-vs-CPU
     //    `(nonce, tile_row, tile_col)` hit-set equality across both `n_blk_start = 0..1` and `1..3`.
@@ -4950,7 +4950,7 @@ pub fn qualify_specialized_lanes(
         rep.compact128_artifact_id = Some(art_id.clone());
         let p_c128 = PearlMiningParams {
             m: 257,
-            n: 1_152,
+            n: 1_536, // lcm(256, 384) * 2 = 4 * 384 so `n % 256 == 0` and `n % 384 == 0`.
             k: 2_048,
             rank: 128,
             rows_pattern: 16,

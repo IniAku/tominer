@@ -1,6 +1,6 @@
 //! Offline NVIDIA CUDA (`nvcc`) kernel compiler and `.prlkb` bundle builder.
 //!
-//! Compiles clean-room CUDA kernels under `kernels/cuda/` into raw CUBIN ELF64 objects
+//! Compiles CUDA kernels under `kernels/cuda/` into raw CUBIN ELF64 objects
 //! (`e_machine == 190`) and NUL-terminated PTX text (`compute_75`/`80`/`89`/`90`)
 //! matching the Doc 03 §3.2 matrix and `crates/tominer-hal/src/router.rs` artifact IDs.
 
@@ -570,8 +570,30 @@ pub fn normalize_ptx_for_bundle(artifact_id: &str, raw: &[u8]) -> Result<Vec<u8>
         })?;
 
     let trimmed = normalized[start..].trim_end_matches('\0');
-    let mut out = Vec::with_capacity(trimmed.len() + 1);
-    out.extend_from_slice(trimmed.as_bytes());
+    let mut sanitized = String::with_capacity(trimmed.len() + 1);
+    for (idx, line) in trimmed.split('\n').enumerate() {
+        if idx > 0 {
+            sanitized.push('\n');
+        }
+        if line.trim_start().starts_with(".file ") {
+            if let (Some(q1), Some(q2)) = (line.find('"'), line.rfind('"')) {
+                if q2 > q1 {
+                    let raw_path = &line[q1 + 1..q2];
+                    let rel = raw_path
+                        .split("kernels/cuda/")
+                        .nth(1)
+                        .or_else(|| raw_path.rsplit(['/', '\\']).next())
+                        .unwrap_or(raw_path);
+                    sanitized.push_str(&line[..=q1]);
+                    sanitized.push_str(rel);
+                    sanitized.push_str(&line[q2..]);
+                    continue;
+                }
+            }
+        }
+        sanitized.push_str(line);
+    }
+    let mut out = sanitized.into_bytes();
     out.push(0u8);
     Ok(out)
 }
@@ -709,7 +731,11 @@ pub fn build_cuda_bundle(
         (nvcc, ver, bid)
     };
 
-    let scratch_dir = workspace_root.join("target/prlkb/cuda-obj");
+    let target_base = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .map(|p| if p.is_absolute() { p } else { workspace_root.join(p) })
+        .unwrap_or_else(|| workspace_root.join("target"));
+    let scratch_dir = target_base.join("prlkb/cuda-obj");
     fs::create_dir_all(&scratch_dir).map_err(|source| NvccBuildError::Io {
         path: scratch_dir.clone(),
         source,
@@ -734,10 +760,10 @@ pub fn build_cuda_bundle(
     let file_prefix_map = format!("-ffile-prefix-map={}=.", workspace_root.display());
     let mut inputs = Vec::with_capacity(matrix.len());
     for spec in &matrix {
-        let src_path = cuda_dir.join(spec.source_file);
         let out_file = scratch_dir.join(format!("{}.{}", spec.artifact_id, spec.format.file_ext()));
 
         let mut cmd = Command::new(&compiler);
+        cmd.current_dir(&cuda_dir);
         if opts.clang_ptx {
             let clang_arch = clang_ptx_arch_flag(spec.arch);
             cmd.arg("-x")
@@ -754,22 +780,21 @@ pub fn build_cuda_bundle(
                 .arg("-I")
                 .arg(&shim_inc_dir)
                 .arg("-I")
-                .arg(&cuda_dir);
+                .arg(".");
         } else {
             cmd.arg(spec.format.nvcc_flag())
                 .arg(format!("-arch={}", spec.arch))
                 .arg("-O3")
-                .arg("-lineinfo")
                 .arg("-std=c++17")
                 .arg("-I")
-                .arg(&cuda_dir);
+                .arg(".");
         }
 
         for def in spec.extra_defines {
             cmd.arg(def);
         }
 
-        cmd.arg("-o").arg(&out_file).arg(&src_path);
+        cmd.arg("-o").arg(&out_file).arg(spec.source_file);
 
         let output = cmd.output().map_err(|source| NvccBuildError::Io {
             path: compiler.clone(),

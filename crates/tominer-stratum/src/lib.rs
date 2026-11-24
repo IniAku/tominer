@@ -1,4 +1,4 @@
-//! Clean-room Pearl Stratum `v2` & legacy V1 client, pure-Rust `rustls` TLS,
+//! Pearl Stratum `v2` & legacy V1 client, pure-Rust `rustls` TLS,
 //! bootstrap-free IP-literal DoH, and all-traffic RFC 1928/1929 SOCKS5.
 
 pub mod codec;

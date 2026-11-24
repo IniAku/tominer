@@ -181,7 +181,7 @@ pub struct WorkspaceHygieneReport {
     pub sys_files_found: usize,
 }
 
-/// Audits an ELF64 binary in memory against M4 hardening, `dlopen`-only, and clean-room invariants.
+/// Audits an ELF64 binary in memory against M4 hardening, `dlopen`-only, and policy invariants.
 pub fn audit_elf64_bytes(bytes: &[u8]) -> Result<Elf64AuditReport, HardeningError> {
     if bytes.len() < 64 {
         return Err(HardeningError::MalformedBinary(
@@ -232,10 +232,16 @@ pub fn audit_elf64_bytes(bytes: &[u8]) -> Result<Elf64AuditReport, HardeningErro
     let mut note_ranges: Vec<(usize, usize)> = Vec::new();
 
     for i in 0..e_phnum {
+        let ph_delta = i
+            .checked_mul(e_phentsize)
+            .ok_or_else(|| HardeningError::MalformedBinary("phdr index overflow".to_string()))?;
         let off = e_phoff
-            .checked_add(i * e_phentsize)
+            .checked_add(ph_delta)
             .ok_or_else(|| HardeningError::MalformedBinary("phdr offset overflow".to_string()))?;
-        if off + 56 > bytes.len() {
+        let off_end = off
+            .checked_add(56)
+            .ok_or_else(|| HardeningError::MalformedBinary("phdr end overflow".to_string()))?;
+        if off_end > bytes.len() {
             return Err(HardeningError::MalformedBinary(
                 "program header out of bounds".to_string(),
             ));
@@ -379,7 +385,7 @@ pub fn audit_elf64_bytes(bytes: &[u8]) -> Result<Elf64AuditReport, HardeningErro
     })
 }
 
-/// Audits a PE32+ (Windows x86_64) binary in memory against M4 ASLR, NX, CFG, and clean-room gates.
+/// Audits a PE32+ (Windows x86_64) binary in memory against M4 ASLR, NX, CFG, and policy gates.
 pub fn audit_pe32_plus_bytes(bytes: &[u8]) -> Result<PeAuditReport, HardeningError> {
     audit_pe32_plus_bytes_inner(bytes, true)
 }

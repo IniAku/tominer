@@ -99,6 +99,42 @@ pub struct CiAllReport {
     pub bundles: Vec<VerifiedBundleSummary>,
 }
 
+fn resolve_target_base(root: &Path) -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .map(|p| if p.is_absolute() { p } else { root.join(p) })
+        .unwrap_or_else(|| root.join("target"))
+}
+
+fn target_exe_ext(target: Option<&str>) -> &'static str {
+    match target {
+        Some(t) if t.contains("windows") => ".exe",
+        Some(_) => "",
+        None => std::env::consts::EXE_SUFFIX,
+    }
+}
+
+fn target_is_mingw_gnu(target: Option<&str>) -> bool {
+    match target {
+        Some(t) => t.contains("windows-gnu"),
+        None => cfg!(all(target_os = "windows", target_env = "gnu")),
+    }
+}
+
+fn target_is_linux(target: Option<&str>) -> bool {
+    match target {
+        Some(t) => t.contains("linux"),
+        None => cfg!(target_os = "linux"),
+    }
+}
+
+fn target_is_windows_msvc(target: Option<&str>) -> bool {
+    match target {
+        Some(t) => t.contains("windows-msvc"),
+        None => cfg!(all(target_os = "windows", target_env = "msvc")),
+    }
+}
+
 pub fn run_build_release(
     root: &Path,
     target: Option<&str>,
@@ -150,6 +186,15 @@ pub fn run_build_release(
     rustflags.push("--remap-path-scope=all".to_string());
     rustflags.push("-C".to_string());
     rustflags.push("strip=symbols".to_string());
+    if target_is_linux(target) {
+        rustflags.push("-C".to_string());
+        rustflags.push("link-arg=-Wl,-z,relro,-z,now".to_string());
+        rustflags.push("-C".to_string());
+        rustflags.push("link-arg=-Wl,-z,noexecstack".to_string());
+    } else if target_is_windows_msvc(target) {
+        rustflags.push("-C".to_string());
+        rustflags.push("control-flow-guard=yes".to_string());
+    }
 
     let mut c_prefix_flags = Vec::new();
     if let Some(h) = &home {
@@ -200,17 +245,13 @@ pub fn run_build_release(
         return Err(ReleaseError::BuildFailed(status.code()));
     }
 
-    let target_base = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .map(|p| if p.is_absolute() { p } else { root.join(p) })
-        .unwrap_or_else(|| root.join("target"));
+    let target_base = resolve_target_base(root);
     let profile_dir = match target {
         Some(t) => target_base.join(t).join("release"),
         None => target_base.join("release"),
     };
-    let is_windows = target.is_some_and(|t| t.contains("windows"));
-    let is_mingw_gnu = target.is_some_and(|t| t.contains("windows-gnu"));
-    let exe_ext = if is_windows { ".exe" } else { "" };
+    let is_mingw_gnu = target_is_mingw_gnu(target);
+    let exe_ext = target_exe_ext(target);
 
     let mut built_paths = Vec::with_capacity(2);
     for name in ["tominer", "tominer-oc-helper"] {
@@ -276,16 +317,22 @@ pub fn run_build_release(
 
 pub fn run_verify_release(
     root: &Path,
+    target: Option<&str>,
     bins: &[PathBuf],
     prlkbs: &[PathBuf],
     json_output: bool,
 ) -> Result<(), ReleaseError> {
     let hygiene = audit_workspace_hygiene(root)?;
 
-    let target_bins = resolve_target_bins(root, bins)?;
+    let target_bins = resolve_target_bins(root, target, bins)?;
+    let enforce_pe_dll_chars = !target_is_mingw_gnu(target);
     let mut binaries = Vec::with_capacity(target_bins.len());
     for bin_path in target_bins {
-        binaries.push(audit_binary_file(&bin_path, Some(root), true, true)?);
+        let bin_enforce_pe = enforce_pe_dll_chars
+            && !bin_path
+                .to_string_lossy()
+                .contains("windows-gnu");
+        binaries.push(audit_binary_file(&bin_path, Some(root), true, bin_enforce_pe)?);
     }
 
     let target_bundles = resolve_target_bundles(root, prlkbs)?;
@@ -336,13 +383,23 @@ pub fn run_verify_release(
 
 pub fn run_package_release(
     root: &Path,
+    target: Option<&str>,
     out_dir: &Path,
     json_output: bool,
 ) -> Result<(), ReleaseError> {
     let hygiene = audit_workspace_hygiene(root)?;
     let _ = hygiene;
 
-    let main_bin = root.join("target/release/tominer");
+    let target_base = resolve_target_base(root);
+    let profile_dir = match target {
+        Some(t) => target_base.join(t).join("release"),
+        None => target_base.join("release"),
+    };
+    let exe_ext = target_exe_ext(target);
+    let enforce_pe_dll_chars = !target_is_mingw_gnu(target);
+
+    let main_name = format!("tominer{exe_ext}");
+    let main_bin = profile_dir.join(&main_name);
     if !main_bin.is_file() {
         return Err(ReleaseError::MissingReleaseBinary(main_bin));
     }
@@ -361,14 +418,15 @@ pub fn run_package_release(
     let mut staged: BTreeMap<String, Vec<u8>> = BTreeMap::new();
 
     // Audit and stage primary binary.
-    let _ = audit_binary_file(&main_bin, Some(root), true, true)?;
-    stage_file(&main_bin, out_dir, "tominer", &mut staged)?;
+    let _ = audit_binary_file(&main_bin, Some(root), true, enforce_pe_dll_chars)?;
+    stage_file(&main_bin, out_dir, &main_name, &mut staged)?;
 
     // Audit and stage optional helper binary.
-    let oc_bin = root.join("target/release/tominer-oc-helper");
+    let oc_name = format!("tominer-oc-helper{exe_ext}");
+    let oc_bin = profile_dir.join(&oc_name);
     if oc_bin.is_file() {
-        let _ = audit_binary_file(&oc_bin, Some(root), true, true)?;
-        stage_file(&oc_bin, out_dir, "tominer-oc-helper", &mut staged)?;
+        let _ = audit_binary_file(&oc_bin, Some(root), true, enforce_pe_dll_chars)?;
+        stage_file(&oc_bin, out_dir, &oc_name, &mut staged)?;
     }
 
     // Stage optional presets.toml.
@@ -380,9 +438,18 @@ pub fn run_package_release(
         }
     }
 
+    // Stage release documentation & license files when present.
+    for doc_name in ["README.md", "CHANGELOG.md", "LICENSE"] {
+        let p = root.join(doc_name);
+        if p.is_file() {
+            stage_file(&p, out_dir, doc_name, &mut staged)?;
+        }
+    }
+
     // Verify and stage optional .prlkb kernel bundles.
+    let prlkb_dir = target_base.join("prlkb");
     for bundle_name in ["tominer-hip.prlkb", "tominer-cuda.prlkb"] {
-        let bundle_path = root.join("target/prlkb").join(bundle_name);
+        let bundle_path = prlkb_dir.join(bundle_name);
         if bundle_path.is_file() {
             let _ = verify_bundle_file(&bundle_path, Some(root))?;
             stage_file(&bundle_path, out_dir, bundle_name, &mut staged)?;
@@ -450,15 +517,18 @@ pub fn run_ci_all(root: &Path, skip_tests: bool, json_output: bool) -> Result<()
     }
 
     // Audit any built binaries on disk (preferring release; privacy gate enforced on release binaries only).
+    let target_base = resolve_target_base(root);
+    let exe_ext = target_exe_ext(None);
+    let enforce_pe_dll_chars = !target_is_mingw_gnu(None);
     let mut candidate_bins = Vec::new();
-    for (rel, check_privacy) in [
-        ("target/release/tominer", true),
-        ("target/release/tominer-oc-helper", true),
-        ("target/debug/tominer", false),
-        ("target/debug/tominer-oc-helper", false),
-        ("target/debug/xtask", false),
+    for (dir, name, check_privacy) in [
+        ("release", "tominer", true),
+        ("release", "tominer-oc-helper", true),
+        ("debug", "tominer", false),
+        ("debug", "tominer-oc-helper", false),
+        ("debug", "xtask", false),
     ] {
-        let p = root.join(rel);
+        let p = target_base.join(dir).join(format!("{name}{exe_ext}"));
         if p.is_file() {
             candidate_bins.push((p, check_privacy));
         }
@@ -466,7 +536,12 @@ pub fn run_ci_all(root: &Path, skip_tests: bool, json_output: bool) -> Result<()
 
     let mut binaries = Vec::with_capacity(candidate_bins.len());
     for (bin_path, check_privacy) in candidate_bins {
-        binaries.push(audit_binary_file(&bin_path, Some(root), check_privacy, true)?);
+        binaries.push(audit_binary_file(
+            &bin_path,
+            Some(root),
+            check_privacy,
+            enforce_pe_dll_chars,
+        )?);
     }
 
     let target_bundles = resolve_target_bundles(root, &[])?;
@@ -501,7 +576,11 @@ pub fn run_ci_all(root: &Path, skip_tests: bool, json_output: bool) -> Result<()
     Ok(())
 }
 
-fn resolve_target_bins(root: &Path, explicit: &[PathBuf]) -> Result<Vec<PathBuf>, ReleaseError> {
+fn resolve_target_bins(
+    root: &Path,
+    target: Option<&str>,
+    explicit: &[PathBuf],
+) -> Result<Vec<PathBuf>, ReleaseError> {
     if !explicit.is_empty() {
         let mut out = Vec::with_capacity(explicit.len());
         for p in explicit {
@@ -518,9 +597,15 @@ fn resolve_target_bins(root: &Path, explicit: &[PathBuf]) -> Result<Vec<PathBuf>
         return Ok(out);
     }
 
+    let target_base = resolve_target_base(root);
+    let profile_dir = match target {
+        Some(t) => target_base.join(t).join("release"),
+        None => target_base.join("release"),
+    };
+    let exe_ext = target_exe_ext(target);
     let mut out = Vec::new();
-    for rel in ["target/release/tominer", "target/release/tominer-oc-helper"] {
-        let p = root.join(rel);
+    for name in ["tominer", "tominer-oc-helper"] {
+        let p = profile_dir.join(format!("{name}{exe_ext}"));
         if p.is_file() {
             out.push(p);
         }
@@ -551,12 +636,10 @@ fn resolve_target_bundles(root: &Path, explicit: &[PathBuf]) -> Result<Vec<PathB
         return Ok(out);
     }
 
+    let prlkb_dir = resolve_target_base(root).join("prlkb");
     let mut out = Vec::new();
-    for rel in [
-        "target/prlkb/tominer-hip.prlkb",
-        "target/prlkb/tominer-cuda.prlkb",
-    ] {
-        let p = root.join(rel);
+    for name in ["tominer-hip.prlkb", "tominer-cuda.prlkb"] {
+        let p = prlkb_dir.join(name);
         if p.is_file() {
             out.push(p);
         }

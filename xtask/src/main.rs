@@ -56,7 +56,7 @@ enum XtaskError {
     #[error("forbidden dependencies found in crates/tominer-core/Cargo.toml: {0}")]
     ForbiddenCoreDeps(String),
 
-    #[error("forbidden clean-room patterns found in crates/:\n{0}")]
+    #[error("forbidden hygiene/policy patterns found in crates/:\n{0}")]
     ForbiddenPatterns(String),
 
     #[error("`cargo test --workspace --all-features` failed with exit code {0:?}")]
@@ -92,7 +92,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run Milestone M0 clean-room, dependency-DAG, and workspace test verification.
+    /// Run Milestone M0 hygiene, dependency-DAG, and workspace test verification.
     CiM0 {
         /// Skip executing `cargo test --workspace --all-features` (static checks only).
         #[arg(long)]
@@ -167,6 +167,9 @@ enum Commands {
 
     /// Verify release binary hardening (`PIE`, `Full RELRO`, `NX`, `CET/CFG`) & hygiene (Milestone M4).
     VerifyRelease {
+        /// Optional Cargo target triple (e.g. `x86_64-pc-windows-gnu`).
+        #[arg(long)]
+        target: Option<String>,
         /// Specific binary path(s) to audit (defaults to `target/release/tominer` and `target/release/tominer-oc-helper` if present).
         #[arg(long = "bin")]
         bins: Vec<PathBuf>,
@@ -180,6 +183,9 @@ enum Commands {
 
     /// Stage reproducible release bundle and generate deterministic `SHA256SUMS` (Milestone M4).
     PackageRelease {
+        /// Optional Cargo target triple (e.g. `x86_64-pc-windows-gnu`).
+        #[arg(long)]
+        target: Option<String>,
         /// Output staging directory (defaults to `target/release-bundle`).
         #[arg(long)]
         out_dir: Option<PathBuf>,
@@ -277,11 +283,22 @@ fn main() {
             run_build_release(&root, target.as_deref(), !skip_verify, json)
                 .map_err(XtaskError::from)
         }),
-        Commands::VerifyRelease { bins, prlkbs, json } => find_workspace_root()
-            .and_then(|root| run_verify_release(&root, &bins, &prlkbs, json).map_err(XtaskError::from)),
-        Commands::PackageRelease { out_dir, json } => find_workspace_root().and_then(|root| {
+        Commands::VerifyRelease {
+            target,
+            bins,
+            prlkbs,
+            json,
+        } => find_workspace_root().and_then(|root| {
+            run_verify_release(&root, target.as_deref(), &bins, &prlkbs, json)
+                .map_err(XtaskError::from)
+        }),
+        Commands::PackageRelease {
+            target,
+            out_dir,
+            json,
+        } => find_workspace_root().and_then(|root| {
             let dest = out_dir.unwrap_or_else(|| root.join("target/release-bundle"));
-            run_package_release(&root, &dest, json).map_err(XtaskError::from)
+            run_package_release(&root, target.as_deref(), &dest, json).map_err(XtaskError::from)
         }),
         Commands::CiAll { skip_tests, json } => find_workspace_root()
             .and_then(|root| run_ci_all(&root, skip_tests, json).map_err(XtaskError::from)),

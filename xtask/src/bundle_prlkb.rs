@@ -1,4 +1,4 @@
-//! Clean-room `.prlkb` (`PRLKB-BUNDLE-V1` / `PRLKBIX1`) container packager and verifier.
+//! `.prlkb` (`PRLKB-BUNDLE-V1` / `PRLKBIX1`) container packager and verifier.
 //!
 //! Binary container layout:
 //! - 64-byte header (`PRLKB-BUNDLE-V1\0`, format v1, kernel ABI v1)
@@ -349,7 +349,10 @@ pub fn verify_prlkb(buf: &[u8]) -> Result<VerifiedPrlkb, BundleError> {
             "payload_region_len is not a 64-byte multiple".to_string(),
         ));
     }
-    if manifest_offset != (PRLKB_HEADER_LEN as u64) + payload_region_len {
+    let expected_manifest_offset = (PRLKB_HEADER_LEN as u64)
+        .checked_add(payload_region_len)
+        .ok_or_else(|| BundleError::Verify("manifest_offset overflow".to_string()))?;
+    if manifest_offset != expected_manifest_offset {
         return Err(BundleError::Verify(
             "manifest_offset != 64 + payload_region_len".to_string(),
         ));
@@ -390,6 +393,18 @@ pub fn verify_prlkb(buf: &[u8]) -> Result<VerifiedPrlkb, BundleError> {
     }
 
     let manifest: PrlkbManifest = serde_json::from_slice(manifest_bytes)?;
+    if manifest.schema_version != 1 {
+        return Err(BundleError::Verify(format!(
+            "unsupported manifest schema_version {} (expected 1)",
+            manifest.schema_version
+        )));
+    }
+    if manifest.kernel_abi != PRLKB_KERNEL_ABI_V1 {
+        return Err(BundleError::Verify(format!(
+            "unsupported manifest kernel_abi {} (expected {})",
+            manifest.kernel_abi, PRLKB_KERNEL_ABI_V1
+        )));
+    }
     if manifest.entries.len() != entry_count as usize {
         return Err(BundleError::Verify(format!(
             "manifest entry count {} != header {}",
@@ -402,6 +417,12 @@ pub fn verify_prlkb(buf: &[u8]) -> Result<VerifiedPrlkb, BundleError> {
     let mut prev_id: Option<&str> = None;
 
     for entry in &manifest.entries {
+        if entry.length == 0 {
+            return Err(BundleError::Verify(format!(
+                "entry '{}' has zero payload length",
+                entry.artifact_id
+            )));
+        }
         if let Some(prev) = prev_id {
             if entry.artifact_id.as_str() <= prev {
                 return Err(BundleError::Verify(format!(

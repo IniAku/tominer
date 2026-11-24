@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-1.0.0-brightgreen" alt="Version 1.0.0" />
+  <img src="https://img.shields.io/badge/Version-1.1.0-brightgreen" alt="Version 1.1.0" />
   <img src="https://img.shields.io/badge/Rust-1.85%2B-orange" alt="Rust 1.85+" />
   <img src="https://img.shields.io/badge/Dev%20Fee-0%25-brightgreen" alt="0% Dev Fee" />
   <img src="https://img.shields.io/badge/Compute-NVIDIA%20CUDA%20%26%20AMD%20HIP-blue" alt="CUDA and HIP" />
@@ -23,10 +23,10 @@
 ## Why `tominer`?
 
 - **0% Dev Fee & Zero Call-Homes:** No hidden fee pools, no remote telemetry beacons, no cloud OC dependencies, and no external `wget`/`curl` shell-outs. Outbound connections are restricted strictly to your configured pool(s), optional IP-literal DoH resolvers, and optional SOCKS5 proxy.
-- **Near-Peak GPU Kernels Across NVIDIA & AMD:**
-  - **NVIDIA Ampere / Ada / Blackwell (`sm_86`, `sm_89`, `sm_120a`):** Rank-128 basis-resident `compact128` 1×8-warp Tensor Core engine (`128×384` CTA, `90 KiB` shared memory, `+63` SWAR base, zero register spills, L2-hot tile order, native `sm_120a` `ldmatrix.m16n16.x2.trans.b8`, `0%` VRAM memory-bus load).
-  - **AMD RDNA2 (`gfx103x`):** Rank-major `v_dot4c_i32_i8` strided `8×16` basis-gather (`+63` SWAR base, Infinity-Cache-resident `U_B`, `56 KiB` LDS, VRAM-backed cooperative cancellation).
-  - **AMD RDNA3 / RDNA4 (`gfx11xx` / `gfx12xx`):** Direct-`B` INT8 `v_wmma_i32_16x16x16_iu8` strided `8×16` engines (Wave32 `128×256` with `20 KiB` A-only LDS on RDNA3; **Wave64** `256×256` `K=64` quad-step with GFX12 split barriers on RDNA4) paired with fused `gen_pack_a`/`gen_pack_b` and sub-100 ms in-place job switching.
+- **Near-Peak GPU Kernels & Ultra-Low VRAM Across NVIDIA & AMD:**
+  - **NVIDIA Ampere / Ada / Hopper / Blackwell (`sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_120a`):** Rank-128 basis-resident `compact128` 1×8-warp Tensor Core engine (`128×384` CTA, `94,336 B` 4 KiB-aligned shared memory, `+63` SWAR base, zero register spills, L2-hot tile order, native `sm_120a` `ldmatrix.m16n16.x2.trans.b8`, **`< 175 MiB` total VRAM** and **`0–1%` memory-bus load**).
+  - **AMD RDNA2 (`gfx103x`):** Rank-major `v_dot4c_i32_i8` strided `8×16` basis-gather (`+63` SWAR base, Infinity-Cache-resident `U_B`, `56 KiB` LDS, **`~170 MiB` total VRAM**, depth-2 overlapped execution with sub-ms in-place job switching and VRAM-backed cooperative cancellation).
+  - **AMD RDNA3 / RDNA4 (`gfx11xx` / `gfx12xx`):** Basis-resident rank-128 `hip-wmma-basis` INT8 `v_wmma_i32_16x16x16_iu8` strided `8×16` engines (`< 150 MiB` total VRAM, `8–32 MiB` Infinity-Cache `U_B`; Wave32 `128×256` on RDNA3 and **Wave64** `256×256` `K=64` quad-step with GFX12 split barriers on RDNA4) with automatic packed-WMMA fallback for `rank > 128`.
 - **Zero OpenCL / Mesa Rusticl Hangs:** Dynamically loads `libcuda.so.1` / `nvcuda.dll` and `libamdhip64.so` / `amdhip64.dll` (plus Linux `/dev/kfd`) via `dlopen`. Never touches `libOpenCL` or invokes runtime `comgr` source compilation.
 - **Unpacked & Profiler-Friendly:** Zero executable packers, obfuscators, anti-profilers, or ring-0 drivers (`*.sys`). Release binaries are path-scrubbed and hardened (`PIE`, `Full RELRO`, `NX`, `CET/ASLR`) while running cleanly in rootless containers and under standard profilers (`ncu`, `rocprof`, `perf`, `gdb`).
 - **Two-Stage Correctness Gate:** Every GPU must pass a mandatory 3-tier startup self-test (GPU BLAKE3 Merkle commitment, deterministic dual-hit GEMM parity, and PTX / generic-ISA qualification) before hashing, and every candidate share is verified on CPU (`pow_ref`) prior to network submission.
@@ -42,15 +42,15 @@
 | Vendor | Supported Targets | Representative GPUs | Compute Backend & Primary Lane |
 | --- | --- | --- | --- |
 | **NVIDIA Turing (Tensor)** | `sm_75` | RTX 2060–2080 Ti, CMP 40HX/50HX | CUDA Driver API (`mma.sync.m8n8k16.s8` + `405/810 MHz` low-BW lane) |
-| **NVIDIA Turing (non-Tensor)** | `sm_75` (`compute_75`) | GTX 1650–1660 Ti / SUPER, MX450, T400–T2000, CMP 30HX | CUDA Driver API (`dp4a` lane, auto-routed by device name) |
-| **NVIDIA Ampere** | `sm_80`, `sm_86` | A100, CMP 90HX/170HX (`sm_80`); RTX 3050–3090 Ti (`sm_86`) | `compact128` 1×8-warp basis-resident INT8 Tensor Core (`sm_86`) + `mma.sync.m16n8k32.s8` + CUDA Graphs & L2 persistence |
-| **NVIDIA Ada Lovelace** | `sm_89` | RTX 4060–4090, L40S | `compact128` 1×8-warp basis-resident (`+63` SWAR, zero spills) + CUDA Graphs & Conditional Handles |
-| **NVIDIA Hopper** | `sm_90a` | H100, H200 | `mma.sync.aligned.m16n8k32.s8` + 100% SMEM carveout + TMA `CUtensorMap` `2×64` lane |
+| **NVIDIA Turing (non-Tensor)** | `sm_75` (`compute_75`) | GTX 1650–1660 Ti / SUPER, MX450, T400–T2000, CMP 30HX | CUDA Driver API (`dp4a` lane, auto-routed by PCI ID + Windows SKU-name fallback) |
+| **NVIDIA Ampere** | `sm_80`, `sm_86` | A100, CMP 90HX/170HX (`sm_80`); RTX 3050–3090 Ti (`sm_86`) | `compact128` 1×8-warp basis-resident INT8 Tensor Core (`sm_80`/`sm_86`) + `mma.sync.m16n8k32.s8` + CUDA Graphs & L2 persistence |
+| **NVIDIA Ada Lovelace** | `sm_89` | RTX 4060–4090, L40S | `compact128` 1×8-warp basis-resident (`94,336 B` SMEM, `+63` SWAR, zero spills) + CUDA Graphs & Conditional Handles |
+| **NVIDIA Hopper** | `sm_90a` | H100, H200 | `compact128` basis-resident (`sm_90`) + `mma.sync.aligned.m16n8k32.s8` + TMA `CUtensorMap` `2×64` lane |
 | **NVIDIA Blackwell** | `sm_100a`, `sm_103a`, `sm_120a` | B200/B300 (`sm_100a`/`103a`), RTX 5050–5090 (`sm_120a`) | Datacenter TMA `2×64` (`sm_100a`/`103a`); Consumer `compact128` with native `ldmatrix.m16n16.x2.trans.b8` (`sm_120a`) |
 | **NVIDIA Forward-Compat** | `compute_75`/`80`/`89`/`90`/`120a` PTX | Newer / unlisted CUDA GPUs | Verified PTX JIT (gated strictly on startup self-test & `pow_ref`) |
-| **AMD RDNA2** | `gfx1030`, `gfx1031`, `gfx1032`, `gfx10-3-generic` | RX 6600–6950 XT, RX 6700 XT, RX 6750 GRE, BC-250 | Offline HIP HSACO (`v_dot4c_i32_i8` Wave32 rank-major strided `8×16` basis-gather, `+63` SWAR, Infinity Cache `U_B`) |
-| **AMD RDNA3** | `gfx1100`–`gfx1103` | RX 7600–7900 XTX | Offline HIP HSACO (Wave32 `128×256` direct-`B` `v_wmma_i32_16x16x16_iu8` strided `8×16`, `20 KiB` A-only LDS, fused `gen_pack_a`/`gen_pack_b`) |
-| **AMD RDNA4** | `gfx1200`–`gfx1201` | RX 9060 / 9060 XT / 9070 / 9070 XT | Offline HIP HSACO (**Wave64** `256×256` `K=64` quad-step direct-`B` `v_wmma_i32_16x16x16_iu8` strided `8×16`, split barriers, fused `gen_pack_{a,b}`) |
+| **AMD RDNA2** | `gfx1030`, `gfx1031`, `gfx1032`, `gfx10-3-generic` | RX 6500 XT–6950 XT, RX 6700 XT, RX 6750 GRE, BC-250 | Offline HIP HSACO (`v_dot4c_i32_i8` Wave32 rank-major strided `8×16` basis-gather, `+63` SWAR, Infinity Cache `U_B`, depth-2 overlapped) |
+| **AMD RDNA3** | `gfx1100`–`gfx1103` | RX 7600–7900 XTX | Offline HIP HSACO (`hip-wmma-basis` Wave32 `128×256` `< 150 MiB` VRAM + packed-WMMA fallback for `rank > 128`) |
+| **AMD RDNA4** | `gfx1200`–`gfx1201` | RX 9060 / 9060 XT / 9070 / 9070 XT | Offline HIP HSACO (`hip-wmma-basis` **Wave64** `256×256` `K=64` quad-step `< 150 MiB` VRAM, GFX12 split barriers + packed-WMMA fallback) |
 
 > **Unsupported Legacy GPUs:** Pre-Turing NVIDIA (`sm_61` Pascal, `sm_70` Volta), pre-RDNA2 AMD (Polaris/Vega `gfx8xx`/`gfx9xx`, RDNA1 `gfx101x` such as RX 5500 XT / RX 5700 XT), and Intel GPUs are outside the support floor and are cleanly rejected with an explicit `unsupported_arch` status rather than producing invalid shares.
 
@@ -66,19 +66,21 @@
 
 ---
 
-## Live Hardware Benchmarks (`v1.0.0`)
+## Live Hardware Benchmarks (`v1.1.0`)
 
-Measured live on mainnet Pearl Stratum `v2` (`cert_version = 3`, `100%` CPU `pow_ref` verification, `0` rejected/stale shares):
+Measured live on mainnet Pearl Stratum `v2` (`cert_version = 3`, `100%` CPU `pow_ref` verification, `0%` dev fee, `0` rejected/stale shares):
 
-| GPU / Arch | Platform | Active Lane & Mode | Sustained Hashrate | Board Power & Efficiency | Notes |
+| GPU / Arch | Platform | Active Lane & Mode | Sustained Hashrate | Board Power & Efficiency | Process VRAM Delta |
 | --- | --- | --- | --- | --- | --- |
-| **NVIDIA RTX 3070** (`sm_86`, 46 SMs) | Windows CUDA | `compact128` (`16×12` strided, `K=32768`) | **`73.6–76.4 TH/s`** | `177–181 W` (`0.412 TH/J`) | `92.1%` peak, **`0%` mem bus** |
-| **NVIDIA RTX 4060 Laptop** (`sm_89`, 24 SMs) | Windows CUDA | `compact128` (`16×12` strided, `K=32768`) | **`42.7–44.0 TH/s`** | `46.5–47.6 W` (`0.946 TH/J`) | `90.4–93.3%` peak, **`0%` mem bus** |
-| **NVIDIA RTX 3060 Laptop** (`sm_86`, 30 SMs) | Windows CUDA | `compact128` (`16×12` strided, `K=32768`) | **`41.9 TH/s`** | `80.0 W` (`0.523 TH/J`) | `88.6%` peak, **`0%` mem bus** |
-| **AMD RX 6700 XT** (`gfx1031`, 40 CUs) | Linux HIP | `rdna2-basis` (`8×16` strided, `+63` SWAR) | **`21.8–22.0 TH/s`** | `196–205 W` (`0.111 TH/J`) | `86.7%` peak (`22.66 TH/s` @ `2625 MHz`), `0.02%` host overhead |
-| **AMD RX 7600** (`gfx1102`, 32 CUs) | Windows HIP + ADL2 | `hip-wmma-packed` (`8×16` strided, fused `B`) | **`18.82 TH/s`** | `181 W` (`0.104 TH/J`) | `91.5%` peak @ `2511 MHz`, **`< 0.1 s`** in-place job switch |
+| **NVIDIA RTX 5070** (`sm_120a`, 48 SMs) | Windows CUDA | `compact128` (`16×12`, native `LDSM.b8`) | **`123.99 TH/s`** *(124.97 pk)* | `189.1 W` (`656 GH/J`) | **`~191 MiB`** *(0–1% mem bus)* |
+| **NVIDIA RTX 3070** (`sm_86`, 46 SMs) | Windows CUDA | `compact128` (`16×12` strided) | **`75.98–80.57 TH/s`** | `176.2 W` (`431 GH/J`) | **`150 MiB`** *(0% mem bus)* |
+| **NVIDIA RTX 3060 Laptop** (`sm_86`, 30 SMs) | Windows CUDA | `compact128` (`16×12` strided) | **`42.63 TH/s`** *(43.09 pk)* | `79.9 W` (`534 GH/J`) | **`133 MiB`** *(0% mem bus)* |
+| **NVIDIA RTX 4060 Laptop** (`sm_89`, 24 SMs) | Windows CUDA | `compact128` (`16×12` strided) | **`42.58 TH/s`** *(45.16 pk)* | `48.0 W` (`887 GH/J`) | **`119 MiB`** *(0% mem bus)* |
+| **AMD RX 6700 XT** (`gfx1031`, 40 CUs) | Linux HIP | `rdna2-basis` (`8×16` strided, depth-2) | **`22.26–22.45 TH/s`** | `195–205 W` (`114 GH/J`) | **`~170 MiB`** *(96 MHz mem)* |
+| **AMD RX 7600** (`gfx1102`, 32 CUs) | Windows HIP + ADL2 | `hip-wmma-basis` (`8×16` strided) | **`18.82 TH/s`** | `181 W` (`104 GH/J`) | **`< 150 MiB`** |
+| **AMD RX 6500 XT** (`gfx1034`, 4 GiB) | Windows HIP | `rdna2-basis` (`8×16` strided) | **`9.17 TH/s`** | `91 W` (`101 GH/J`) | **`~170 MiB`** *(4 GiB-safe)* |
 
-*Note: NVIDIA Blackwell (`sm_120a` native `LDSM.b8`, `0` spills, `0` `PRMT`s) and AMD RDNA4 (`gfx1200`/`1201` Wave64 `256×256` `K=64` quad-step, `183` VGPRs, `0` spills, `64.5%` `v_wmma` loop density) kernels are offline-compiled, ISA-verified, and bit-exact validated against the CPU reference.*
+*Note: Because `compact128`, `rdna2-basis`, and `hip-wmma-basis` keep the rank-128 factorized basis resident on-chip instead of materializing full multi-GiB `A`/`B` matrices in VRAM, `tominer` uses **3.6× to 53× less VRAM** than dense miners—enabling full-speed mining on 4 GiB GPUs (e.g. RX 6500 XT) and dual-workload desktops while running memory clocks at idle (`96–405 MHz`).*
 
 ---
 
@@ -252,7 +254,7 @@ schedule = "08:00-23:00"
 | --- | --- |
 | `tominer init-config` | Write a commented starter `config.toml` (`0600` on Unix) without prompts (`--output`, `--url`, `--user`, `--worker`, `--force`). |
 | `tominer self-test` | Run GPU discovery, 3-tier self-test, bounded `vram_check` (`--vram-check-mib N`), and `--challenge` self-check (`--kernel-bundle`, `--disable-gpu-amd`, `--disable-gpu-nvidia`, `--json`). |
-| `tominer tune` | Run an isolated single-GPU stabilized clock/power sweep within a hashrate loss budget (`--device <ID\|PCI> --loss 3 --step-secs 30 --temp-limit 80 --output <FILE> --oc-helper-socket <SOCK> --allow-unmonitored --apply`). |
+| `tominer tune` | Run an isolated single-GPU stabilized clock/power sweep within a hashrate loss budget (`--device <ID\|PCI> --loss 3 --step-secs 30 --temp-limit 80 --state-dir <DIR> --output <FILE> --oc-helper-socket <SOCK> --allow-unmonitored --apply`). |
 
 ### Core Options & Environment Variables
 

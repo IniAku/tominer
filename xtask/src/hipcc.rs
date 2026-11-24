@@ -1,6 +1,6 @@
 //! Offline AMD HIP (`amdclang++`) kernel compiler and `.prlkb` bundle builder.
 //!
-//! Compiles clean-room HIP kernels under `kernels/hip/` directly to raw AMDGPU ELF64
+//! Compiles HIP kernels under `kernels/hip/` directly to raw AMDGPU ELF64
 //! HSACO objects (`--offload-device-only --no-gpu-bundle-output`, `e_machine == 224`)
 //! with deterministic debug path remapping and zero runtime `comgr` / OpenCL involvement.
 
