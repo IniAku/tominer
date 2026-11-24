@@ -1347,6 +1347,24 @@ impl GpuDevice for HipDevice {
             && self
                 .get_function(jobprep_mod, HIP_SYMBOL_GEN_PAIRS)
                 .is_ok();
+        let supports_rdna3_wmma_basis = matches!(
+            self.identity.arch,
+            GpuArch::AmdGfx { major: 11, .. }
+        ) && self
+            .get_function(gemm_mod, HIP_SYMBOL_RDNA3_WMMA_BASIS_STRIDED_8X16)
+            .is_ok()
+            && self
+                .get_function(jobprep_mod, HIP_SYMBOL_GEN_BASIS_B_RDNA3_RM)
+                .is_ok()
+            && self
+                .get_function(jobprep_mod, HIP_SYMBOL_SEEDS_PACK_A_RDNA3_RM)
+                .is_ok()
+            && self
+                .get_function(jobprep_mod, HIP_SYMBOL_GEN_PAIRS)
+                .is_ok()
+            && self
+                .get_function(jobprep_mod, "prl_jobprep_const_leaf_cvs")
+                .is_ok();
         let supports_rdna4_wmma_packed = matches!(
             self.identity.arch,
             GpuArch::AmdGfx { major: 12, .. }
@@ -1362,6 +1380,24 @@ impl GpuDevice for HipDevice {
             && self
                 .get_function(jobprep_mod, HIP_SYMBOL_GEN_PAIRS)
                 .is_ok();
+        let supports_rdna4_wmma_basis = matches!(
+            self.identity.arch,
+            GpuArch::AmdGfx { major: 12, .. }
+        ) && self
+            .get_function(gemm_mod, HIP_SYMBOL_RDNA4_WMMA_W64_BASIS_STRIDED_8X16)
+            .is_ok()
+            && self
+                .get_function(jobprep_mod, HIP_SYMBOL_GEN_BASIS_B_RDNA4_RM)
+                .is_ok()
+            && self
+                .get_function(jobprep_mod, HIP_SYMBOL_SEEDS_PACK_A_RDNA4_RM)
+                .is_ok()
+            && self
+                .get_function(jobprep_mod, HIP_SYMBOL_GEN_PAIRS)
+                .is_ok()
+            && self
+                .get_function(jobprep_mod, "prl_jobprep_const_leaf_cvs")
+                .is_ok();
 
         Ok(Box::new(HipLane {
             api: Arc::clone(&self.api),
@@ -1374,7 +1410,9 @@ impl GpuDevice for HipDevice {
             supports_basis_gather,
             supports_rdna2_strided_8x16,
             supports_rdna3_wmma_packed,
+            supports_rdna3_wmma_basis,
             supports_rdna4_wmma_packed,
+            supports_rdna4_wmma_basis,
             jobprep_mod,
             gemm_mod,
             challenge_mod,
@@ -1412,14 +1450,21 @@ pub const HIP_SYMBOL_RDNA2_BASIS_SLICE: &str = "prl_gemm_rdna2_dot4_basis_slice"
 pub const HIP_SYMBOL_RDNA2_BASIS_STRIDED_8X16: &str = "prl_gemm_rdna2_dot4_basis_strided_8x16";
 pub const HIP_SYMBOL_RDNA34_WMMA_SLICE: &str = "prl_gemm_rdna34_wmma_slice";
 pub const HIP_SYMBOL_RDNA3_WMMA_STRIDED_8X16: &str = "prl_gemm_rdna3_wmma_strided_8x16";
+pub const HIP_SYMBOL_RDNA3_WMMA_BASIS_STRIDED_8X16: &str = "prl_gemm_rdna3_wmma_basis_strided_8x16";
 pub const HIP_SYMBOL_RDNA4_LEAN_SLICE: &str = "prl_gemm_rdna4_wmma_lean_slice";
 pub const HIP_SYMBOL_RDNA4_WAVE64_SLICE: &str = "prl_gemm_rdna4_wmma_wave64_slice";
 pub const HIP_SYMBOL_RDNA4_WMMA_W64_STRIDED_8X16: &str = "prl_gemm_rdna4_wmma_w64_strided_8x16";
+pub const HIP_SYMBOL_RDNA4_WMMA_W64_BASIS_STRIDED_8X16: &str =
+    "prl_gemm_rdna4_wmma_w64_basis_strided_8x16";
 pub const HIP_SYMBOL_GEN_BASIS_B: &str = "prl_hip_gen_basis_b";
 pub const HIP_SYMBOL_GEN_BASIS_B_RM: &str = "prl_hip_gen_basis_b_rm";
+pub const HIP_SYMBOL_GEN_BASIS_B_RDNA3_RM: &str = "prl_hip_gen_basis_b_rdna3_rm";
+pub const HIP_SYMBOL_GEN_BASIS_B_RDNA4_RM: &str = "prl_hip_gen_basis_b_rdna4_rm";
 pub const HIP_SYMBOL_GEN_PAIRS: &str = "prl_hip_gen_pairs";
 pub const HIP_SYMBOL_SEEDS_PACK_A: &str = "prl_hip_seeds_pack_a";
 pub const HIP_SYMBOL_SEEDS_PACK_A_RM: &str = "prl_hip_seeds_pack_a_rm";
+pub const HIP_SYMBOL_SEEDS_PACK_A_RDNA3_RM: &str = "prl_hip_seeds_pack_a_rdna3_rm";
+pub const HIP_SYMBOL_SEEDS_PACK_A_RDNA4_RM: &str = "prl_hip_seeds_pack_a_rdna4_rm";
 pub const HIP_SYMBOL_PACK_B_KMAJOR: &str = "prl_hip_pack_b_kmajor";
 pub const HIP_SYMBOL_PACK_B_RDNA3_K16: &str = "prl_hip_pack_b_rdna3_k16";
 pub const HIP_SYMBOL_GEN_PACK_A_RDNA3_K16: &str = "prl_hip_gen_pack_a_rdna3_k16";
@@ -2518,6 +2563,484 @@ pub fn launch_hip_rdna4_wmma_w64_strided_8x16(
     launch_hip_wmma_strided_common(dev, func, dims, stream, args)
 }
 
+/// Byte size for RDNA3 (`gfx11xx`) tile-blocked rank-major unsigned `[0..63]` `U_B` buffer
+/// (`ceil(num_cols / 32) * rank * 32`; `32.0 MiB` at `num_cols = 262,144`, `rank = 128`).
+pub const fn rdna3_basis_b_rm_bytes(num_cols: u32, rank: u32) -> usize {
+    (num_cols.div_ceil(32) as usize)
+        .saturating_mul(rank as usize)
+        .saturating_mul(32)
+}
+
+/// Byte size for RDNA3 (`gfx11xx`) tile-blocked rank-major unsigned `[0..63]` `U_A` buffer
+/// (`batch_size * ceil(search_m / 128) * rank * 128`; `512 KiB` per nonce at `M = 4096, rank = 128`).
+pub const fn rdna3_basis_a_rm_bytes(search_m: u32, rank: u32, batch_size: u32) -> usize {
+    (batch_size as usize)
+        .saturating_mul(search_m.div_ceil(128) as usize)
+        .saturating_mul(rank as usize)
+        .saturating_mul(128)
+}
+
+/// Byte size for RDNA4 (`gfx12xx`) Wave64 tile-blocked rank-major unsigned `[0..63]` `U_B` buffer
+/// (`ceil(num_cols / 64) * rank * 64`; `32.0 MiB` at `num_cols = 262,144`, `rank = 128`).
+pub const fn rdna4_basis_b_rm_bytes(num_cols: u32, rank: u32) -> usize {
+    (num_cols.div_ceil(64) as usize)
+        .saturating_mul(rank as usize)
+        .saturating_mul(64)
+}
+
+/// Byte size for RDNA4 (`gfx12xx`) Wave64 tile-blocked rank-major unsigned `[0..63]` `U_A` buffer
+/// (`batch_size * ceil(search_m / 256) * rank * 256`; `512 KiB` per nonce at `M = 4096, rank = 128`).
+pub const fn rdna4_basis_a_rm_bytes(search_m: u32, rank: u32, batch_size: u32) -> usize {
+    (batch_size as usize)
+        .saturating_mul(search_m.div_ceil(256) as usize)
+        .saturating_mul(rank as usize)
+        .saturating_mul(256)
+}
+
+/// Argument bundle for launching RDNA3 (`prl_gemm_rdna3_wmma_basis_strided_8x16`) or RDNA4
+/// (`prl_gemm_rdna4_wmma_w64_basis_strided_8x16`) basis-resident rank-128 strided `8x16`
+/// (`base_fill = +63`) WMMA GEMM (21-arg ABI matching `HipRdna2BasisStrided8x16Args`).
+#[derive(Debug, Clone, Copy)]
+pub struct HipWmmaBasisStrided8x16Args {
+    /// Device pointer to tile-blocked rank-major unsigned `[0..63]` `U_A`
+    /// (`rdna3_basis_a_rm_bytes` for RDNA3, `rdna4_basis_a_rm_bytes` for RDNA4).
+    pub basis_a_rm_ptr: u64,
+    /// Device pointer to `[batch_size][k]` packed `uint16_t` pairs (`pos | (neg << 8)`).
+    pub pairs_a_ptr: u64,
+    /// Device pointer to tile-blocked rank-major unsigned `[0..63]` `U_B`
+    /// (`rdna3_basis_b_rm_bytes` for RDNA3, `rdna4_basis_b_rm_bytes` for RDNA4).
+    pub basis_b_rm_ptr: u64,
+    /// Device pointer to `[k]` packed `uint16_t` pairs (`pos | (neg << 8)`).
+    pub pairs_b_ptr: u64,
+    /// Device pointer to `[batch_size][8]` `uint32_t` A noise seed words.
+    pub a_noise_seeds_ptr: u64,
+    /// Device pointer to `[8]` `uint32_t` LE difficulty bound words.
+    pub bound_le_ptr: u64,
+    /// Optional `[batch_size]` device array of `uint64_t` nonces (`0` -> `base_nonce + blockIdx.z`).
+    pub nonces_ptr: u64,
+    pub search_m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub rank: u32,
+    pub row_start: u32,
+    pub row_count: u32,
+    pub batch_size: u32,
+    pub base_nonce: u64,
+    pub job_gen: u64,
+    pub cancel_epoch_ptr: u64,
+    pub expected_epoch: u32,
+    pub hit_ring_ptr: u64,
+    pub hit_count_ptr: u64,
+    pub hit_ring_cap: u32,
+}
+
+/// Launches `prl_hip_gen_basis_b_rdna3_rm` once per job to generate RDNA3 tile-blocked rank-major
+/// unsigned `[0..63]` `U_B` (`rdna3_basis_b_rm_bytes(num_cols, 128)` bytes, `32.0 MiB` at `N=262,144`).
+pub fn launch_hip_gen_basis_b_rdna3_rm(
+    dev: &dyn GpuDevice,
+    jobprep_mod: ModuleHandle,
+    stream: StreamHandle,
+    b_key_buf: DeviceBuf,
+    num_cols: u32,
+    rank: u32,
+    out_basis_b_rm: DeviceBuf,
+) -> Result<(), HalError> {
+    if rank != 128 {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_gen_basis_b_rdna3_rm requires rank == 128, got {rank}"
+        )));
+    }
+    let needed = rdna3_basis_b_rm_bytes(num_cols, rank);
+    if out_basis_b_rm.bytes < needed {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_gen_basis_b_rdna3_rm output buffer too small: {} < {needed}",
+            out_basis_b_rm.bytes
+        )));
+    }
+    let func = dev.get_function(jobprep_mod, HIP_SYMBOL_GEN_BASIS_B_RDNA3_RM)?;
+    let grid_x = num_cols.div_ceil(64).max(1);
+
+    let mut arg_key = b_key_buf.ptr;
+    let mut arg_cols = num_cols;
+    let mut arg_rank = rank;
+    let mut arg_out = out_basis_b_rm.ptr;
+    let mut params: [*mut c_void; 4] = [
+        (&mut arg_key as *mut u64).cast(),
+        (&mut arg_cols as *mut u32).cast(),
+        (&mut arg_rank as *mut u32).cast(),
+        (&mut arg_out as *mut u64).cast(),
+    ];
+    // SAFETY: `params` strictly matches `prl_hip_gen_basis_b_rdna3_rm(const uint32_t*, uint32_t, uint32_t, uint8_t*)`.
+    unsafe { dev.launch_kernel(func, LaunchDims::linear(grid_x, 256), 0, stream, &mut params) }
+}
+
+/// Launches fused `prl_hip_seeds_pack_a_rdna3_rm` per nonce/batch to generate RDNA3 tile-blocked
+/// rank-major unsigned `[0..63]` `U_A` and/or `pairs_a` for `prl_gemm_rdna3_wmma_basis_strided_8x16`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_hip_seeds_pack_a_rdna3_rm(
+    dev: &dyn GpuDevice,
+    jobprep_mod: ModuleHandle,
+    stream: StreamHandle,
+    a_keys_buf: DeviceBuf,
+    search_m: u32,
+    k: u32,
+    rank: u32,
+    batch_size: u32,
+    out_basis_a_rm: Option<DeviceBuf>,
+    out_pairs_a: Option<DeviceBuf>,
+) -> Result<(), HalError> {
+    if rank != 128 || batch_size == 0 {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_seeds_pack_a_rdna3_rm invalid args: rank={rank}, batch_size={batch_size}"
+        )));
+    }
+    let num_m_tiles = out_basis_a_rm
+        .map(|buf| {
+            let needed = rdna3_basis_a_rm_bytes(search_m, rank, batch_size);
+            if buf.bytes < needed {
+                Err(HalError::InvalidArg(format!(
+                    "prl_hip_seeds_pack_a_rdna3_rm basis_a_rm buffer too small: {} < {needed}",
+                    buf.bytes
+                )))
+            } else {
+                Ok(search_m.div_ceil(128))
+            }
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let num_pair_wgs = out_pairs_a
+        .map(|buf| {
+            let needed = (batch_size as usize)
+                .saturating_mul(k as usize)
+                .saturating_mul(2);
+            if buf.bytes < needed {
+                Err(HalError::InvalidArg(format!(
+                    "prl_hip_seeds_pack_a_rdna3_rm pairs_a buffer too small: {} < {needed}",
+                    buf.bytes
+                )))
+            } else {
+                Ok(k.div_ceil(8).div_ceil(256))
+            }
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let grid_x = num_m_tiles + num_pair_wgs;
+    if grid_x == 0 {
+        return Ok(());
+    }
+
+    let func = dev.get_function(jobprep_mod, HIP_SYMBOL_SEEDS_PACK_A_RDNA3_RM)?;
+    let dims = LaunchDims {
+        grid: [grid_x, 1, batch_size],
+        block: [256, 1, 1],
+    };
+    let mut arg_keys = a_keys_buf.ptr;
+    let mut arg_m = search_m;
+    let mut arg_k = k;
+    let mut arg_rank = rank;
+    let mut arg_basis_a = out_basis_a_rm.map_or(0, |b| b.ptr);
+    let mut arg_pairs_a = out_pairs_a.map_or(0, |b| b.ptr);
+    let mut params: [*mut c_void; 6] = [
+        (&mut arg_keys as *mut u64).cast(),
+        (&mut arg_m as *mut u32).cast(),
+        (&mut arg_k as *mut u32).cast(),
+        (&mut arg_rank as *mut u32).cast(),
+        (&mut arg_basis_a as *mut u64).cast(),
+        (&mut arg_pairs_a as *mut u64).cast(),
+    ];
+    // SAFETY: `params` strictly matches `prl_hip_seeds_pack_a_rdna3_rm(const uint32_t*, uint32_t, uint32_t, uint32_t, uint8_t*, uint16_t*)`.
+    unsafe { dev.launch_kernel(func, dims, 0, stream, &mut params) }
+}
+
+/// Launches `prl_hip_gen_basis_b_rdna4_rm` once per job to generate RDNA4 Wave64 tile-blocked
+/// rank-major unsigned `[0..63]` `U_B` (`rdna4_basis_b_rm_bytes(num_cols, 128)` bytes, `32.0 MiB` at `N=262,144`).
+pub fn launch_hip_gen_basis_b_rdna4_rm(
+    dev: &dyn GpuDevice,
+    jobprep_mod: ModuleHandle,
+    stream: StreamHandle,
+    b_key_buf: DeviceBuf,
+    num_cols: u32,
+    rank: u32,
+    out_basis_b_rm: DeviceBuf,
+) -> Result<(), HalError> {
+    if rank != 128 {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_gen_basis_b_rdna4_rm requires rank == 128, got {rank}"
+        )));
+    }
+    let needed = rdna4_basis_b_rm_bytes(num_cols, rank);
+    if out_basis_b_rm.bytes < needed {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_gen_basis_b_rdna4_rm output buffer too small: {} < {needed}",
+            out_basis_b_rm.bytes
+        )));
+    }
+    let func = dev.get_function(jobprep_mod, HIP_SYMBOL_GEN_BASIS_B_RDNA4_RM)?;
+    let grid_x = num_cols.div_ceil(64).max(1);
+
+    let mut arg_key = b_key_buf.ptr;
+    let mut arg_cols = num_cols;
+    let mut arg_rank = rank;
+    let mut arg_out = out_basis_b_rm.ptr;
+    let mut params: [*mut c_void; 4] = [
+        (&mut arg_key as *mut u64).cast(),
+        (&mut arg_cols as *mut u32).cast(),
+        (&mut arg_rank as *mut u32).cast(),
+        (&mut arg_out as *mut u64).cast(),
+    ];
+    // SAFETY: `params` strictly matches `prl_hip_gen_basis_b_rdna4_rm(const uint32_t*, uint32_t, uint32_t, uint8_t*)`.
+    unsafe { dev.launch_kernel(func, LaunchDims::linear(grid_x, 256), 0, stream, &mut params) }
+}
+
+/// Launches fused `prl_hip_seeds_pack_a_rdna4_rm` per nonce/batch to generate RDNA4 Wave64
+/// tile-blocked rank-major unsigned `[0..63]` `U_A` and/or `pairs_a` for
+/// `prl_gemm_rdna4_wmma_w64_basis_strided_8x16`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_hip_seeds_pack_a_rdna4_rm(
+    dev: &dyn GpuDevice,
+    jobprep_mod: ModuleHandle,
+    stream: StreamHandle,
+    a_keys_buf: DeviceBuf,
+    search_m: u32,
+    k: u32,
+    rank: u32,
+    batch_size: u32,
+    out_basis_a_rm: Option<DeviceBuf>,
+    out_pairs_a: Option<DeviceBuf>,
+) -> Result<(), HalError> {
+    if rank != 128 || batch_size == 0 {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_seeds_pack_a_rdna4_rm invalid args: rank={rank}, batch_size={batch_size}"
+        )));
+    }
+    let num_m_tiles = out_basis_a_rm
+        .map(|buf| {
+            let needed = rdna4_basis_a_rm_bytes(search_m, rank, batch_size);
+            if buf.bytes < needed {
+                Err(HalError::InvalidArg(format!(
+                    "prl_hip_seeds_pack_a_rdna4_rm basis_a_rm buffer too small: {} < {needed}",
+                    buf.bytes
+                )))
+            } else {
+                Ok(search_m.div_ceil(256))
+            }
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let num_pair_wgs = out_pairs_a
+        .map(|buf| {
+            let needed = (batch_size as usize)
+                .saturating_mul(k as usize)
+                .saturating_mul(2);
+            if buf.bytes < needed {
+                Err(HalError::InvalidArg(format!(
+                    "prl_hip_seeds_pack_a_rdna4_rm pairs_a buffer too small: {} < {needed}",
+                    buf.bytes
+                )))
+            } else {
+                Ok(k.div_ceil(8).div_ceil(256))
+            }
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let grid_x = num_m_tiles + num_pair_wgs;
+    if grid_x == 0 {
+        return Ok(());
+    }
+
+    let func = dev.get_function(jobprep_mod, HIP_SYMBOL_SEEDS_PACK_A_RDNA4_RM)?;
+    let dims = LaunchDims {
+        grid: [grid_x, 1, batch_size],
+        block: [256, 1, 1],
+    };
+    let mut arg_keys = a_keys_buf.ptr;
+    let mut arg_m = search_m;
+    let mut arg_k = k;
+    let mut arg_rank = rank;
+    let mut arg_basis_a = out_basis_a_rm.map_or(0, |b| b.ptr);
+    let mut arg_pairs_a = out_pairs_a.map_or(0, |b| b.ptr);
+    let mut params: [*mut c_void; 6] = [
+        (&mut arg_keys as *mut u64).cast(),
+        (&mut arg_m as *mut u32).cast(),
+        (&mut arg_k as *mut u32).cast(),
+        (&mut arg_rank as *mut u32).cast(),
+        (&mut arg_basis_a as *mut u64).cast(),
+        (&mut arg_pairs_a as *mut u64).cast(),
+    ];
+    // SAFETY: `params` strictly matches `prl_hip_seeds_pack_a_rdna4_rm(const uint32_t*, uint32_t, uint32_t, uint32_t, uint8_t*, uint16_t*)`.
+    unsafe { dev.launch_kernel(func, dims, 0, stream, &mut params) }
+}
+
+/// Shared 21-arg launch helper for `prl_gemm_rdna3_wmma_basis_strided_8x16` and
+/// `prl_gemm_rdna4_wmma_w64_basis_strided_8x16`.
+fn launch_hip_wmma_basis_strided_common(
+    dev: &dyn GpuDevice,
+    func: FunctionHandle,
+    dims: LaunchDims,
+    stream: StreamHandle,
+    args: &HipWmmaBasisStrided8x16Args,
+) -> Result<(), HalError> {
+    let mut a_basis_a = args.basis_a_rm_ptr;
+    let mut a_pairs_a = args.pairs_a_ptr;
+    let mut a_basis_b = args.basis_b_rm_ptr;
+    let mut a_pairs_b = args.pairs_b_ptr;
+    let mut a_seeds = args.a_noise_seeds_ptr;
+    let mut a_bound = args.bound_le_ptr;
+    let mut a_nonces = args.nonces_ptr;
+    let mut a_sm = args.search_m;
+    let mut a_n = args.n;
+    let mut a_k = args.k;
+    let mut a_rank = args.rank;
+    let mut a_rstart = args.row_start;
+    let mut a_rcount = args.row_count;
+    let mut a_batch = args.batch_size;
+    let mut a_base_nonce = args.base_nonce;
+    let mut a_jgen = args.job_gen;
+    let mut a_cptr = args.cancel_epoch_ptr;
+    let mut a_cepoch = args.expected_epoch;
+    let mut a_ring = args.hit_ring_ptr;
+    let mut a_hcnt = args.hit_count_ptr;
+    let mut a_hcap = args.hit_ring_cap;
+
+    let mut params: [*mut c_void; 21] = [
+        (&mut a_basis_a as *mut u64).cast(),
+        (&mut a_pairs_a as *mut u64).cast(),
+        (&mut a_basis_b as *mut u64).cast(),
+        (&mut a_pairs_b as *mut u64).cast(),
+        (&mut a_seeds as *mut u64).cast(),
+        (&mut a_bound as *mut u64).cast(),
+        (&mut a_nonces as *mut u64).cast(),
+        (&mut a_sm as *mut u32).cast(),
+        (&mut a_n as *mut u32).cast(),
+        (&mut a_k as *mut u32).cast(),
+        (&mut a_rank as *mut u32).cast(),
+        (&mut a_rstart as *mut u32).cast(),
+        (&mut a_rcount as *mut u32).cast(),
+        (&mut a_batch as *mut u32).cast(),
+        (&mut a_base_nonce as *mut u64).cast(),
+        (&mut a_jgen as *mut u64).cast(),
+        (&mut a_cptr as *mut u64).cast(),
+        (&mut a_cepoch as *mut u32).cast(),
+        (&mut a_ring as *mut u64).cast(),
+        (&mut a_hcnt as *mut u64).cast(),
+        (&mut a_hcap as *mut u32).cast(),
+    ];
+    // SAFETY: `params` strictly matches the 21-arg C ABI of `prl_gemm_rdna3_wmma_basis_strided_8x16`
+    // and `prl_gemm_rdna4_wmma_w64_basis_strided_8x16`.
+    unsafe { dev.launch_kernel(func, dims, 0, stream, &mut params) }
+}
+
+/// Launches RDNA3 (`gfx11xx`) Wave32 basis-resident rank-128 WMMA strided `8x16` (`base_fill=+63`)
+/// kernel `prl_gemm_rdna3_wmma_basis_strided_8x16` (`128x256` macro-tile, `256` th/WG, `28.5 KiB` LDS).
+pub fn launch_hip_rdna3_wmma_basis_strided_8x16(
+    dev: &dyn GpuDevice,
+    func: FunctionHandle,
+    stream: StreamHandle,
+    args: &HipWmmaBasisStrided8x16Args,
+) -> Result<(), HalError> {
+    if args.search_m == 0
+        || args.n == 0
+        || args.rank != 128
+        || args.k < 128
+        || (args.k & 127) != 0
+        || (args.row_start & 127) != 0
+        || args.row_count == 0
+        || args.batch_size == 0
+    {
+        return Err(HalError::InvalidArg(format!(
+            "prl_gemm_rdna3_wmma_basis_strided_8x16 invalid args: search_m={} n={} k={} rank={} row_start={} row_count={} batch={}",
+            args.search_m, args.n, args.k, args.rank, args.row_start, args.row_count, args.batch_size
+        )));
+    }
+    let dims = LaunchDims {
+        grid: [
+            args.n.div_ceil(256).max(1),
+            args.row_count.div_ceil(128).max(1),
+            args.batch_size,
+        ],
+        block: [256, 1, 1],
+    };
+    launch_hip_wmma_basis_strided_common(dev, func, dims, stream, args)
+}
+
+/// Launches RDNA4 (`gfx12xx`) Wave64 basis-resident rank-128 WMMA strided `8x16` (`base_fill=+63`)
+/// kernel `prl_gemm_rdna4_wmma_w64_basis_strided_8x16` (`256x256` macro-tile, `512` th/WG, `48.0 KiB` LDS).
+pub fn launch_hip_rdna4_wmma_w64_basis_strided_8x16(
+    dev: &dyn GpuDevice,
+    func: FunctionHandle,
+    stream: StreamHandle,
+    args: &HipWmmaBasisStrided8x16Args,
+) -> Result<(), HalError> {
+    if args.search_m == 0
+        || args.n == 0
+        || args.rank != 128
+        || args.k < 128
+        || (args.k & 127) != 0
+        || (args.row_start & 255) != 0
+        || args.row_count == 0
+        || args.batch_size == 0
+    {
+        return Err(HalError::InvalidArg(format!(
+            "prl_gemm_rdna4_wmma_w64_basis_strided_8x16 invalid args: search_m={} n={} k={} rank={} row_start={} row_count={} batch={}",
+            args.search_m, args.n, args.k, args.rank, args.row_start, args.row_count, args.batch_size
+        )));
+    }
+    let dims = LaunchDims {
+        grid: [
+            args.n.div_ceil(256).max(1),
+            args.row_count.div_ceil(256).max(1),
+            args.batch_size,
+        ],
+        block: [512, 1, 1],
+    };
+    launch_hip_wmma_basis_strided_common(dev, func, dims, stream, args)
+}
+
+/// Probes whether a loaded HIP lane (`&dyn CompiledLane`) on `dev` exports all symbols required
+/// for the RDNA3 (`gfx11xx`) basis-resident rank-128 WMMA strided `8x16` (`base_fill=+63`) path.
+pub fn hip_lane_supports_rdna3_wmma_basis(dev: &dyn GpuDevice, lane: &dyn CompiledLane) -> bool {
+    matches!(dev.identity().arch, GpuArch::AmdGfx { major: 11, .. })
+        && dev
+            .get_function(lane.gemm_module(), HIP_SYMBOL_RDNA3_WMMA_BASIS_STRIDED_8X16)
+            .is_ok()
+        && dev
+            .get_function(lane.jobprep_module(), HIP_SYMBOL_GEN_BASIS_B_RDNA3_RM)
+            .is_ok()
+        && dev
+            .get_function(lane.jobprep_module(), HIP_SYMBOL_SEEDS_PACK_A_RDNA3_RM)
+            .is_ok()
+        && dev
+            .get_function(lane.jobprep_module(), HIP_SYMBOL_GEN_PAIRS)
+            .is_ok()
+        && dev
+            .get_function(lane.jobprep_module(), "prl_jobprep_const_leaf_cvs")
+            .is_ok()
+}
+
+/// Probes whether a loaded HIP lane (`&dyn CompiledLane`) on `dev` exports all symbols required
+/// for the RDNA4 (`gfx12xx`) Wave64 basis-resident rank-128 WMMA strided `8x16` (`base_fill=+63`) path.
+pub fn hip_lane_supports_rdna4_wmma_basis(dev: &dyn GpuDevice, lane: &dyn CompiledLane) -> bool {
+    matches!(dev.identity().arch, GpuArch::AmdGfx { major: 12, .. })
+        && dev
+            .get_function(
+                lane.gemm_module(),
+                HIP_SYMBOL_RDNA4_WMMA_W64_BASIS_STRIDED_8X16,
+            )
+            .is_ok()
+        && dev
+            .get_function(lane.jobprep_module(), HIP_SYMBOL_GEN_BASIS_B_RDNA4_RM)
+            .is_ok()
+        && dev
+            .get_function(lane.jobprep_module(), HIP_SYMBOL_SEEDS_PACK_A_RDNA4_RM)
+            .is_ok()
+        && dev
+            .get_function(lane.jobprep_module(), HIP_SYMBOL_GEN_PAIRS)
+            .is_ok()
+        && dev
+            .get_function(lane.jobprep_module(), "prl_jobprep_const_leaf_cvs")
+            .is_ok()
+}
+
 /// Loaded AMD HIP `CompiledLane`.
 pub struct HipLane {
     api: Arc<HipApi>,
@@ -2530,7 +3053,9 @@ pub struct HipLane {
     supports_basis_gather: bool,
     supports_rdna2_strided_8x16: bool,
     supports_rdna3_wmma_packed: bool,
+    supports_rdna3_wmma_basis: bool,
     supports_rdna4_wmma_packed: bool,
+    supports_rdna4_wmma_basis: bool,
     jobprep_mod: ModuleHandle,
     gemm_mod: ModuleHandle,
     challenge_mod: ModuleHandle,
@@ -2545,6 +3070,18 @@ impl HipLane {
     /// Returns `true` if this lane targets RDNA4 (`gfx12xx`).
     pub const fn is_rdna4(&self) -> bool {
         matches!(self.arch, GpuArch::AmdGfx { major: 12, .. })
+    }
+
+    /// Returns `true` if this lane supports the RDNA3 (`gfx11xx`) basis-resident rank-128 WMMA
+    /// strided `8x16` (`base_fill=+63`) kernel and its rank-major jobprep generators.
+    pub const fn supports_rdna3_wmma_basis(&self) -> bool {
+        self.supports_rdna3_wmma_basis
+    }
+
+    /// Returns `true` if this lane supports the RDNA4 (`gfx12xx`) Wave64 basis-resident rank-128
+    /// WMMA strided `8x16` (`base_fill=+63`) kernel and its rank-major jobprep generators.
+    pub const fn supports_rdna4_wmma_basis(&self) -> bool {
+        self.supports_rdna4_wmma_basis
     }
 }
 
@@ -2777,6 +3314,327 @@ mod tests {
         assert_eq!(
             resolve_primary_hip_gemm_symbol(&entry),
             HIP_SYMBOL_RDNA2_DENSE_SLICE
+        );
+    }
+
+    #[test]
+    fn rdna34_basis_buffer_sizes_and_launch_wrappers() {
+        use crate::mock::MockBackend;
+
+        // Canonical Pearl V2 geometry: M=4096, N=262144, rank=128
+        assert_eq!(rdna3_basis_b_rm_bytes(262_144, 128), 32 * 1024 * 1024);
+        assert_eq!(rdna3_basis_a_rm_bytes(4096, 128, 1), 512 * 1024);
+        assert_eq!(rdna3_basis_a_rm_bytes(4096, 128, 4), 2 * 1024 * 1024);
+        assert_eq!(rdna4_basis_b_rm_bytes(262_144, 128), 32 * 1024 * 1024);
+        assert_eq!(rdna4_basis_a_rm_bytes(4096, 128, 1), 512 * 1024);
+        assert_eq!(rdna4_basis_a_rm_bytes(4096, 128, 4), 2 * 1024 * 1024);
+
+        // Non-multiple rounding edges
+        assert_eq!(rdna3_basis_b_rm_bytes(33, 128), 2 * 4096);
+        assert_eq!(rdna3_basis_a_rm_bytes(129, 128, 2), 2 * 2 * 16_384);
+        assert_eq!(rdna4_basis_b_rm_bytes(65, 128), 2 * 8192);
+        assert_eq!(rdna4_basis_a_rm_bytes(257, 128, 2), 2 * 2 * 32_768);
+
+        // Multi-symbol RDNA3 and RDNA4 entries preserve 19-arg dense symbol as primary.
+        for (arch, syms) in [
+            (
+                "gfx1102",
+                vec![
+                    HIP_SYMBOL_RDNA34_WMMA_SLICE.to_string(),
+                    HIP_SYMBOL_RDNA3_WMMA_BASIS_STRIDED_8X16.to_string(),
+                    HIP_SYMBOL_RDNA3_WMMA_STRIDED_8X16.to_string(),
+                ],
+            ),
+            (
+                "gfx1200",
+                vec![
+                    HIP_SYMBOL_RDNA34_WMMA_SLICE.to_string(),
+                    HIP_SYMBOL_RDNA4_LEAN_SLICE.to_string(),
+                    HIP_SYMBOL_RDNA4_WMMA_W64_BASIS_STRIDED_8X16.to_string(),
+                    HIP_SYMBOL_RDNA4_WMMA_W64_STRIDED_8X16.to_string(),
+                    HIP_SYMBOL_RDNA4_WAVE64_SLICE.to_string(),
+                ],
+            ),
+        ] {
+            let entry = crate::bundle::BundleEntry {
+                artifact_id: format!("amd-{arch}-gemm-wmma-v1"),
+                vendor: Vendor::Amd,
+                arch: arch.into(),
+                role: BundleRole::NoisyGemm,
+                profile: "standard".into(),
+                format: crate::bundle::BundleFormat::HsacoElf,
+                elf_machine: 224,
+                min_driver: "6.2".into(),
+                offset: 0,
+                length: 0,
+                sha256: String::new(),
+                symbols: syms,
+            };
+            assert_eq!(
+                resolve_primary_hip_gemm_symbol(&entry),
+                HIP_SYMBOL_RDNA34_WMMA_SLICE
+            );
+        }
+
+        // Verify all 6 launch wrappers on MockBackend (symbols, dims, param counts, and validation).
+        let launches: Arc<Mutex<Vec<(String, LaunchDims, usize)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let launches_cb = Arc::clone(&launches);
+        let backend = MockBackend::single_rx6700xt().with_kernel_hook(Arc::new(
+            move |sym, dims, params| {
+                launches_cb
+                    .lock()
+                    .unwrap()
+                    .push((sym.to_string(), dims, params.len()));
+                Ok(())
+            },
+        ));
+        let id = &backend.enumerate_devices().unwrap()[0];
+        let dev = backend.open_device(id).unwrap();
+        let stream = dev.create_stream(StreamPriority::High).unwrap();
+        let jobprep_mod = dev.load_module_bytes(b"mock-jobprep").unwrap();
+        let gemm_mod = dev.load_module_bytes(b"mock-gemm").unwrap();
+
+        let key_buf = DeviceBuf { ptr: 0x1000, bytes: 32 };
+        let b3_buf = DeviceBuf {
+            ptr: 0x2000,
+            bytes: rdna3_basis_b_rm_bytes(262_144, 128),
+        };
+        let b4_buf = DeviceBuf {
+            ptr: 0x3000,
+            bytes: rdna4_basis_b_rm_bytes(262_144, 128),
+        };
+        let a3_buf = DeviceBuf {
+            ptr: 0x4000,
+            bytes: rdna3_basis_a_rm_bytes(4096, 128, 2),
+        };
+        let a4_buf = DeviceBuf {
+            ptr: 0x5000,
+            bytes: rdna4_basis_a_rm_bytes(4096, 128, 2),
+        };
+        let pairs_buf = DeviceBuf {
+            ptr: 0x6000,
+            bytes: 2 * 8192 * 2,
+        };
+
+        // Validation error paths
+        assert!(matches!(
+            launch_hip_gen_basis_b_rdna3_rm(dev.as_ref(), jobprep_mod, stream, key_buf, 256, 64, b3_buf),
+            Err(HalError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            launch_hip_gen_basis_b_rdna3_rm(
+                dev.as_ref(),
+                jobprep_mod,
+                stream,
+                key_buf,
+                256,
+                128,
+                DeviceBuf { ptr: 0x2000, bytes: 1024 }
+            ),
+            Err(HalError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            launch_hip_gen_basis_b_rdna4_rm(dev.as_ref(), jobprep_mod, stream, key_buf, 256, 256, b4_buf),
+            Err(HalError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            launch_hip_seeds_pack_a_rdna3_rm(
+                dev.as_ref(),
+                jobprep_mod,
+                stream,
+                key_buf,
+                4096,
+                8192,
+                128,
+                0,
+                Some(a3_buf),
+                Some(pairs_buf),
+            ),
+            Err(HalError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            launch_hip_seeds_pack_a_rdna4_rm(
+                dev.as_ref(),
+                jobprep_mod,
+                stream,
+                key_buf,
+                4096,
+                8192,
+                128,
+                2,
+                Some(DeviceBuf { ptr: 0x5000, bytes: 1024 }),
+                Some(pairs_buf),
+            ),
+            Err(HalError::InvalidArg(_))
+        ));
+
+        // Happy paths for all 4 jobprep basis generators
+        launch_hip_gen_basis_b_rdna3_rm(
+            dev.as_ref(),
+            jobprep_mod,
+            stream,
+            key_buf,
+            262_144,
+            128,
+            b3_buf,
+        )
+        .unwrap();
+        launch_hip_seeds_pack_a_rdna3_rm(
+            dev.as_ref(),
+            jobprep_mod,
+            stream,
+            key_buf,
+            4096,
+            8192,
+            128,
+            2,
+            Some(a3_buf),
+            Some(pairs_buf),
+        )
+        .unwrap();
+        launch_hip_gen_basis_b_rdna4_rm(
+            dev.as_ref(),
+            jobprep_mod,
+            stream,
+            key_buf,
+            262_144,
+            128,
+            b4_buf,
+        )
+        .unwrap();
+        launch_hip_seeds_pack_a_rdna4_rm(
+            dev.as_ref(),
+            jobprep_mod,
+            stream,
+            key_buf,
+            4096,
+            8192,
+            128,
+            2,
+            Some(a4_buf),
+            Some(pairs_buf),
+        )
+        .unwrap();
+
+        // Happy + invalid paths for both GEMM basis kernels
+        let f3 = dev
+            .get_function(gemm_mod, HIP_SYMBOL_RDNA3_WMMA_BASIS_STRIDED_8X16)
+            .unwrap();
+        let f4 = dev
+            .get_function(gemm_mod, HIP_SYMBOL_RDNA4_WMMA_W64_BASIS_STRIDED_8X16)
+            .unwrap();
+        let mut gemm_args = HipWmmaBasisStrided8x16Args {
+            basis_a_rm_ptr: a3_buf.ptr,
+            pairs_a_ptr: pairs_buf.ptr,
+            basis_b_rm_ptr: b3_buf.ptr,
+            pairs_b_ptr: pairs_buf.ptr,
+            a_noise_seeds_ptr: key_buf.ptr,
+            bound_le_ptr: key_buf.ptr,
+            nonces_ptr: 0,
+            search_m: 4096,
+            n: 262_144,
+            k: 8192,
+            rank: 128,
+            row_start: 0,
+            row_count: 4096,
+            batch_size: 2,
+            base_nonce: 100,
+            job_gen: 7,
+            cancel_epoch_ptr: 0,
+            expected_epoch: 0,
+            hit_ring_ptr: 0x7000,
+            hit_count_ptr: 0x8000,
+            hit_ring_cap: 64,
+        };
+        launch_hip_rdna3_wmma_basis_strided_8x16(dev.as_ref(), f3, stream, &gemm_args).unwrap();
+        launch_hip_rdna4_wmma_w64_basis_strided_8x16(dev.as_ref(), f4, stream, &gemm_args).unwrap();
+
+        // RDNA4 rejects row_start misaligned to 256, while RDNA3 accepts multiple of 128.
+        gemm_args.row_start = 128;
+        assert!(matches!(
+            launch_hip_rdna4_wmma_w64_basis_strided_8x16(dev.as_ref(), f4, stream, &gemm_args),
+            Err(HalError::InvalidArg(_))
+        ));
+        gemm_args.row_start = 64;
+        assert!(matches!(
+            launch_hip_rdna3_wmma_basis_strided_8x16(dev.as_ref(), f3, stream, &gemm_args),
+            Err(HalError::InvalidArg(_))
+        ));
+        gemm_args.row_start = 0;
+        gemm_args.k = 192;
+        assert!(matches!(
+            launch_hip_rdna3_wmma_basis_strided_8x16(dev.as_ref(), f3, stream, &gemm_args),
+            Err(HalError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            launch_hip_rdna4_wmma_w64_basis_strided_8x16(dev.as_ref(), f4, stream, &gemm_args),
+            Err(HalError::InvalidArg(_))
+        ));
+
+        let rec = launches.lock().unwrap();
+        assert_eq!(rec.len(), 6);
+        assert_eq!(
+            rec[0],
+            (
+                HIP_SYMBOL_GEN_BASIS_B_RDNA3_RM.to_string(),
+                LaunchDims::linear(4096, 256),
+                4
+            )
+        );
+        // 4096/128 = 32 M-tiles + ceil(ceil(8192/8)/256) = 4 pair WGs = 36
+        assert_eq!(
+            rec[1],
+            (
+                HIP_SYMBOL_SEEDS_PACK_A_RDNA3_RM.to_string(),
+                LaunchDims {
+                    grid: [36, 1, 2],
+                    block: [256, 1, 1],
+                },
+                6
+            )
+        );
+        assert_eq!(
+            rec[2],
+            (
+                HIP_SYMBOL_GEN_BASIS_B_RDNA4_RM.to_string(),
+                LaunchDims::linear(4096, 256),
+                4
+            )
+        );
+        // 4096/256 = 16 M-tiles + 4 pair WGs = 20
+        assert_eq!(
+            rec[3],
+            (
+                HIP_SYMBOL_SEEDS_PACK_A_RDNA4_RM.to_string(),
+                LaunchDims {
+                    grid: [20, 1, 2],
+                    block: [256, 1, 1],
+                },
+                6
+            )
+        );
+        assert_eq!(
+            rec[4],
+            (
+                HIP_SYMBOL_RDNA3_WMMA_BASIS_STRIDED_8X16.to_string(),
+                LaunchDims {
+                    grid: [1024, 32, 2],
+                    block: [256, 1, 1],
+                },
+                21
+            )
+        );
+        assert_eq!(
+            rec[5],
+            (
+                HIP_SYMBOL_RDNA4_WMMA_W64_BASIS_STRIDED_8X16.to_string(),
+                LaunchDims {
+                    grid: [1024, 16, 2],
+                    block: [512, 1, 1],
+                },
+                21
+            )
         );
     }
 

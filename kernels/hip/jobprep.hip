@@ -893,4 +893,5 @@ void prl_hip_seeds_pack_a_rm(
 }
 
 #include "jobprep_wmma_pack.h"
+#include "jobprep_wmma_basis.h"
 

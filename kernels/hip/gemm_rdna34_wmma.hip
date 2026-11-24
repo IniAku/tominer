@@ -199,6 +199,219 @@ __device__ __forceinline__ int32x4_t prl_gload_i32x4(
     };
 }
 
+// 4-way interleaved `v_xor3_b32` reduction of 128 `int32` accumulators (`8 x 2 x int32x8_t`)
+// plus `init_word` (`rotl32(old_jp, 13)`) in exactly `64` `v_xor3_b32` with ZERO `s_delay_alu`.
+__device__ __forceinline__ uint32_t fold_128_rdna3_4way_with_init(
+    const int32x8_t acc[8][2],
+    uint32_t        init_word
+) {
+    uint32_t w[128];
+    #pragma unroll
+    for (uint32_t m = 0u; m < 8u; ++m) {
+        #pragma unroll
+        for (uint32_t n = 0u; n < 2u; ++n) {
+            uint32_t base = (m * 2u + n) * 8u;
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                w[base + i] = static_cast<uint32_t>(acc[m][n][i]);
+            }
+        }
+    }
+    uint32_t x0 = prl_xor3_hw(w[0], w[1], w[2]);
+    uint32_t x1 = prl_xor3_hw(w[3], w[4], w[5]);
+    uint32_t x2 = prl_xor3_hw(w[6], w[7], w[8]);
+    uint32_t x3 = prl_xor3_hw(w[9], w[10], w[11]);
+    #pragma unroll
+    for (uint32_t p = 0u; p < 58u; ++p) {
+        uint32_t a = w[12u + 2u * p];
+        uint32_t b = w[12u + 2u * p + 1u];
+        uint32_t lane4 = p & 3u;
+        if (lane4 == 0u)      { x0 = prl_xor3_hw(x0, a, b); }
+        else if (lane4 == 1u) { x1 = prl_xor3_hw(x1, a, b); }
+        else if (lane4 == 2u) { x2 = prl_xor3_hw(x2, a, b); }
+        else                  { x3 = prl_xor3_hw(x3, a, b); }
+    }
+    x0 = prl_xor3_hw(x0, x1, x2);
+    return prl_xor3_hw(x0, x3, init_word);
+}
+
+using prl_global_u8_t  = const uint8_t  __attribute__((address_space(1)));
+using prl_global_u32_t = const uint32_t __attribute__((address_space(1)));
+using prl_global_u2_t  = const uint2    __attribute__((address_space(1)));
+
+__device__ __forceinline__ prl_global_u8_t* prl_uniform_global_u8_ptr(const void* p) {
+    uint64_t bits = reinterpret_cast<uint64_t>(p);
+    uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(bits));
+    uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(bits >> 32));
+    return reinterpret_cast<prl_global_u8_t*>(
+        static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32)
+    );
+}
+
+__device__ __forceinline__ prl_global_u8_t* prl_advance_global_u8_ptr(
+    prl_global_u8_t* p,
+    uint64_t         byte_delta
+) {
+    uint64_t bits = reinterpret_cast<uint64_t>(p) + byte_delta;
+    uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(bits));
+    uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(bits >> 32));
+    return reinterpret_cast<prl_global_u8_t*>(
+        static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32)
+    );
+}
+
+__device__ __forceinline__ uint32_t prl_gload_u32_boff(
+    prl_global_u8_t* s_base,
+    uint32_t         v_byte_off
+) {
+    return *reinterpret_cast<prl_global_u32_t*>(s_base + v_byte_off);
+}
+
+__device__ __forceinline__ uint2 prl_gload_u2(
+    prl_global_u8_t* s_base,
+    uint32_t         v_u2_idx,
+    uint32_t         imm_bytes
+) {
+    return reinterpret_cast<prl_global_u2_t*>(s_base + imm_bytes)[v_u2_idx];
+}
+
+__device__ __forceinline__ uint32_t prl_lds_load_u32_boff(
+    const void* lds_base_ptr,
+    uint32_t    byte_off
+) {
+    return *reinterpret_cast<const uint32_t*>(
+        reinterpret_cast<const uint8_t*>(lds_base_ptr) + byte_off
+    );
+}
+
+__device__ __forceinline__ uint32_t prl_and_or_u32(
+    uint32_t val,
+    uint32_t mask,
+    uint32_t or_val
+) {
+    uint32_t out;
+    asm("v_and_or_b32 %0, %1, %2, %3" : "=v"(out) : "v"(val), "i"(mask), "v"(or_val));
+    return out;
+}
+
+__device__ __forceinline__ uint32_t prl_sgpr_const_u32(uint32_t val) {
+    uint32_t r;
+    asm("s_mov_b32 %0, %1" : "=s"(r) : "i"(val));
+    return r;
+}
+
+// SWAR `+63` unsigned `[0..63]` difference across 4 packed bytes:
+//   `63 + p - q == p + (q ^ 63)` in `[0, 126]` -> ZERO carry/borrow, single `v_xad_u32`!
+__device__ __forceinline__ uint32_t prl_swar_diff_plus63(
+    uint32_t u_pos,
+    uint32_t u_neg,
+    uint32_t s_c3f
+) {
+    uint32_t out;
+    asm("v_xad_u32 %0, %1, %2, %3" : "=v"(out) : "s"(s_c3f), "v"(u_neg), "v"(u_pos));
+    return out;
+}
+
+__device__ __forceinline__ uint4 prl_transpose_4x4_bytes(
+    uint32_t d0,
+    uint32_t d1,
+    uint32_t d2,
+    uint32_t d3
+) {
+    uint32_t t0 = __builtin_amdgcn_perm(d1, d0, 0x05010400u);
+    uint32_t t1 = __builtin_amdgcn_perm(d1, d0, 0x07030602u);
+    uint32_t t2 = __builtin_amdgcn_perm(d3, d2, 0x05010400u);
+    uint32_t t3 = __builtin_amdgcn_perm(d3, d2, 0x07030602u);
+    uint4 out;
+    out.x = __builtin_amdgcn_perm(t2, t0, 0x05040100u);
+    out.y = __builtin_amdgcn_perm(t2, t0, 0x07060302u);
+    out.z = __builtin_amdgcn_perm(t3, t1, 0x05040100u);
+    out.w = __builtin_amdgcn_perm(t3, t1, 0x07060302u);
+    return out;
+}
+
+__device__ __forceinline__ uint32_t prl_rotr32_b3(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+__device__ __forceinline__ void prl_blake3_g_compact(
+    uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d, uint32_t mx, uint32_t my
+) {
+    a = a + b + mx; d = prl_rotr32_b3(d ^ a, 16u);
+    c = c + d;      b = prl_rotr32_b3(b ^ c, 12u);
+    a = a + b + my; d = prl_rotr32_b3(d ^ a, 8u);
+    c = c + d;      b = prl_rotr32_b3(b ^ c, 7u);
+}
+
+// Compact rolled 7-round keyed BLAKE3 epilogue (~1 KiB vs ~5 KiB unrolled) so hot loop + epilogue
+// stay comfortably inside the 32 KiB L0 I$ (0 I$ thrashing).
+__device__ __forceinline__ void prl_jackpot_hash_check_and_emit_compact(
+    const uint32_t               a_noise_seed_words[8],
+    const uint32_t               bound_le_words[8],
+    const uint32_t               jackpot_msg[16],
+    uint64_t                     nonce,
+    uint32_t                     tile_row,
+    uint32_t                     tile_col,
+    uint64_t                     job_gen,
+    HitRecord*      __restrict__ hit_ring,
+    uint32_t*       __restrict__ hit_count_ptr,
+    uint32_t                     hit_ring_cap
+) {
+    uint32_t m[16];
+    #pragma unroll
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        m[i] = jackpot_msg[i];
+    }
+    uint32_t s[16] = {
+        a_noise_seed_words[0], a_noise_seed_words[1], a_noise_seed_words[2], a_noise_seed_words[3],
+        a_noise_seed_words[4], a_noise_seed_words[5], a_noise_seed_words[6], a_noise_seed_words[7],
+        0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
+        0u, 0u, 64u, (1u | 2u | 8u | 16u)
+    };
+    #pragma nounroll
+    for (uint32_t r = 0u; r < 7u; ++r) {
+        prl_blake3_g_compact(s[0], s[4], s[8],  s[12], m[0],  m[1]);
+        prl_blake3_g_compact(s[1], s[5], s[9],  s[13], m[2],  m[3]);
+        prl_blake3_g_compact(s[2], s[6], s[10], s[14], m[4],  m[5]);
+        prl_blake3_g_compact(s[3], s[7], s[11], s[15], m[6],  m[7]);
+        prl_blake3_g_compact(s[0], s[5], s[10], s[15], m[8],  m[9]);
+        prl_blake3_g_compact(s[1], s[6], s[11], s[12], m[10], m[11]);
+        prl_blake3_g_compact(s[2], s[7], s[8],  s[13], m[12], m[13]);
+        prl_blake3_g_compact(s[3], s[4], s[9],  s[14], m[14], m[15]);
+        if (r < 6u) {
+            uint32_t t[16] = {
+                m[2], m[6], m[3], m[10], m[7], m[0], m[4], m[13],
+                m[1], m[11], m[12], m[5], m[9], m[14], m[15], m[8]
+            };
+            #pragma unroll
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                m[i] = t[i];
+            }
+        }
+    }
+    uint32_t hash_words[8];
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        hash_words[i] = s[i] ^ s[i + 8u];
+    }
+    if (meets_bound_le(hash_words, bound_le_words)) {
+        uint32_t slot = atomicAdd(hit_count_ptr, 1u);
+        if (slot < hit_ring_cap) {
+            HitRecord& rec = hit_ring[slot];
+            rec.nonce    = nonce;
+            rec.tile_row = tile_row;
+            rec.tile_col = tile_col;
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                tominer::blake3::store_le32(rec.ticket_digest + (i << 2), hash_words[i]);
+                rec.sample_words[i] = static_cast<int32_t>(jackpot_msg[i]);
+            }
+            rec.job_gen = job_gen;
+            rec._pad    = 0ull;
+        }
+    }
+}
+
 // =============================================================================
 // WAVE32 TRANSLATION UNIT (RDNA3 `gfx11xx` + RDNA4 `gfx12xx` Standard & Lean)
 // =============================================================================
@@ -1420,6 +1633,424 @@ void prl_gemm_rdna3_wmma_strided_8x16(
         );
     }
 }
+
+// -----------------------------------------------------------------------------
+// RDNA3 (`gfx1100`/`gfx1101`/`gfx1102`/`gfx1103`): Basis-Resident Rank-128
+// Strided `8x16` WMMA (`base_fill = +63`, `< 34 MiB` VRAM, 0 GiB dense B!)
+// -----------------------------------------------------------------------------
+// Wave32, `256` th/WG (`1` M-wave x `8` N-waves), `128x256` macro-tile, `8M x 2N = 16`
+// WMMAs/wave (`128` acc VGPRs), `28.5 KiB` (`<= 32 KiB`) static LDS -> `2 WGs/CU`
+// (`4 WGs/WGP = 8 waves/SIMD = 50% occ` at `<= 192` VGPRs):
+//   - `u_a[8][128][4]`           (`16 KiB`): rank-major unsigned `[0..63]` `U_A` in LDS
+//   - `a_stage[2][2][8][16][4]`  (` 8 KiB`): double-buffered K=32 cooperative A-stage
+//   - `b_scratch[8][2][16][4]`   (` 4 KiB`): wave-private K=16 B-transpose scratch (0 barriers!)
+//   - `s_cancelled`              (` 4 B`  ): dedicated WG-uniform cancel broadcast
+//   - `jp[0..15]`                (`16` VGPRs): rotating 16-VGPR jackpot ring (0 B LDS in hot loop!)
+// `U_B` (`4 KiB`/wave, `16 KiB`/CU -> 100% L0 vector cache + `32 MiB` Infinity Cache resident!)
+// streams via claused `global_load_b32` (`saddr`, 0 `v_add_co`) + single-insn `v_xad_u32` SWAR
+// `+63` diff + `8 x v_perm_b32` 4x4 byte transpose + zero-bank-conflict `ds_store_b32` /
+// `ds_load_b128`. `0` `ds_bpermute`, `0` VGPR spills!
+//
+// Canonical `PeriodicPatternSpec` (verified against `pow_ref.rs` at `base_fill = +63`):
+//   - Rows: `[(16, 8)]` (`period = 128`, `tile_row = macro_row_base + lane16`)
+//   - Cols: `[(2, 16)]` (`period = 32`,  `tile_col = macro_col_base + wave_id*32 + half`)
+//
+// Expects `basis_a_rm` + `pairs_a` from `prl_hip_seeds_pack_a_rdna3_rm`, `basis_b_rm` from
+// `prl_hip_gen_basis_b_rdna3_rm`, and `pairs_b` from `prl_hip_gen_pairs`.
+// Launch: grid = (ceil(n / 256), ceil(row_count / 128), batch_size), block = (256, 1, 1).
+__device__ __forceinline__ void prl_gfx11_wave_lds_wait() {
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    __builtin_amdgcn_wave_barrier();
+}
+
+extern "C" __global__ __launch_bounds__(256, 2)
+void prl_gemm_rdna3_wmma_basis_strided_8x16(
+    const uint8_t*  __restrict__ basis_a_rm,          // [batch_size][ceil(search_m/128)][16384 B]
+    const uint16_t* __restrict__ pairs_a,             // [batch_size][k] (pos | neg << 8)
+    const uint8_t*  __restrict__ basis_b_rm,          // [ceil(n/32)][4096 B]
+    const uint16_t* __restrict__ pairs_b,             // [k] (pos | neg << 8)
+    const uint32_t* __restrict__ a_noise_seeds_words, // [batch_size][8]
+    const uint32_t* __restrict__ bound_le_words,      // [8]
+    const uint64_t* __restrict__ nonces,              // [batch_size], or nullptr -> base_nonce + blockIdx.z
+    uint32_t                     search_m,
+    uint32_t                     n,
+    uint32_t                     k,                   // multiple of 128, >= 128
+    uint32_t                     rank,                // must be 128
+    uint32_t                     row_start,           // multiple of 128
+    uint32_t                     row_count,
+    uint32_t                     batch_size,          // == gridDim.z (>= 1)
+    uint64_t                     base_nonce,
+    uint64_t                     job_gen,
+    const uint32_t* __restrict__ cancel_epoch_ptr,    // nullable
+    uint32_t                     expected_epoch,
+    HitRecord*      __restrict__ hit_ring,
+    uint32_t*       __restrict__ hit_count_ptr,
+    uint32_t                     hit_ring_cap
+) {
+    const uint32_t b_idx = blockIdx.z;
+    if (b_idx >= batch_size || rank != 128u || k == 0u || (k & 127u) != 0u || (row_start & 127u) != 0u) {
+        return;
+    }
+
+    // Strict M-major CTA order (`tile_m` fastest): concurrently resident WGs share one 32 KiB U_B tile
+    // in L0/L1/L2/Infinity Cache!
+    const uint32_t bid    = blockIdx.y * gridDim.x + blockIdx.x;
+    const uint32_t tile_n = bid / gridDim.y;
+    const uint32_t tile_m = bid - tile_n * gridDim.y;
+
+    uint32_t valid_rows_end = row_start + row_count;
+    if (search_m < valid_rows_end) {
+        valid_rows_end = search_m;
+    }
+    const uint32_t macro_row_base = row_start + (tile_m << 7);
+    const uint32_t macro_col_base = tile_n << 8;
+    if (macro_row_base >= valid_rows_end || macro_col_base >= n) {
+        return;
+    }
+
+    // Exact `28,672 B` (`28.0 KiB`) + `4 B` `s_cancelled` -> `28.5 KiB <= 32 KiB` -> `2 WGs/CU`!
+    __shared__ alignas(16) union {
+        struct {
+            uint32_t u_a[8][128][4];           // [0x0000..0x4000) 16 KiB
+            uint32_t a_stage[2][2][8][16][4];  // [0x4000..0x6000)  8 KiB
+            uint32_t b_scratch[8][2][16][4];   // [0x6000..0x7000)  4 KiB (wave-private)
+        } st;
+        uint32_t ep_jp[16][256];               // [0x0000..0x4000) 16 KiB (epilogue un-rotation only)
+    } s_mem;
+    __shared__ uint32_t s_cancelled;
+
+    const uint32_t tid     = threadIdx.x; // 0..255
+    const uint32_t wave_id = __builtin_amdgcn_readfirstlane(tid >> 5); // uniform 0..7 in SGPR!
+    const uint32_t lane    = tid & 31u;   // 0..31
+    const uint32_t lane16  = lane & 15u;  // 0..15
+
+    // 1. One-shot coalesced `16 KiB` `U_A` tile load (`4 x global_load_b128` -> `4 x ds_store_b128`).
+    const uint32_t num_m128_total = (search_m + 127u) >> 7;
+    const uint32_t m128           = macro_row_base >> 7;
+    const uint64_t ua_tile_linear = static_cast<uint64_t>(b_idx) * static_cast<uint64_t>(num_m128_total)
+                                  + static_cast<uint64_t>(m128);
+    {
+        const uint4* src_ua = reinterpret_cast<const uint4*>(basis_a_rm + (ua_tile_linear << 14));
+        uint4*       dst_ua = reinterpret_cast<uint4*>(s_mem.st.u_a);
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            dst_ua[(i << 8) + tid] = src_ua[(i << 8) + tid];
+        }
+    }
+    if (tid == 0u) {
+        s_cancelled = 0u;
+    }
+
+    // Clamp `n32` to valid `basis_b_rm` bounds for non-256-multiple `n` safety (epilogue masks OOB).
+    const uint32_t max_n32 = ((n + 31u) >> 5) - 1u;
+    const uint32_t raw_n32 = (macro_col_base >> 5) + wave_id;
+    const uint32_t n32     = (raw_n32 <= max_n32) ? raw_n32 : max_n32;
+
+    // Uniform 64-bit SGPR global (`address_space(1)`) base pointers for `saddr` mode (0 `v_add_co`).
+    prl_global_u8_t* u_b_base     = prl_uniform_global_u8_ptr(basis_b_rm + (static_cast<uint64_t>(n32) << 12));
+    prl_global_u8_t* pairs_b_base = prl_uniform_global_u8_ptr(pairs_b);
+    prl_global_u8_t* pairs_a_base = prl_uniform_global_u8_ptr(
+        pairs_a + static_cast<uint64_t>(b_idx) * static_cast<uint64_t>(k)
+    );
+    const uint32_t s_c3f = prl_sgpr_const_u32(0x3F3F3F3Fu);
+
+    // Precomputed lane byte-offsets (minimal persistent VGPRs -> stays <= 192 VGPRs for 2 WGs/CU!).
+    const uint32_t c4_byte      = (lane & 7u) << 2;  // 0..28 (`c4 * 4` byte offset in 32-B U_B row)
+    const uint32_t g4           = lane >> 3;         // 0..3  (4 K-steps/lane inside K=16 for B)
+    const uint32_t r4           = lane & 3u;         // 0..3  (4 rows/lane for A)
+    const uint32_t k4           = lane >> 2;         // 0..7  (4 K-steps/lane inside K=32 for A)
+    // Pre-encoded LDS base byte offsets (`bits 4..10 == 0` so `| ((rank << 4) & 0x7F0)` is exact!).
+    const uint32_t ua_base_byte = (wave_id << 11) | (r4 << 2);
+
+    auto load_ub_8 = [&](uint2 pq, uint32_t out_ub[8]) __attribute__((always_inline)) {
+        // Direct byte offset `(rank << 5) | c4_byte` -> 2 VALU ops/rank (0 redundant `<< 2`!).
+        uint32_t o0 = ((pq.x << 5) & 0xFE0u) | c4_byte;
+        uint32_t o1 = ((pq.x >> 3) & 0xFE0u) | c4_byte;
+        uint32_t o2 = ((pq.x >> 11) & 0xFE0u) | c4_byte;
+        uint32_t o3 = ((pq.x >> 19) & 0xFE0u) | c4_byte;
+        uint32_t o4 = ((pq.y << 5) & 0xFE0u) | c4_byte;
+        uint32_t o5 = ((pq.y >> 3) & 0xFE0u) | c4_byte;
+        uint32_t o6 = ((pq.y >> 11) & 0xFE0u) | c4_byte;
+        uint32_t o7 = ((pq.y >> 19) & 0xFE0u) | c4_byte;
+        __builtin_amdgcn_sched_barrier(0);
+        out_ub[0] = prl_gload_u32_boff(u_b_base, o0);
+        out_ub[1] = prl_gload_u32_boff(u_b_base, o1);
+        out_ub[2] = prl_gload_u32_boff(u_b_base, o2);
+        out_ub[3] = prl_gload_u32_boff(u_b_base, o3);
+        out_ub[4] = prl_gload_u32_boff(u_b_base, o4);
+        out_ub[5] = prl_gload_u32_boff(u_b_base, o5);
+        out_ub[6] = prl_gload_u32_boff(u_b_base, o6);
+        out_ub[7] = prl_gload_u32_boff(u_b_base, o7);
+        __builtin_amdgcn_sched_barrier(0);
+    };
+
+    auto finish_ub_to_scratch = [&](const uint32_t ub[8]) __attribute__((always_inline)) {
+        // Last-loaded-first (`ub[6..7]` -> `ub[0..1]`): ONE `s_waitcnt vmcnt(0)` instead of 4!
+        uint32_t d3 = prl_swar_diff_plus63(ub[6], ub[7], s_c3f);
+        uint32_t d2 = prl_swar_diff_plus63(ub[4], ub[5], s_c3f);
+        uint32_t d1 = prl_swar_diff_plus63(ub[2], ub[3], s_c3f);
+        uint32_t d0 = prl_swar_diff_plus63(ub[0], ub[1], s_c3f);
+        uint4 t = prl_transpose_4x4_bytes(d0, d1, d2, d3);
+        uint32_t bn_i = (lane >> 2) & 1u;
+        // Direct stores fold into 2 `ds_store_2addr_b32` (0 `v_cndmask_b32` overhead!).
+        s_mem.st.b_scratch[wave_id][bn_i][r4 + 0u][g4]  = t.x;
+        s_mem.st.b_scratch[wave_id][bn_i][r4 + 4u][g4]  = t.y;
+        s_mem.st.b_scratch[wave_id][bn_i][r4 + 8u][g4]  = t.z;
+        s_mem.st.b_scratch[wave_id][bn_i][r4 + 12u][g4] = t.w;
+    };
+
+    auto regen_a_stage = [&](uint32_t dst_st, uint2 pq_a) __attribute__((always_inline)) {
+        // Direct LDS byte offset via `v_and_or_b32` -> 2 VALU ops/rank (0 `v_add_nc_u32`!).
+        uint32_t o0 = prl_and_or_u32(pq_a.x << 4,  0x7F0u, ua_base_byte);
+        uint32_t o1 = prl_and_or_u32(pq_a.x >> 4,  0x7F0u, ua_base_byte);
+        uint32_t o2 = prl_and_or_u32(pq_a.x >> 12, 0x7F0u, ua_base_byte);
+        uint32_t o3 = prl_and_or_u32(pq_a.x >> 20, 0x7F0u, ua_base_byte);
+        uint32_t o4 = prl_and_or_u32(pq_a.y << 4,  0x7F0u, ua_base_byte);
+        uint32_t o5 = prl_and_or_u32(pq_a.y >> 4,  0x7F0u, ua_base_byte);
+        uint32_t o6 = prl_and_or_u32(pq_a.y >> 12, 0x7F0u, ua_base_byte);
+        uint32_t o7 = prl_and_or_u32(pq_a.y >> 20, 0x7F0u, ua_base_byte);
+        __builtin_amdgcn_sched_barrier(0);
+        uint32_t ua0 = prl_lds_load_u32_boff(s_mem.st.u_a, o0);
+        uint32_t ua1 = prl_lds_load_u32_boff(s_mem.st.u_a, o1);
+        uint32_t ua2 = prl_lds_load_u32_boff(s_mem.st.u_a, o2);
+        uint32_t ua3 = prl_lds_load_u32_boff(s_mem.st.u_a, o3);
+        uint32_t ua4 = prl_lds_load_u32_boff(s_mem.st.u_a, o4);
+        uint32_t ua5 = prl_lds_load_u32_boff(s_mem.st.u_a, o5);
+        uint32_t ua6 = prl_lds_load_u32_boff(s_mem.st.u_a, o6);
+        uint32_t ua7 = prl_lds_load_u32_boff(s_mem.st.u_a, o7);
+        __builtin_amdgcn_sched_barrier(0);
+        // Last-loaded-first (`ua6..7` -> `ua0..1`): ONE `s_waitcnt lgkmcnt(0)` instead of 4!
+        uint32_t d3 = prl_swar_diff_plus63(ua6, ua7, s_c3f);
+        uint32_t d2 = prl_swar_diff_plus63(ua4, ua5, s_c3f);
+        uint32_t d1 = prl_swar_diff_plus63(ua2, ua3, s_c3f);
+        uint32_t d0 = prl_swar_diff_plus63(ua0, ua1, s_c3f);
+        uint4 t = prl_transpose_4x4_bytes(d0, d1, d2, d3);
+        uint32_t aks = k4 >> 2;
+        uint32_t ak4 = k4 & 3u;
+        s_mem.st.a_stage[dst_st][aks][wave_id][r4 + 0u][ak4]  = t.x;
+        s_mem.st.a_stage[dst_st][aks][wave_id][r4 + 4u][ak4]  = t.y;
+        s_mem.st.a_stage[dst_st][aks][wave_id][r4 + 8u][ak4]  = t.z;
+        s_mem.st.a_stage[dst_st][aks][wave_id][r4 + 12u][ak4] = t.w;
+    };
+
+    auto load_a_lds = [&](uint32_t st, uint32_t ks, uint32_t m_i) -> int32x4_t {
+        uint4 v = *reinterpret_cast<const uint4*>(&s_mem.st.a_stage[st][ks][m_i][lane16][0]);
+        return int32x4_t{
+            static_cast<int32_t>(v.x), static_cast<int32_t>(v.y),
+            static_cast<int32_t>(v.z), static_cast<int32_t>(v.w)
+        };
+    };
+
+    auto load_b_scratch = [&](uint32_t bn_i) -> int32x4_t {
+        uint4 v = *reinterpret_cast<const uint4*>(&s_mem.st.b_scratch[wave_id][bn_i][lane16][0]);
+        return int32x4_t{
+            static_cast<int32_t>(v.x), static_cast<int32_t>(v.y),
+            static_cast<int32_t>(v.z), static_cast<int32_t>(v.w)
+        };
+    };
+
+    int32x8_t acc[8][2];
+    #pragma unroll
+    for (uint32_t m_i = 0u; m_i < 8u; ++m_i) {
+        acc[m_i][0] = {0, 0, 0, 0, 0, 0, 0, 0};
+        acc[m_i][1] = {0, 0, 0, 0, 0, 0, 0, 0};
+    }
+
+    // 16-VGPR rotating jackpot ring (0 B LDS in hot loop!).
+    uint32_t jp[16];
+    #pragma unroll
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        jp[i] = 0u;
+    }
+
+    // Strict 2-M-tile streaming (`8` A VGPRs peak — `a2, a3` reuse `a0, a1`'s exact 8 VGPRs!):
+    // keeps total VGPRs strictly `<= 184` (`<= 192` -> 2 WGs/CU = 8 waves/SIMD = 50% occ)!
+    auto compute_half4 = [&](uint32_t st, uint32_t ks, uint32_t m_off, int32x4_t b0, int32x4_t b1)
+        __attribute__((always_inline)) {
+        int32x4_t a0 = load_a_lds(st, ks, m_off + 0u);
+        int32x4_t a1 = load_a_lds(st, ks, m_off + 1u);
+        __builtin_amdgcn_sched_barrier(0);
+        acc[m_off + 1u][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b1, true, a1, acc[m_off + 1u][1], false);
+        acc[m_off + 1u][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b0, true, a1, acc[m_off + 1u][0], false);
+        acc[m_off + 0u][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b1, true, a0, acc[m_off + 0u][1], false);
+        acc[m_off + 0u][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b0, true, a0, acc[m_off + 0u][0], false);
+        __builtin_amdgcn_sched_barrier(0);
+        int32x4_t a2 = load_a_lds(st, ks, m_off + 2u);
+        int32x4_t a3 = load_a_lds(st, ks, m_off + 3u);
+        __builtin_amdgcn_sched_barrier(0);
+        acc[m_off + 3u][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b1, true, a3, acc[m_off + 3u][1], false);
+        acc[m_off + 3u][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b0, true, a3, acc[m_off + 3u][0], false);
+        acc[m_off + 2u][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b1, true, a2, acc[m_off + 2u][1], false);
+        acc[m_off + 2u][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b0, true, a2, acc[m_off + 2u][0], false);
+        __builtin_amdgcn_sched_barrier(0);
+    };
+
+    auto fold_and_rotate_jp = [&]() __attribute__((always_inline)) {
+        uint32_t nxt = fold_128_rdna3_4way_with_init(acc, rotl32(jp[0], 13u));
+        #pragma unroll
+        for (uint32_t i = 0u; i < 15u; ++i) {
+            jp[i] = jp[i + 1u];
+        }
+        jp[15] = nxt;
+    };
+
+    // Prologue: finish U_A LDS load, build chunk-0 `a_stage[0]` and `b_scratch`, then load `b_cur`.
+    uint2 pq_b_init = prl_gload_u2(pairs_b_base, g4, 0u);
+    uint2 pq_a_init = prl_gload_u2(pairs_a_base, k4, 0u);
+    prl_gfx11_lds_barrier(); // `s_mem.st.u_a` now 100% visible!
+    {
+        uint32_t ub_init[8];
+        load_ub_8(pq_b_init, ub_init);
+        regen_a_stage(0u, pq_a_init);
+        finish_ub_to_scratch(ub_init);
+    }
+    prl_gfx11_lds_barrier(); // `a_stage[0]` and `b_scratch` both visible!
+    int32x4_t b_cur0 = load_b_scratch(0u);
+    int32x4_t b_cur1 = load_b_scratch(1u);
+
+    const uint32_t num_slices = k >> 7;
+    const uint32_t last_slice = num_slices - 1u;
+    uint32_t slice_idx        = 0u;
+    uint32_t cancelled        = 0u;
+    const bool check_cancel   = (cancel_epoch_ptr != nullptr);
+
+    // Hot loop: slices `0 .. num_slices - 2` (unconditional next-chunk prefetches, ZERO tail branches).
+    for (uint32_t s = 0u; s < last_slice; ++s) {
+        #pragma unroll
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            const uint32_t st  = c & 1u;
+            const uint32_t nst = st ^ 1u;
+
+            // ── ks = 0: prefetch U_B for ks = 1, compute 16 WMMAs with `b_cur0/1` ──
+            uint2 pq_b1 = prl_gload_u2(pairs_b_base, g4, (2u * c + 1u) * 32u);
+            uint32_t ub[8];
+            load_ub_8(pq_b1, ub);
+            compute_half4(st, 0u, 0u, b_cur0, b_cur1); // 8 WMMAs hiding `ub` L0/IC latency
+            finish_ub_to_scratch(ub);                  // `ub` dies! `b_scratch` written
+            compute_half4(st, 0u, 4u, b_cur0, b_cur1); // 8 WMMAs hiding `b_scratch` stores!
+            prl_gfx11_wave_lds_wait();
+            b_cur0 = load_b_scratch(0u);
+            b_cur1 = load_b_scratch(1u);
+
+            // ── ks = 1: prefetch next chunk's U_B, then regen `a_stage[nst]` after `ub` dies! ──
+            uint2 pq_b0_nxt;
+            if (c < 3u) {
+                pq_b0_nxt = prl_gload_u2(pairs_b_base, g4, (2u * c + 2u) * 32u);
+            } else {
+                pairs_b_base = prl_advance_global_u8_ptr(pairs_b_base, 256ull);
+                pq_b0_nxt    = prl_gload_u2(pairs_b_base, g4, 0u);
+            }
+            load_ub_8(pq_b0_nxt, ub);
+            compute_half4(st, 1u, 0u, b_cur0, b_cur1); // 8 WMMAs hiding `ub` L0/IC latency!
+            uint2 pq_a_nxt;
+            if (c < 3u) {
+                pq_a_nxt = prl_gload_u2(pairs_a_base, k4, (c + 1u) * 64u);
+            } else {
+                pairs_a_base = prl_advance_global_u8_ptr(pairs_a_base, 256ull);
+                pq_a_nxt     = prl_gload_u2(pairs_a_base, k4, 0u);
+            }
+            finish_ub_to_scratch(ub);                  // `ub` dies while `pq_a_nxt` is in flight!
+            regen_a_stage(nst, pq_a_nxt);              // `ua` loads -> SWAR -> `a_stage[nst]`
+            compute_half4(st, 1u, 4u, b_cur0, b_cur1); // 8 WMMAs hiding `a_stage[nst]` + `b_scratch`!
+
+            if (c == 3u) {
+                fold_and_rotate_jp();
+                slice_idx = __builtin_amdgcn_readfirstlane(slice_idx + 1u);
+                if (check_cancel && ((s & 7u) == 7u)) {
+                    if (tid == 0u) {
+                        uint32_t cur_epoch = __atomic_load_n(cancel_epoch_ptr, __ATOMIC_RELAXED);
+                        s_cancelled = (cur_epoch != expected_epoch) ? 1u : 0u;
+                    }
+                }
+            }
+            prl_gfx11_lds_barrier();
+            b_cur0 = load_b_scratch(0u);
+            b_cur1 = load_b_scratch(1u);
+        }
+
+        if (check_cancel && ((s & 7u) == 7u)) {
+            if (__builtin_amdgcn_readfirstlane(s_cancelled) != 0u) {
+                cancelled = 1u;
+                s = last_slice; // WG-uniform single-exit termination
+            }
+        }
+    }
+
+    if (cancelled != 0u) {
+        return;
+    }
+
+    // Peeled final slice (`s == num_slices - 1`, zero out-of-bounds pair prefetches).
+    #pragma unroll
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        const uint32_t st  = c & 1u;
+        const uint32_t nst = st ^ 1u;
+
+        uint2 pq_b1 = prl_gload_u2(pairs_b_base, g4, (2u * c + 1u) * 32u);
+        uint32_t ub[8];
+        load_ub_8(pq_b1, ub);
+        compute_half4(st, 0u, 0u, b_cur0, b_cur1);
+        finish_ub_to_scratch(ub);
+        compute_half4(st, 0u, 4u, b_cur0, b_cur1);
+        prl_gfx11_wave_lds_wait();
+        b_cur0 = load_b_scratch(0u);
+        b_cur1 = load_b_scratch(1u);
+
+        if (c < 3u) {
+            uint2 pq_b0_nxt = prl_gload_u2(pairs_b_base, g4, (2u * c + 2u) * 32u);
+            load_ub_8(pq_b0_nxt, ub);
+            compute_half4(st, 1u, 0u, b_cur0, b_cur1);
+            uint2 pq_a_nxt = prl_gload_u2(pairs_a_base, k4, (c + 1u) * 64u);
+            finish_ub_to_scratch(ub);
+            regen_a_stage(nst, pq_a_nxt);
+            compute_half4(st, 1u, 4u, b_cur0, b_cur1);
+            prl_gfx11_lds_barrier();
+            b_cur0 = load_b_scratch(0u);
+            b_cur1 = load_b_scratch(1u);
+        } else {
+            compute_half4(st, 1u, 0u, b_cur0, b_cur1);
+            compute_half4(st, 1u, 4u, b_cur0, b_cur1);
+            fold_and_rotate_jp();
+            slice_idx = __builtin_amdgcn_readfirstlane(slice_idx + 1u);
+        }
+    }
+
+    // Un-rotate 16-VGPR ring if `num_slices % 16 != 0` (skipped for all K multiples of 2048!).
+    const uint32_t rem16 = __builtin_amdgcn_readfirstlane(slice_idx & 15u);
+    if (rem16 != 0u) {
+        prl_gfx11_lds_barrier();
+        #pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            s_mem.ep_jp[(i + rem16) & 15u][tid] = jp[i];
+        }
+        #pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            jp[i] = s_mem.ep_jp[i][tid];
+        }
+    }
+
+    // Epilogue: 256/256 (100%) parallel compact rolled BLAKE3 jackpot check & hit emission.
+    const uint32_t ep_half  = (tid >> 4) & 1u;
+    const uint32_t tile_row = macro_row_base + lane16;
+    const uint32_t tile_col = macro_col_base + (wave_id << 5) + ep_half;
+    if (tile_row + 112u < valid_rows_end && tile_col + 30u < n) {
+        uint32_t seed_a[8];
+        uint32_t bound_le[8];
+        const uint32_t* seed_ptr = a_noise_seeds_words + (static_cast<uint64_t>(b_idx) << 3);
+        #pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            seed_a[i]   = seed_ptr[i];
+            bound_le[i] = bound_le_words[i];
+        }
+        const uint64_t nonce = (nonces != nullptr)
+            ? nonces[b_idx]
+            : (base_nonce + static_cast<uint64_t>(b_idx));
+        prl_jackpot_hash_check_and_emit_compact(
+            seed_a, bound_le, jp, nonce, tile_row, tile_col, job_gen,
+            hit_ring, hit_count_ptr, hit_ring_cap
+        );
+    }
+}
 #endif // PRL_TARGET_GFX11
 
 #else
@@ -2188,6 +2819,413 @@ void prl_gemm_rdna4_wmma_w64_strided_8x16(
         uint64_t nonce = nonces[b_idx];
         jackpot_hash_check_and_emit(
             seed_a, bound_le, jp_msg, nonce, tile_row, tile_col, job_gen,
+            hit_ring, hit_count_ptr, hit_ring_cap
+        );
+    }
+}
+
+// -----------------------------------------------------------------------------
+// RDNA4 (`gfx1200`/`gfx1201`): Wave64 `512`-th `256x256` Basis-Resident Rank-128
+// Strided `8x16` WMMA (`base_fill = +63`, `< 34 MiB` VRAM, 0 GiB dense B, 0 B B-LDS!)
+// -----------------------------------------------------------------------------
+// Wave64, `512` th/WG (`8` Wave64s = `2` M-halves x `4` N-waves), `256x256` macro-tile,
+// `8M x 4N = 32` WMMAs/wave (`128` acc VGPRs), `48.0 KiB` (`<= 64 KiB`) static LDS ->
+// `2 WGs/WGP = 1 WG/CU = 4 Wave64s/SIMD` at `<= 192` VGPRs:
+//   - `u_a[2][2][128][16]`      (`32 KiB`): rank-major unsigned `[0..63]` `U_A` in LDS
+//   - `a_stage[2][2][2][2][64]` (`16 KiB`): double-buffered K=32 4-way cooperative A-stage
+//   - `s_cancelled`             (` 4 B`  ): dedicated WG-uniform cancel broadcast (0 extra barriers!)
+//   - `jp[0..15]`               (`16` VGPRs): rotating 16-VGPR jackpot ring (0 B LDS in hot loop!)
+// `U_B` (`8 KiB`/wave, `16 KiB`/CU -> 100% L0 vector cache + `32 MiB` Infinity Cache resident!)
+// streams via claused `global_load_b32` (`saddr`, 0 `v_add_co`) + single-insn `v_xad_u32` SWAR
+// `+63` diff + `8 x v_perm_b32` 4x4 byte transpose DIRECTLY into `b0..b3` WMMA VGPRs with
+// **ZERO B-LDS (`0 B`)**, **ZERO `ds_bpermute`**, **ZERO VGPR spills**, and GFX12 split
+// barriers (`s_barrier_signal -1` / `s_barrier_wait -1`) overlapped with 32 WMMAs (`512+` cycles)!
+//
+// Exact AMD GFX12 Wave64 `v_wmma_i32_16x16x16_iu8` lane-quarter mapping:
+//   `q = (((lane >> 4) & 1) << 1) | (lane >> 5)` (lanes 16..31 -> q=2, 32..47 -> q=1)
+// Canonical `PeriodicPatternSpec` (verified against `pow_ref.rs` at `base_fill = +63`):
+//   - Rows: `[(16, 8)]`         (`period = 128`, `tile_row = macro_row_base + wm*128 + lane16`)
+//   - Cols: `[(1, 4), (16, 4)]` (`period = 64`,  `tile_col = macro_col_base + wn*64 + 4*q`)
+//
+// Expects `basis_a_rm` + `pairs_a` from `prl_hip_seeds_pack_a_rdna4_rm`, `basis_b_rm` from
+// `prl_hip_gen_basis_b_rdna4_rm`, and `pairs_b` from `prl_hip_gen_pairs`.
+// Launch: grid = (ceil(n / 256), ceil(row_count / 256), batch_size), block = (512, 1, 1).
+extern "C" __global__ __launch_bounds__(512, 1)
+void prl_gemm_rdna4_wmma_w64_basis_strided_8x16(
+    const uint8_t*  __restrict__ basis_a_rm,          // [batch_size][ceil(search_m/256)][32768 B]
+    const uint16_t* __restrict__ pairs_a,             // [batch_size][k] (pos | neg << 8)
+    const uint8_t*  __restrict__ basis_b_rm,          // [ceil(n/64)][8192 B]
+    const uint16_t* __restrict__ pairs_b,             // [k] (pos | neg << 8)
+    const uint32_t* __restrict__ a_noise_seeds_words, // [batch_size][8]
+    const uint32_t* __restrict__ bound_le_words,      // [8]
+    const uint64_t* __restrict__ nonces,              // [batch_size], or nullptr -> base_nonce + blockIdx.z
+    uint32_t                     search_m,
+    uint32_t                     n,
+    uint32_t                     k,                   // multiple of 128, >= 128
+    uint32_t                     rank,                // must be 128
+    uint32_t                     row_start,           // multiple of 256
+    uint32_t                     row_count,
+    uint32_t                     batch_size,          // == gridDim.z (>= 1)
+    uint64_t                     base_nonce,
+    uint64_t                     job_gen,
+    const uint32_t* __restrict__ cancel_epoch_ptr,    // nullable
+    uint32_t                     expected_epoch,
+    HitRecord*      __restrict__ hit_ring,
+    uint32_t*       __restrict__ hit_count_ptr,
+    uint32_t                     hit_ring_cap
+) {
+    const uint32_t b_idx = blockIdx.z;
+    if (b_idx >= batch_size || rank != 128u || k == 0u || (k & 127u) != 0u || (row_start & 255u) != 0u) {
+        return;
+    }
+
+    // Strict M-major CTA order (`tile_m` fastest): concurrently resident WGs share one 32 KiB U_B tile.
+    const uint32_t bid    = blockIdx.y * gridDim.x + blockIdx.x;
+    const uint32_t tile_n = bid / gridDim.y;
+    const uint32_t tile_m = bid - tile_n * gridDim.y;
+
+    uint32_t valid_rows_end = row_start + row_count;
+    if (search_m < valid_rows_end) {
+        valid_rows_end = search_m;
+    }
+    const uint32_t macro_row_base = row_start + (tile_m << 8);
+    const uint32_t macro_col_base = tile_n << 8;
+    if (macro_row_base >= valid_rows_end || macro_col_base >= n) {
+        return;
+    }
+
+    // Exact `49,152 B` (`48.0 KiB`) + `4 B` `s_cancelled` <= `64 KiB` -> `2 WGs/WGP = 1 WG/CU`!
+    __shared__ alignas(16) union {
+        struct {
+            uint32_t u_a[2][2][128][16];      // [0x0000..0x8000) 32 KiB (`wm`, `mq`, `rank`, `lane16`)
+            uint4    a_stage[2][2][2][2][64]; // [0x8000..0xC000) 16 KiB (`st`, `wm`, `ks`, `mq`, `lane`)
+        } st;
+        uint32_t ep_jp[16][512];              // [0x0000..0x8000) 32 KiB (epilogue un-rotation only)
+    } s_mem;
+    __shared__ uint32_t s_cancelled;
+
+    const uint32_t tid     = threadIdx.x; // 0..511
+    const uint32_t wave_id = __builtin_amdgcn_readfirstlane(tid >> 6); // uniform 0..7 in SGPR!
+    const uint32_t wm      = wave_id >> 2;                             // uniform 0..1 in SGPR!
+    const uint32_t wn      = wave_id & 3u;                             // uniform 0..3 in SGPR!
+    const uint32_t prod_ks = wn >> 1;                                  // uniform 0..1 in SGPR!
+    const uint32_t prod_mq = wn & 1u;                                  // uniform 0..1 in SGPR!
+
+    const uint32_t lane    = tid & 63u;   // 0..63
+    const uint32_t lane16  = lane & 15u;  // 0..15
+    // Exact GFX12 Wave64 lane-quarter bit order: lanes 16..31 -> q=2, 32..47 -> q=1!
+    const uint32_t q       = (((lane >> 4) & 1u) << 1) | (lane >> 5);
+
+    // 1. One-shot coalesced `32 KiB` `U_A` tile load (`4 x global_load_b128` -> `4 x ds_store_b128`).
+    const uint32_t num_m256_total = (search_m + 255u) >> 8;
+    const uint32_t m256           = macro_row_base >> 8;
+    const uint64_t ua_tile_linear = static_cast<uint64_t>(b_idx) * static_cast<uint64_t>(num_m256_total)
+                                  + static_cast<uint64_t>(m256);
+    {
+        const uint4* src_ua = reinterpret_cast<const uint4*>(basis_a_rm + (ua_tile_linear << 15));
+        uint4*       dst_ua = reinterpret_cast<uint4*>(s_mem.st.u_a);
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            dst_ua[(i << 9) + tid] = src_ua[(i << 9) + tid];
+        }
+    }
+    if (tid == 0u) {
+        s_cancelled = 0u;
+    }
+
+    // Clamp `n64` to valid `basis_b_rm` bounds for non-256-multiple `n` safety (epilogue masks OOB).
+    const uint32_t max_n64 = ((n + 63u) >> 6) - 1u;
+    const uint32_t raw_n64 = (macro_col_base >> 6) + wn;
+    const uint32_t n64     = (raw_n64 <= max_n64) ? raw_n64 : max_n64;
+
+    // Uniform 64-bit SGPR global (`address_space(1)`) base pointers for `saddr` mode (0 `v_add_co`).
+    prl_global_u8_t* u_b_base     = prl_uniform_global_u8_ptr(basis_b_rm + (static_cast<uint64_t>(n64) << 13));
+    prl_global_u8_t* pairs_b_base = prl_uniform_global_u8_ptr(pairs_b);
+    prl_global_u8_t* pairs_a_base = prl_uniform_global_u8_ptr(
+        pairs_a + static_cast<uint64_t>(b_idx) * static_cast<uint64_t>(k) + (prod_ks << 4)
+    );
+    const uint32_t s_c3f = prl_sgpr_const_u32(0x3F3F3F3Fu);
+    // Direct byte offsets (`bits 6..12 == 0` so `| ((rank << 6) & 0x1FC0)` is exact!).
+    const uint32_t lane16_byte  = lane16 << 2;
+    const uint32_t ua_base_byte = (((wm << 1) | prod_mq) << 13) | lane16_byte;
+
+    auto load_ub_8 = [&](uint2 pq, uint32_t out_ub[8]) __attribute__((always_inline)) {
+        // Direct byte offset `(rank << 6) | lane16_byte` -> 2 VALU ops/rank (0 redundant `<< 2`!).
+        uint32_t o0 = ((pq.x << 6) & 0x1FC0u) | lane16_byte;
+        uint32_t o1 = ((pq.x >> 2) & 0x1FC0u) | lane16_byte;
+        uint32_t o2 = ((pq.x >> 10) & 0x1FC0u) | lane16_byte;
+        uint32_t o3 = ((pq.x >> 18) & 0x1FC0u) | lane16_byte;
+        uint32_t o4 = ((pq.y << 6) & 0x1FC0u) | lane16_byte;
+        uint32_t o5 = ((pq.y >> 2) & 0x1FC0u) | lane16_byte;
+        uint32_t o6 = ((pq.y >> 10) & 0x1FC0u) | lane16_byte;
+        uint32_t o7 = ((pq.y >> 18) & 0x1FC0u) | lane16_byte;
+        __builtin_amdgcn_sched_barrier(0);
+        out_ub[0] = prl_gload_u32_boff(u_b_base, o0);
+        out_ub[1] = prl_gload_u32_boff(u_b_base, o1);
+        out_ub[2] = prl_gload_u32_boff(u_b_base, o2);
+        out_ub[3] = prl_gload_u32_boff(u_b_base, o3);
+        out_ub[4] = prl_gload_u32_boff(u_b_base, o4);
+        out_ub[5] = prl_gload_u32_boff(u_b_base, o5);
+        out_ub[6] = prl_gload_u32_boff(u_b_base, o6);
+        out_ub[7] = prl_gload_u32_boff(u_b_base, o7);
+        __builtin_amdgcn_sched_barrier(0);
+    };
+
+    auto finish_ub_to_reg = [&](const uint32_t ub[8]) __attribute__((always_inline)) -> uint4 {
+        // Last-loaded-first (`ub[6..7]` -> `ub[0..1]`): ONE `s_wait_loadcnt 0` instead of 4!
+        uint32_t d3 = prl_swar_diff_plus63(ub[6], ub[7], s_c3f);
+        uint32_t d2 = prl_swar_diff_plus63(ub[4], ub[5], s_c3f);
+        uint32_t d1 = prl_swar_diff_plus63(ub[2], ub[3], s_c3f);
+        uint32_t d0 = prl_swar_diff_plus63(ub[0], ub[1], s_c3f);
+        return prl_transpose_4x4_bytes(d0, d1, d2, d3);
+    };
+
+    auto regen_a_stage = [&](uint32_t dst_st, uint2 pq_a) __attribute__((always_inline)) {
+        // Direct LDS byte offset via `v_and_or_b32` -> 2 VALU ops/rank (0 `v_add_nc_u32`!).
+        uint32_t o0 = prl_and_or_u32(pq_a.x << 6,  0x1FC0u, ua_base_byte);
+        uint32_t o1 = prl_and_or_u32(pq_a.x >> 2,  0x1FC0u, ua_base_byte);
+        uint32_t o2 = prl_and_or_u32(pq_a.x >> 10, 0x1FC0u, ua_base_byte);
+        uint32_t o3 = prl_and_or_u32(pq_a.x >> 18, 0x1FC0u, ua_base_byte);
+        uint32_t o4 = prl_and_or_u32(pq_a.y << 6,  0x1FC0u, ua_base_byte);
+        uint32_t o5 = prl_and_or_u32(pq_a.y >> 2,  0x1FC0u, ua_base_byte);
+        uint32_t o6 = prl_and_or_u32(pq_a.y >> 10, 0x1FC0u, ua_base_byte);
+        uint32_t o7 = prl_and_or_u32(pq_a.y >> 18, 0x1FC0u, ua_base_byte);
+        __builtin_amdgcn_sched_barrier(0);
+        uint32_t ua0 = prl_lds_load_u32_boff(s_mem.st.u_a, o0);
+        uint32_t ua1 = prl_lds_load_u32_boff(s_mem.st.u_a, o1);
+        uint32_t ua2 = prl_lds_load_u32_boff(s_mem.st.u_a, o2);
+        uint32_t ua3 = prl_lds_load_u32_boff(s_mem.st.u_a, o3);
+        uint32_t ua4 = prl_lds_load_u32_boff(s_mem.st.u_a, o4);
+        uint32_t ua5 = prl_lds_load_u32_boff(s_mem.st.u_a, o5);
+        uint32_t ua6 = prl_lds_load_u32_boff(s_mem.st.u_a, o6);
+        uint32_t ua7 = prl_lds_load_u32_boff(s_mem.st.u_a, o7);
+        __builtin_amdgcn_sched_barrier(0);
+        // Last-loaded-first (`ua6..7` -> `ua0..1`): ONE `s_wait_dscnt 0` instead of 4!
+        uint32_t d3 = prl_swar_diff_plus63(ua6, ua7, s_c3f);
+        uint32_t d2 = prl_swar_diff_plus63(ua4, ua5, s_c3f);
+        uint32_t d1 = prl_swar_diff_plus63(ua2, ua3, s_c3f);
+        uint32_t d0 = prl_swar_diff_plus63(ua0, ua1, s_c3f);
+        s_mem.st.a_stage[dst_st][wm][prod_ks][prod_mq][lane] = prl_transpose_4x4_bytes(d0, d1, d2, d3);
+    };
+
+    int32x4_t acc[8][4];
+    #pragma unroll
+    for (uint32_t m_i = 0u; m_i < 8u; ++m_i) {
+        acc[m_i][0] = {0, 0, 0, 0};
+        acc[m_i][1] = {0, 0, 0, 0};
+        acc[m_i][2] = {0, 0, 0, 0};
+        acc[m_i][3] = {0, 0, 0, 0};
+    }
+
+    // 16-VGPR rotating jackpot ring (0 B LDS in hot loop!).
+    uint32_t jp[16];
+    #pragma unroll
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        jp[i] = 0u;
+    }
+
+    auto wmma_4m = [&](uint32_t m_off, uint4 a4, uint4 b4) __attribute__((always_inline)) {
+        int32_t av[4] = {
+            static_cast<int32_t>(a4.x), static_cast<int32_t>(a4.y),
+            static_cast<int32_t>(a4.z), static_cast<int32_t>(a4.w)
+        };
+        int32_t bv[4] = {
+            static_cast<int32_t>(b4.x), static_cast<int32_t>(b4.y),
+            static_cast<int32_t>(b4.z), static_cast<int32_t>(b4.w)
+        };
+        __builtin_amdgcn_sched_barrier(0);
+        #pragma unroll
+        for (int m_i = 3; m_i >= 0; --m_i) {
+            #pragma unroll
+            for (int n_i = 3; n_i >= 0; --n_i) {
+                acc[m_off + static_cast<uint32_t>(m_i)][n_i] =
+                    __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
+                        true, bv[n_i], true, av[m_i],
+                        acc[m_off + static_cast<uint32_t>(m_i)][n_i], false
+                    );
+            }
+        }
+        __builtin_amdgcn_sched_barrier(0);
+    };
+
+    auto fold_and_rotate_jp = [&]() __attribute__((always_inline)) {
+        uint32_t nxt = fold_128_rdna4_4way_with_init(acc, rotl32(jp[0], 13u));
+        #pragma unroll
+        for (uint32_t i = 0u; i < 15u; ++i) {
+            jp[i] = jp[i + 1u];
+        }
+        jp[15] = nxt;
+    };
+
+    // Prologue: publish `U_A` in LDS, then build chunk-0 `a_stage[0]` and `b_cur` in registers.
+    uint2 pq_b_init = prl_gload_u2(pairs_b_base, q, 0u);
+    uint2 pq_a_init = prl_gload_u2(pairs_a_base, q, 0u);
+    prl_gfx12_split_barrier_signal();
+    uint32_t ub_init[8];
+    load_ub_8(pq_b_init, ub_init);
+    prl_gfx12_split_barrier_wait(); // `s_mem.st.u_a` now 100% visible!
+
+    regen_a_stage(0u, pq_a_init);
+    prl_gfx12_split_barrier_signal();
+    uint4 b_cur = finish_ub_to_reg(ub_init);
+    prl_gfx12_split_barrier_wait(); // `s_mem.st.a_stage[0]` now 100% visible!
+
+    const uint32_t num_slices = k >> 7;
+    const uint32_t last_slice = num_slices - 1u;
+    uint32_t slice_idx        = 0u;
+    uint32_t cancelled        = 0u;
+    const bool check_cancel   = (cancel_epoch_ptr != nullptr);
+
+    // Hot loop: slices `0 .. num_slices - 2` (unconditional next-chunk prefetches, ZERO tail branches).
+    for (uint32_t s = 0u; s < last_slice; ++s) {
+        #pragma unroll
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            const uint32_t st  = c & 1u;
+            const uint32_t nst = st ^ 1u;
+
+            // ── ks = 0: load A[st][0], prefetch U_B for ks = 1, regen A[nst], run 32 WMMAs ──
+            uint4 a0_lo = s_mem.st.a_stage[st][wm][0][0][lane];
+            uint4 a0_hi = s_mem.st.a_stage[st][wm][0][1][lane];
+
+            uint2 pq_b1 = prl_gload_u2(pairs_b_base, q, (2u * c + 1u) * 32u);
+            uint32_t ub[8];
+            load_ub_8(pq_b1, ub);
+
+            uint2 pq_a_nxt;
+            if (c < 3u) {
+                pq_a_nxt = prl_gload_u2(pairs_a_base, q, (c + 1u) * 64u);
+            } else {
+                pairs_a_base = prl_advance_global_u8_ptr(pairs_a_base, 256ull);
+                pq_a_nxt     = prl_gload_u2(pairs_a_base, q, 0u);
+            }
+
+            wmma_4m(0u, a0_lo, b_cur);                 // 16 WMMAs (`256` cycles hiding `ub` + `pq_a_nxt`!)
+            uint4 b_nxt = finish_ub_to_reg(ub);        // `ub` (8 VGPRs) -> `b_nxt` (4 VGPRs)!
+            regen_a_stage(nst, pq_a_nxt);              // writes `a_stage[nst]` (`ua` dies!)
+            uint2 pq_b0_nxt;
+            if (c < 3u) {
+                pq_b0_nxt = prl_gload_u2(pairs_b_base, q, (2u * c + 2u) * 32u);
+            } else {
+                pairs_b_base = prl_advance_global_u8_ptr(pairs_b_base, 256ull);
+                pq_b0_nxt    = prl_gload_u2(pairs_b_base, q, 0u);
+            }
+            wmma_4m(4u, a0_hi, b_cur);                 // 16 WMMAs hiding `pq_b0_nxt` (`b_cur` dies!)
+
+            // ── ks = 1: load A[st][1], signal split barrier (ALL A[st] reads & A[nst] writes done!),
+            //            prefetch next chunk's U_B, run 32 WMMAs + fold hiding split barrier! ──
+            uint4 a1_lo = s_mem.st.a_stage[st][wm][1][0][lane];
+            uint4 a1_hi = s_mem.st.a_stage[st][wm][1][1][lane];
+
+            if (c == 3u && check_cancel && ((s & 7u) == 7u)) {
+                if (tid == 0u) {
+                    uint32_t cur_epoch = __atomic_load_n(cancel_epoch_ptr, __ATOMIC_RELAXED);
+                    s_cancelled = (cur_epoch != expected_epoch) ? 1u : 0u;
+                }
+            }
+            prl_gfx12_split_barrier_signal();
+
+            load_ub_8(pq_b0_nxt, ub);                  // `pq_b0_nxt` ALREADY arrived (0 wait!)
+
+            wmma_4m(0u, a1_lo, b_nxt);                 // 16 WMMAs (`256` cycles hiding `ub` + barrier!)
+            wmma_4m(4u, a1_hi, b_nxt);                 // 16 WMMAs (`256` cycles hiding `ub` + barrier!)
+            b_cur = finish_ub_to_reg(ub);              // `ub` dies -> `b_cur` ready for next chunk!
+
+            if (c == 3u) {
+                fold_and_rotate_jp();                  // 64 `v_xor3` overlapped with split barrier!
+                slice_idx = __builtin_amdgcn_readfirstlane(slice_idx + 1u);
+            }
+
+            prl_gfx12_split_barrier_wait();
+        }
+
+        if (check_cancel && ((s & 7u) == 7u)) {
+            if (__builtin_amdgcn_readfirstlane(s_cancelled) != 0u) {
+                cancelled = 1u;
+                s = last_slice; // WG-uniform single-exit termination
+            }
+        }
+    }
+
+    if (cancelled != 0u) {
+        return;
+    }
+
+    // Peeled final slice (`s == num_slices - 1`, zero out-of-bounds pair prefetches).
+    #pragma unroll
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        const uint32_t st  = c & 1u;
+        const uint32_t nst = st ^ 1u;
+
+        uint4 a0_lo = s_mem.st.a_stage[st][wm][0][0][lane];
+        uint4 a0_hi = s_mem.st.a_stage[st][wm][0][1][lane];
+
+        uint2 pq_b1 = prl_gload_u2(pairs_b_base, q, (2u * c + 1u) * 32u);
+        uint32_t ub[8];
+        load_ub_8(pq_b1, ub);
+
+        uint2 pq_a_nxt = {0u, 0u};
+        if (c < 3u) {
+            pq_a_nxt = prl_gload_u2(pairs_a_base, q, (c + 1u) * 64u);
+        }
+
+        wmma_4m(0u, a0_lo, b_cur);
+        uint4 b_nxt = finish_ub_to_reg(ub);
+        if (c < 3u) {
+            regen_a_stage(nst, pq_a_nxt);
+        }
+        wmma_4m(4u, a0_hi, b_cur);
+
+        uint4 a1_lo = s_mem.st.a_stage[st][wm][1][0][lane];
+        uint4 a1_hi = s_mem.st.a_stage[st][wm][1][1][lane];
+
+        if (c < 3u) {
+            prl_gfx12_split_barrier_signal();
+            uint2 pq_b0_nxt = prl_gload_u2(pairs_b_base, q, (2u * c + 2u) * 32u);
+            load_ub_8(pq_b0_nxt, ub);
+            wmma_4m(0u, a1_lo, b_nxt);
+            wmma_4m(4u, a1_hi, b_nxt);
+            b_cur = finish_ub_to_reg(ub);
+            prl_gfx12_split_barrier_wait();
+        } else {
+            wmma_4m(0u, a1_lo, b_nxt);
+            wmma_4m(4u, a1_hi, b_nxt);
+            fold_and_rotate_jp();
+            slice_idx = __builtin_amdgcn_readfirstlane(slice_idx + 1u);
+        }
+    }
+
+    // Un-rotate 16-VGPR ring if `num_slices % 16 != 0` (skipped for all K multiples of 2048!).
+    const uint32_t rem16 = __builtin_amdgcn_readfirstlane(slice_idx & 15u);
+    if (rem16 != 0u) {
+        prl_gfx12_split_barrier_signal();
+        prl_gfx12_split_barrier_wait();
+        #pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            s_mem.ep_jp[(i + rem16) & 15u][tid] = jp[i];
+        }
+        #pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            jp[i] = s_mem.ep_jp[i][tid];
+        }
+    }
+
+    // Epilogue: 512/512 (100%) parallel compact rolled BLAKE3 jackpot check & hit emission.
+    const uint32_t tile_row = macro_row_base + (wm << 7) + lane16;
+    const uint32_t tile_col = macro_col_base + (wn << 6) + (q << 2);
+    if (tile_row + 112u < valid_rows_end && tile_col + 51u < n) {
+        uint32_t seed_a[8];
+        uint32_t bound_le[8];
+        const uint32_t* seed_ptr = a_noise_seeds_words + (static_cast<uint64_t>(b_idx) << 3);
+        #pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            seed_a[i]   = seed_ptr[i];
+            bound_le[i] = bound_le_words[i];
+        }
+        const uint64_t nonce = (nonces != nullptr)
+            ? nonces[b_idx]
+            : (base_nonce + static_cast<uint64_t>(b_idx));
+        prl_jackpot_hash_check_and_emit_compact(
+            seed_a, bound_le, jp, nonce, tile_row, tile_col, job_gen,
             hit_ring, hit_count_ptr, hit_ring_cap
         );
     }
