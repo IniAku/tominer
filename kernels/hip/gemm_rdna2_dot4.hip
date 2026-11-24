@@ -1060,6 +1060,25 @@ static __device__ __forceinline__ void lds_workgroup_barrier_pin(
     );
 }
 
+static __device__ __forceinline__ void s_load_u64_pair_claused(
+    const void* base_b,
+    const void* base_a,
+    uint32_t    s_byte_off,
+    uint64_t&   out_b,
+    uint64_t&   out_a
+) {
+    // Issue both `pairs_b` and `pairs_a` SMEM loads together in one `s_clause 0x1` so neither
+    // load is sunk past the final 64 `v_dot4c_i32_i8` into a cold stall before `s_barrier`.
+    asm volatile(
+        "s_clause 0x1\n\t"
+        "s_load_dwordx2 %0, %2, %4\n\t"
+        "s_load_dwordx2 %1, %3, %4"
+        : "=&s"(out_b), "=&s"(out_a)
+        : "s"(base_b), "s"(base_a), "s"(s_byte_off)
+        : "memory"
+    );
+}
+
 static __device__ __forceinline__ uint64_t s_load_u64_sgpr(
     const void* s_base,
     uint32_t    s_byte_off
@@ -1197,33 +1216,40 @@ static __device__ __forceinline__ void mma_8x8_block(
     }
 }
 
+static __device__ __forceinline__ uint32_t v_xor3_raw(uint32_t a, uint32_t b, uint32_t c) {
+    uint32_t r;
+    asm("v_xor3_b32 %0, %1, %2, %3" : "=v"(r) : "v"(a), "v"(b), "v"(c));
+    return r;
+}
+
 static __device__ __forceinline__ uint32_t fold_acc_8x16(const int32_t acc[8][16]) {
-    // XOR of all 128 accumulators: 4 independent `v_xor3_b32` chains (no RAW stalls).
+    // XOR of all 128 accumulators: 4 strictly independent `v_xor3_b32` chains (prevents LLVM
+    // reassociation into a single 63-deep RAW-dependent serial chain).
     uint32_t x0 = static_cast<uint32_t>(acc[0][0]);
     uint32_t x1 = static_cast<uint32_t>(acc[2][0]);
     uint32_t x2 = static_cast<uint32_t>(acc[4][0]);
     uint32_t x3 = static_cast<uint32_t>(acc[6][0]);
     #pragma unroll
     for (uint32_t c = 1u; c < 15u; c += 2u) {
-        x0 = xor3_u32(x0, static_cast<uint32_t>(acc[0][c]), static_cast<uint32_t>(acc[0][c + 1u]));
-        x1 = xor3_u32(x1, static_cast<uint32_t>(acc[2][c]), static_cast<uint32_t>(acc[2][c + 1u]));
-        x2 = xor3_u32(x2, static_cast<uint32_t>(acc[4][c]), static_cast<uint32_t>(acc[4][c + 1u]));
-        x3 = xor3_u32(x3, static_cast<uint32_t>(acc[6][c]), static_cast<uint32_t>(acc[6][c + 1u]));
+        x0 = v_xor3_raw(x0, static_cast<uint32_t>(acc[0][c]), static_cast<uint32_t>(acc[0][c + 1u]));
+        x1 = v_xor3_raw(x1, static_cast<uint32_t>(acc[2][c]), static_cast<uint32_t>(acc[2][c + 1u]));
+        x2 = v_xor3_raw(x2, static_cast<uint32_t>(acc[4][c]), static_cast<uint32_t>(acc[4][c + 1u]));
+        x3 = v_xor3_raw(x3, static_cast<uint32_t>(acc[6][c]), static_cast<uint32_t>(acc[6][c + 1u]));
     }
-    x0 = xor3_u32(x0, static_cast<uint32_t>(acc[0][15]), static_cast<uint32_t>(acc[1][0]));
-    x1 = xor3_u32(x1, static_cast<uint32_t>(acc[2][15]), static_cast<uint32_t>(acc[3][0]));
-    x2 = xor3_u32(x2, static_cast<uint32_t>(acc[4][15]), static_cast<uint32_t>(acc[5][0]));
-    x3 = xor3_u32(x3, static_cast<uint32_t>(acc[6][15]), static_cast<uint32_t>(acc[7][0]));
+    x0 = v_xor3_raw(x0, static_cast<uint32_t>(acc[0][15]), static_cast<uint32_t>(acc[1][0]));
+    x1 = v_xor3_raw(x1, static_cast<uint32_t>(acc[2][15]), static_cast<uint32_t>(acc[3][0]));
+    x2 = v_xor3_raw(x2, static_cast<uint32_t>(acc[4][15]), static_cast<uint32_t>(acc[5][0]));
+    x3 = v_xor3_raw(x3, static_cast<uint32_t>(acc[6][15]), static_cast<uint32_t>(acc[7][0]));
     #pragma unroll
     for (uint32_t c = 1u; c < 15u; c += 2u) {
-        x0 = xor3_u32(x0, static_cast<uint32_t>(acc[1][c]), static_cast<uint32_t>(acc[1][c + 1u]));
-        x1 = xor3_u32(x1, static_cast<uint32_t>(acc[3][c]), static_cast<uint32_t>(acc[3][c + 1u]));
-        x2 = xor3_u32(x2, static_cast<uint32_t>(acc[5][c]), static_cast<uint32_t>(acc[5][c + 1u]));
-        x3 = xor3_u32(x3, static_cast<uint32_t>(acc[7][c]), static_cast<uint32_t>(acc[7][c + 1u]));
+        x0 = v_xor3_raw(x0, static_cast<uint32_t>(acc[1][c]), static_cast<uint32_t>(acc[1][c + 1u]));
+        x1 = v_xor3_raw(x1, static_cast<uint32_t>(acc[3][c]), static_cast<uint32_t>(acc[3][c + 1u]));
+        x2 = v_xor3_raw(x2, static_cast<uint32_t>(acc[5][c]), static_cast<uint32_t>(acc[5][c + 1u]));
+        x3 = v_xor3_raw(x3, static_cast<uint32_t>(acc[7][c]), static_cast<uint32_t>(acc[7][c + 1u]));
     }
-    x0 = xor3_u32(x0, static_cast<uint32_t>(acc[1][15]), x1);
-    x2 = xor3_u32(x2, static_cast<uint32_t>(acc[5][15]), x3);
-    x0 = xor3_u32(x0, static_cast<uint32_t>(acc[3][15]), static_cast<uint32_t>(acc[7][15]));
+    x0 = v_xor3_raw(x0, static_cast<uint32_t>(acc[1][15]), x1);
+    x2 = v_xor3_raw(x2, static_cast<uint32_t>(acc[5][15]), x3);
+    x0 = v_xor3_raw(x0, static_cast<uint32_t>(acc[3][15]), static_cast<uint32_t>(acc[7][15]));
     return x0 ^ x2;
 }
 
@@ -1518,23 +1544,26 @@ void prl_gemm_rdna2_dot4_basis_strided_8x16(
                 a_hi[nxt_ab] = s_lds.a_stage[cur_st][nkw][ty + 16u];
             }
             if (kw == 1u) {
-                // Next-chunk U_A gather (8 x ds_read_b32, 4 rows each).
+                // Split next-chunk U_A gather 4 + 4 across kw=1..2 so lgkmcnt stays <= 10.
                 ua_p0 = s_lds.u_a[pax & 0x7Fu][lane];
                 ua_q0 = s_lds.u_a[(pax >> 8) & 0x7Fu][lane];
                 ua_p1 = s_lds.u_a[(pax >> 16) & 0x7Fu][lane];
                 ua_q1 = s_lds.u_a[(pax >> 24) & 0x7Fu][lane];
+            }
+            if (kw == 2u) {
                 ua_p2 = s_lds.u_a[pay & 0x7Fu][lane];
                 ua_q2 = s_lds.u_a[(pay >> 8) & 0x7Fu][lane];
                 ua_p3 = s_lds.u_a[(pay >> 16) & 0x7Fu][lane];
                 ua_q3 = s_lds.u_a[(pay >> 24) & 0x7Fu][lane];
             }
-            if (kw == 2u) {
+            if (kw == 3u) {
                 s_lds.a_stage[nxt_st][wave_id][lane] = transpose_4x4_bytes_vperm(
                     swar_diff_plus63(ua_p0, ua_q0, s_c3f), swar_diff_plus63(ua_p1, ua_q1, s_c3f),
                     swar_diff_plus63(ua_p2, ua_q2, s_c3f), swar_diff_plus63(ua_p3, ua_q3, s_c3f)
                 );
             }
-            if (kw == 4u) {
+            if (kw == 5u) {
+                // Wait for claused U_B loads ~640+ dot4/SIMD after kw=0 issue.
                 wait_vmcnt0_u2x8(ub_p0, ub_q0, ub_p1, ub_q1, ub_p2, ub_q2, ub_p3, ub_q3);
                 s_lds.b_stage[nxt_st][wave_id][lane] = transpose_4x4_bytes_vperm(
                     swar_diff_plus63(ub_p0.x, ub_q0.x, s_c3f), swar_diff_plus63(ub_p1.x, ub_q1.x, s_c3f),
@@ -1548,13 +1577,12 @@ void prl_gemm_rdna2_dot4_basis_strided_8x16(
                 );
             }
             if (kw == 7u) {
-                // Prefetch pairs for `chunk_id + 2` after all `kw = 7` LDS reads were issued at
-                // `kw = 6`, hiding SMEM latency behind the final 64 `v_dot4c` without blocking LDS.
+                // Prefetch pairs for `chunk_id + 2` in one `s_clause 0x1` after all `kw = 7` LDS
+                // reads were issued at `kw = 6`, hiding SMEM latency behind the final 64 `v_dot4c`.
                 uint32_t c2;
                 asm("s_min_u32 %0, %1, %2" : "=s"(c2) : "s"(chunk_id + 2u), "s"(last_chunk));
                 const uint32_t off2 = __builtin_amdgcn_readfirstlane((c2 << 6) + wave_off8);
-                pb_cur = s_load_u64_sgpr(pairs_b_base, off2);
-                pa_cur = s_load_u64_sgpr(pairs_a_base, off2);
+                s_load_u64_pair_claused(pairs_b_base, pairs_a_base, off2, pb_cur, pa_cur);
             }
 
             mma_8x8_block(acc, 8u, a_lo[cur_ab], a_hi[cur_ab], b2, b3);
@@ -1581,11 +1609,12 @@ void prl_gemm_rdna2_dot4_basis_strided_8x16(
         run_chunk_k32(1u, 0u, chunk + 1u);
 
         // Every K=128 slice: fold all 128 cumulative accumulators into this thread's jp column.
-        // Issue `prev` load before `fold_acc_8x16` and pin `folded` so LDS hides behind 64 `v_xor3`.
+        // Issue `prev` load before `fold_acc_8x16` and pin both `folded` and `prev` so `ds_read_b32`
+        // hides behind all 64 parallel `v_xor3_b32` instead of hoisting `lgkmcnt(0)` mid-fold.
         if (((chunk + 2u) & 3u) == 0u) {
-            const uint32_t prev = s_lds.jp[slice_idx_mod16][tid];
-            uint32_t folded     = fold_acc_8x16(acc);
-            asm volatile("" : "+v"(folded));
+            uint32_t prev   = s_lds.jp[slice_idx_mod16][tid];
+            uint32_t folded = fold_acc_8x16(acc);
+            asm volatile("" : "+v"(folded), "+v"(prev));
             s_lds.jp[slice_idx_mod16][tid] = rotl32(prev, 13u) ^ folded;
             slice_idx_mod16 = (slice_idx_mod16 + 1u) & 15u;
 

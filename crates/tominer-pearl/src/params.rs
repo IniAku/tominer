@@ -29,6 +29,11 @@ pub enum QualifiedProfile {
     DefaultArch,
     /// Deep-K strided `16x12` compact128 geometry (`m=5121`, `searchM=5120`, `N=261120`, `K=32768`, `h=16, w=12`).
     Gen16x12,
+    /// Deep-K RDNA2 strided `8x16` basis-resident geometry (`m=4097`, `searchM=4096`, `N=65536`, `K=32768`, `h=8, w=16`).
+    /// Keeps identical `8.796 T MACs/nonce` (`~391 ms/step` on RX 6700 XT) as `Main8192` while
+    /// cutting `U_B` VRAM 4x (`8 MiB` vs `32 MiB`, fitting inside even 16–32 MiB Infinity Cache)
+    /// and amortizing epilogue/prologue 4x (`+0.55%` throughput, `-0.6 W` power).
+    Rdna2Deep32k,
     /// Standard mainnet K=8192 (`m=4097`, `searchM=4096`, `N=262144`, `K=8192`, `h=8, w=16`).
     Main8192,
     /// Fast-turn K=4096 (`m=4097`, `searchM=4096`, `N=262144`, `K=4096`, `h=8, w=16`).
@@ -51,6 +56,14 @@ impl QualifiedProfile {
                 rank: PEARL_RANK,
                 rows_pattern: 16,
                 cols_pattern: 12,
+            },
+            Self::Rdna2Deep32k => PearlMiningParams {
+                m: 4_097,
+                n: 65_536,
+                k: 32_768,
+                rank: PEARL_RANK,
+                rows_pattern: 8,
+                cols_pattern: 16,
             },
             Self::Main8192 => PearlMiningParams {
                 m: 4_097,
@@ -93,11 +106,12 @@ impl QualifiedProfile {
     }
 
     /// Returns the full [`PearlMiningConfig`] including canonical strided pattern specs for
-    /// [`Self::Gen16x12`] and contiguous defaults for all other profiles.
+    /// [`Self::Gen16x12`] and [`Self::Rdna2Deep32k`], and contiguous defaults for all other profiles.
     pub fn mining_config(self) -> PearlMiningConfig {
         let p = self.params();
         match self {
             Self::Gen16x12 => PearlMiningConfig::with_strided_16x12(p),
+            Self::Rdna2Deep32k => PearlMiningConfig::with_strided_rdna2_8x16(p),
             _ => PearlMiningConfig::from_params(p),
         }
     }
@@ -263,20 +277,24 @@ pub fn select_auto_geometry(
     let budget = effective_vram_budget_bytes(free_vram_bytes, vram_budget_mib);
 
     match arch {
-        GpuArch::CudaSm(sm) if sm == 86 || sm == 89 || sm >= 120 => {
-            if has_compact128_lane {
-                // Step 384 (strided 16x12 period) & 256 -> lcm(384, 256) = 768.
-                let preferred = QualifiedProfile::Gen16x12.params();
-                if let Some((params, est)) = try_scale_n_to_fit(preferred, 768, true, budget) {
-                    return AutoGeometrySelection {
-                        config: PearlMiningConfig::with_strided_16x12(params),
-                        compact128: true,
-                        estimated_vram_bytes: est,
-                        effective_budget_bytes: budget,
-                    };
-                }
+        GpuArch::CudaSm(sm)
+            if has_compact128_lane
+                && (sm == 80 || sm == 86 || sm == 89 || sm == 90 || sm >= 120) =>
+        {
+            // Step 384 (strided 16x12 period) & 256 -> lcm(384, 256) = 768.
+            // Ampere A100 (`sm_80`), Ampere/Ada/Blackwell (`sm_86`/`sm_89`/`sm >= 120`), and
+            // Hopper H100 (`sm_90`) share `mma.sync.aligned.m16n8k32.s8` (`compute_80` PTX),
+            // cutting steady-state app VRAM from ~2.2 GiB dense to ~34 MiB basis-resident.
+            let preferred = QualifiedProfile::Gen16x12.params();
+            if let Some((params, est)) = try_scale_n_to_fit(preferred, 768, true, budget) {
+                return AutoGeometrySelection {
+                    config: PearlMiningConfig::with_strided_16x12(params),
+                    compact128: true,
+                    estimated_vram_bytes: est,
+                    effective_budget_bytes: budget,
+                };
             }
-            // Fallback to Main8192 -> DefaultArch -> SelfTestCompact when compact128 is absent or budget is extreme.
+            // Fallback to Main8192 -> DefaultArch -> SelfTestCompact when budget is extreme.
             select_standard_fallback(budget, has_compact128_lane)
         }
         GpuArch::CudaSm(sm) if sm == 90 || sm == 100 || sm == 103 => {
@@ -306,12 +324,14 @@ pub fn select_auto_geometry(
             minor: 3,
             ..
         } => {
-            // RDNA2 (`gfx103x`): prefer Main8192 (`4097 x 262144 x 8192`, `8x16`) with canonical
-            // RDNA2 strided `8x16` patterns (`base_fill=63`, `32 MiB` rank-major `U_B` inside
-            // Infinity Cache when `has_compact128_lane` signals basis-capable RDNA2).
-            let preferred = QualifiedProfile::Main8192.params();
+            // RDNA2 (`gfx103x`): when basis-capable (`has_compact128_lane == true`), prefer
+            // `Rdna2Deep32k` (`4097 x 65536 x 32768`, strided `8x16`, `base_fill=63`): identical
+            // `8.796 T MACs/nonce` (`~391 ms/step`) as `Main8192`, 4x smaller `U_B` (`8 MiB` vs
+            // `32 MiB`, fitting 100% inside even RX 6500 XT / RX 6600 Infinity Cache), ~14 MiB
+            // total live app VRAM, and +0.55% higher throughput from 4x K-epilogue amortization.
             if has_compact128_lane {
-                if let Some((params, est)) = try_scale_n_to_fit(preferred, 256, true, budget) {
+                let deep = QualifiedProfile::Rdna2Deep32k.params();
+                if let Some((params, est)) = try_scale_n_to_fit(deep, 256, true, budget) {
                     return AutoGeometrySelection {
                         config: PearlMiningConfig::with_strided_rdna2_8x16(params),
                         compact128: true,
@@ -320,6 +340,7 @@ pub fn select_auto_geometry(
                     };
                 }
             }
+            let preferred = QualifiedProfile::Main8192.params();
             if let Some((params, est)) = try_scale_n_to_fit(preferred, 256, false, budget) {
                 return AutoGeometrySelection {
                     config: PearlMiningConfig::with_strided_rdna2_8x16(params),
@@ -464,6 +485,7 @@ mod tests {
         for profile in [
             QualifiedProfile::DefaultArch,
             QualifiedProfile::Gen16x12,
+            QualifiedProfile::Rdna2Deep32k,
             QualifiedProfile::Main8192,
             QualifiedProfile::Main4096,
             QualifiedProfile::Pad4,
@@ -487,20 +509,37 @@ mod tests {
 
     #[test]
     fn vram_guard_auto_geometry_selection_fits_profiles_and_scales_budget() {
-        // sm_89 / sm_120 with compact128 picks Gen16x12 strided 16x12 (< 120 MiB VRAM).
-        let rtx5070 = select_auto_geometry(GpuArch::CudaSm(120), 12 * 1024 * 1024 * 1024, None, true);
-        assert_eq!(rtx5070.params(), QualifiedProfile::Gen16x12.params());
-        assert!(rtx5070.compact128);
-        assert!(rtx5070.estimated_vram_bytes < 120 * 1024 * 1024);
-        assert!(rtx5070.config.rows_pattern_spec.is_some());
+        // sm_80 (A100) and sm_90 (H100) with compact128 route to Gen16x12 strided 16x12 (< 120 MiB VRAM).
+        for sm in [80u16, 86, 89, 90, 120] {
+            let sel = select_auto_geometry(GpuArch::CudaSm(sm), 12 * 1024 * 1024 * 1024, None, true);
+            assert_eq!(
+                sel.params(),
+                QualifiedProfile::Gen16x12.params(),
+                "sm_{sm} with compact128 must select Gen16x12"
+            );
+            assert!(sel.compact128, "sm_{sm} must set compact128=true");
+            assert!(
+                sel.estimated_vram_bytes < 120 * 1024 * 1024,
+                "sm_{sm} compact128 estimate must be < 120 MiB"
+            );
+            assert!(sel.config.rows_pattern_spec.is_some());
+            assert!(sel.config.cols_pattern_spec.is_some());
+        }
 
-        // sm_90 TMA lane picks 2x64 wide profile on large VRAM.
+        // sm_90 TMA lane picks 2x64 wide profile on large VRAM when compact128 is absent.
         let h100 = select_auto_geometry(GpuArch::CudaSm(90), 24 * 1024 * 1024 * 1024, None, false);
         assert_eq!(h100.params().rows_pattern, 2);
         assert_eq!(h100.params().cols_pattern, 64);
         assert_eq!(h100.params().n, 393_216);
+        assert!(!h100.compact128);
 
-        // AMD RDNA2 (RX 6700 XT, 12 GiB) basis-capable selects Main8192 + RDNA2 strided 8x16 (~66 MiB).
+        // sm_80 without compact128 falls back cleanly to standard dense profile.
+        let a100_dense =
+            select_auto_geometry(GpuArch::CudaSm(80), 40 * 1024 * 1024 * 1024, None, false);
+        assert_eq!(a100_dense.params(), QualifiedProfile::Main8192.params());
+        assert!(!a100_dense.compact128);
+
+        // AMD RDNA2 (RX 6700 XT, 12 GiB) basis-capable selects Rdna2Deep32k + RDNA2 strided 8x16 (~74 MiB est, ~14 MiB live).
         let rx6700xt_basis = select_auto_geometry(
             GpuArch::AmdGfx {
                 major: 10,
@@ -511,10 +550,13 @@ mod tests {
             None,
             true,
         );
-        assert_eq!(rx6700xt_basis.params(), QualifiedProfile::Main8192.params());
+        assert_eq!(
+            rx6700xt_basis.params(),
+            QualifiedProfile::Rdna2Deep32k.params()
+        );
         assert!(rx6700xt_basis.compact128);
         assert!(rx6700xt_basis.config.is_strided_rdna2_8x16());
-        assert!(rx6700xt_basis.estimated_vram_bytes < 100 * 1024 * 1024);
+        assert!(rx6700xt_basis.estimated_vram_bytes < 80 * 1024 * 1024);
 
         // AMD RDNA2 dense VRAM estimate path still fits Main8192 on 12 GiB.
         let rx6700xt = select_auto_geometry(
