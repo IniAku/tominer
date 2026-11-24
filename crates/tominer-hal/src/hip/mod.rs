@@ -116,7 +116,7 @@ impl HipBackend {
         &self,
         ordinal: c_int,
     ) -> Option<(String, Option<GpuArch>, u64, u32, u64)> {
-        let get_props = self.api.hip_get_device_properties?;
+        let get_props = self.api.hip_get_device_properties;
         // 8-byte-aligned 4096 B buffer strictly larger than `hipDeviceProp_tR0600` (1472 B).
         let mut words = [0u64; 512];
         const { assert!(512 * 8 >= HIP_PROP_R0600_MIN_SIZE) };
@@ -322,11 +322,11 @@ impl ComputeBackend for HipBackend {
 struct HipQuarantineOps {
     api: Arc<HipApi>,
     device_ordinal: c_int,
-    vram_check_fns: Mutex<Option<(HipFunction, HipFunction)>>,
+    vram_check_fns: Arc<Mutex<Option<(FunctionHandle, FunctionHandle)>>>,
 }
 
-// SAFETY: `HipFunction` pointers are opaque handles owned by the HIP runtime for this device;
-// access is serialized via `Mutex`.
+// SAFETY: `FunctionHandle` values represent opaque HIP kernel handles owned by the HIP runtime
+// for this device; access is serialized via `Mutex`.
 unsafe impl Send for HipQuarantineOps {}
 // SAFETY: Shared access is synchronized via `Mutex`.
 unsafe impl Sync for HipQuarantineOps {}
@@ -386,7 +386,7 @@ impl QuarantineOps for HipQuarantineOps {
             .lock()
             .map_err(|_| HalError::Internal("vram_check_fns lock poisoned".into()))?;
 
-        let Some((write_fn, verify_fn)) = fns else {
+        let Some((write_handle, verify_handle)) = fns else {
             // If no `vram_check` HSACO module was attached yet, perform a lightweight
             // `hipMemsetD32Async` + `hipDeviceSynchronize` health pass across all slabs.
             let pattern: c_int = match pass_index {
@@ -419,6 +419,8 @@ impl QuarantineOps for HipQuarantineOps {
         };
 
         // Full 4-pass cache-bypassing `prl_vram_check_write` + `prl_vram_check_verify` execution.
+        let write_fn = write_handle.0 as usize as HipFunction;
+        let verify_fn = verify_handle.0 as usize as HipFunction;
         let flags_bytes = slabs.len().max(1) * std::mem::size_of::<u32>();
         let mut flags_dev: *mut c_void = ptr::null_mut();
         // SAFETY: Allocate device array for `bad_block_flags[slabs.len()]`.
@@ -557,6 +559,7 @@ pub struct HipDevice {
     ordinal: c_int,
     least_stream_prio: c_int,
     greatest_stream_prio: c_int,
+    vram_check_fns: Arc<Mutex<Option<(FunctionHandle, FunctionHandle)>>>,
     quarantine: VramQuarantineManager<HipQuarantineOps>,
     loaded_modules: Mutex<Vec<ModuleHandle>>,
 }
@@ -572,10 +575,11 @@ impl HipDevice {
         // SAFETY: `least` and `greatest` are valid mutable `c_int` out-pointers.
         let _ = unsafe { (api.hip_device_get_stream_priority_range)(&mut least, &mut greatest) };
 
+        let vram_check_fns = Arc::new(Mutex::new(None));
         let quarantine_ops = HipQuarantineOps {
             api: Arc::clone(&api),
             device_ordinal: ordinal,
-            vram_check_fns: Mutex::new(None),
+            vram_check_fns: Arc::clone(&vram_check_fns),
         };
         let quarantine = VramQuarantineManager::new(quarantine_ops, identity.pci_bdf.to_string());
 
@@ -585,6 +589,7 @@ impl HipDevice {
             ordinal,
             least_stream_prio: least,
             greatest_stream_prio: greatest,
+            vram_check_fns,
             quarantine,
             loaded_modules: Mutex::new(Vec::new()),
         })
@@ -618,6 +623,15 @@ impl HipDevice {
             g.push(m);
         }
         Ok(m)
+    }
+
+    fn unload_tracked_module(&self, module: ModuleHandle) {
+        if let Ok(mut g) = self.loaded_modules.lock() {
+            if let Some(pos) = g.iter().rposition(|&m| m == module) {
+                g.remove(pos);
+            }
+        }
+        let _ = self.unload_module(module);
     }
 }
 
@@ -1301,6 +1315,15 @@ impl GpuDevice for HipDevice {
             gemm_mod
         };
 
+        if let Err(e) = self.attach_vram_check_bundle(bundle) {
+            warn!(
+                pci = %self.identity.pci_bdf,
+                arch = %self.identity.arch_tag,
+                error = %e,
+                "Failed to attach HIP vram_check module during load_lane"
+            );
+        }
+
         let is_rdna2 = matches!(
             self.identity.arch,
             GpuArch::AmdGfx {
@@ -1421,6 +1444,45 @@ impl GpuDevice for HipDevice {
 
     fn vram_quarantine(&self) -> &dyn VramQuarantine {
         &self.quarantine
+    }
+
+    fn attach_vram_check_bundle(&self, bundle: &VerifiedBundle) -> Result<(), HalError> {
+        {
+            let guard = self
+                .vram_check_fns
+                .lock()
+                .map_err(|_| HalError::Internal("hip vram_check_fns lock poisoned".into()))?;
+            if guard.is_some() {
+                return Ok(());
+            }
+        }
+        let Some((entry, _, _)) = resolve_role_entry(bundle, &self.identity, BundleRole::VramCheck)
+        else {
+            warn!(
+                pci = %self.identity.pci_bdf,
+                arch = %self.identity.arch_tag,
+                "No BundleRole::VramCheck artifact found in .prlkb for AMD GPU"
+            );
+            return Ok(());
+        };
+        let payload = bundle.payload_for(entry)?;
+        let vc_mod = self.load_module_tracked(payload)?;
+        let (w, v) = match (
+            self.get_function(vc_mod, "prl_vram_check_write"),
+            self.get_function(vc_mod, "prl_vram_check_verify"),
+        ) {
+            (Ok(w), Ok(v)) => (w, v),
+            (Err(e), _) | (_, Err(e)) => {
+                self.unload_tracked_module(vc_mod);
+                return Err(e);
+            }
+        };
+        let mut guard = self
+            .vram_check_fns
+            .lock()
+            .map_err(|_| HalError::Internal("hip vram_check_fns lock poisoned".into()))?;
+        *guard = Some((w, v));
+        Ok(())
     }
 
     fn create_event_sync(&self, policy: SyncPolicy) -> Result<Box<dyn EventSync>, HalError> {

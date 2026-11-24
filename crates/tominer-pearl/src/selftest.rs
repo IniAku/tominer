@@ -436,7 +436,8 @@ pub fn craft_dual_hit_target(
     let a_tree = ZeroMatrixMerkleTree::build_zero_tree(job_key, a_leaf_count(&params) as usize);
     let b_tree = ZeroMatrixMerkleTree::build_zero_tree(job_key, b_leaf_count(&params) as usize);
     let nonce_leaf_idx = crate::params::nonce_leaf_index(&params) as usize;
-    let derivation = SeedDerivation::from_cert_version(cert_version);
+    let derivation = SeedDerivation::try_from_cert_version(cert_version)
+        .map_err(|e| SelfTestError::InvalidGeometry(e.to_string()))?;
 
     let h = params.rows_pattern as usize;
     let w = params.cols_pattern as usize;
@@ -567,38 +568,91 @@ pub fn run_startup_selftest(
     active_stream: StreamHandle,
     fault_injection: SelfTestFaultInjection,
 ) -> Result<SelfTestReport, SelfTestError> {
+    struct SliceExecutorGuard<'a> {
+        dev: &'a dyn GpuDevice,
+        exec: Option<SliceExecutor>,
+    }
+
+    impl<'a> SliceExecutorGuard<'a> {
+        fn new(dev: &'a dyn GpuDevice, exec: SliceExecutor) -> Self {
+            Self {
+                dev,
+                exec: Some(exec),
+            }
+        }
+
+        fn get_mut(&mut self) -> &mut SliceExecutor {
+            self.exec.as_mut().expect("SliceExecutorGuard active")
+        }
+    }
+
+    impl Drop for SliceExecutorGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(exec) = self.exec.take() {
+                exec.free_all(self.dev);
+            }
+        }
+    }
+
+    struct PreparedJobGuard<'a> {
+        dev: &'a dyn GpuDevice,
+        job: Option<PreparedGpuJob>,
+    }
+
+    impl<'a> PreparedJobGuard<'a> {
+        fn new(dev: &'a dyn GpuDevice, job: PreparedGpuJob) -> Self {
+            Self {
+                dev,
+                job: Some(job),
+            }
+        }
+
+        fn get(&self) -> &PreparedGpuJob {
+            self.job.as_ref().expect("PreparedJobGuard active")
+        }
+    }
+
+    impl Drop for PreparedJobGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(job) = self.job.take() {
+                job.free_all(self.dev);
+            }
+        }
+    }
+
     let extended = lane.requires_extended_selftest();
     let header_76b = selftest_header();
     let base_params = QualifiedProfile::SelfTestCompact.params();
 
     // Tier 1: Zero-seed CV + GPU Merkle tree parity against `pow_ref`.
-    let gpu_job = prepare_gpu_job_with_options(
+    let gpu_job = PreparedJobGuard::new(
         dev,
-        lane.jobprep_module(),
-        shadow_stream,
-        &header_76b,
-        base_params,
-        JobPrepOptions {
-            cert_version: 3,
-            verify_merkle_parity: true,
-            ..Default::default()
-        },
-    )?;
+        prepare_gpu_job_with_options(
+            dev,
+            lane.jobprep_module(),
+            shadow_stream,
+            &header_76b,
+            base_params,
+            JobPrepOptions {
+                cert_version: 3,
+                verify_merkle_parity: true,
+                ..Default::default()
+            },
+        )?,
+    );
 
     if fault_injection == SelfTestFaultInjection::SimulateMerkleCorruption {
-        gpu_job.free_all(dev);
         return Err(SelfTestError::FaultInjected("SimulateMerkleCorruption"));
     }
 
-    let expected_zero_root = uncached_zero_seed_root(&gpu_job.job_key);
-    if gpu_job.zero_cv_cache.subtree_root != expected_zero_root {
-        gpu_job.free_all(dev);
+    let expected_zero_root = uncached_zero_seed_root(&gpu_job.get().job_key);
+    if gpu_job.get().zero_cv_cache.subtree_root != expected_zero_root {
         return Err(SelfTestError::MerkleMismatch(
             "8,192 B zero-CV cache subtree root differs from blake3::keyed_hash".into(),
         ));
     }
 
-    let merkle_leaves_verified = gpu_job.a_tree.total_leaves + gpu_job.b_tree.total_leaves;
+    let merkle_leaves_verified = gpu_job.get().a_tree.total_leaves + gpu_job.get().b_tree.total_leaves;
 
     if crate::jobprep::is_mock_device(dev) {
         // Verify full CPU `pow_ref` round-trip in Mock mode without launching real GPU kernels.
@@ -622,10 +676,11 @@ pub fn run_startup_selftest(
             params: base_params,
         };
         for hit in &expected {
-            let proof = gpu_job.open_plain_proof(hit.nonce, hit.tile_row, hit.tile_col)?;
+            let proof = gpu_job
+                .get()
+                .open_plain_proof(hit.nonce, hit.tile_row, hit.tile_col)?;
             verify_plain_proof(&mock_job, &proof, Some(&hit.sample_words))?;
         }
-        gpu_job.free_all(dev);
         return Ok(SelfTestReport {
             artifact_id: lane.artifact_id().to_string(),
             gemm_symbol: lane.gemm_symbol().to_string(),
@@ -638,19 +693,19 @@ pub fn run_startup_selftest(
     }
 
     // Tier 2: Dual-hit GPU NoisyGEMM parity on `SelfTestCompact` (`129x256x2048`, `16x16`).
-    let mut exec = SliceExecutor::new(dev, lane)?;
+    let mut exec = SliceExecutorGuard::new(dev, SliceExecutor::new(dev, lane)?);
     let tier2_res = verify_dual_hit_on_gpu(
         dev,
         lane,
         shadow_stream,
         active_stream,
-        &mut exec,
-        &gpu_job,
+        exec.get_mut(),
+        gpu_job.get(),
         &header_76b,
         base_params,
         fault_injection,
     );
-    gpu_job.free_all(dev);
+    drop(gpu_job);
     tier2_res?;
 
     let mut geometries_verified = 1usize;
@@ -659,7 +714,6 @@ pub fn run_startup_selftest(
     // Tier 3: Extended multi-geometry qualification (`8x16`, `8x32`, `2x64`) + cancel probe.
     if extended {
         if fault_injection == SelfTestFaultInjection::SimulateExtendedFailure {
-            exec.free_all(dev);
             return Err(SelfTestError::FaultInjected("SimulateExtendedFailure"));
         }
 
@@ -668,55 +722,61 @@ pub fn run_startup_selftest(
             let mut ext_params = base_params;
             ext_params.rows_pattern = th;
             ext_params.cols_pattern = tw;
-            let ext_job = prepare_gpu_job_with_options(
+            let ext_job = PreparedJobGuard::new(
+                dev,
+                prepare_gpu_job_with_options(
+                    dev,
+                    lane.jobprep_module(),
+                    shadow_stream,
+                    &header_76b,
+                    ext_params,
+                    JobPrepOptions {
+                        cert_version: 3,
+                        verify_merkle_parity: true,
+                        ..Default::default()
+                    },
+                )?,
+            );
+            verify_dual_hit_on_gpu(
+                dev,
+                lane,
+                shadow_stream,
+                active_stream,
+                exec.get_mut(),
+                ext_job.get(),
+                &header_76b,
+                ext_params,
+                SelfTestFaultInjection::None,
+            )?;
+            geometries_verified += 1;
+        }
+
+        let cancel_job = PreparedJobGuard::new(
+            dev,
+            prepare_gpu_job_with_options(
                 dev,
                 lane.jobprep_module(),
                 shadow_stream,
                 &header_76b,
-                ext_params,
+                base_params,
                 JobPrepOptions {
                     cert_version: 3,
                     verify_merkle_parity: true,
                     ..Default::default()
                 },
-            )?;
-            let r = verify_dual_hit_on_gpu(
-                dev,
-                lane,
-                shadow_stream,
-                active_stream,
-                &mut exec,
-                &ext_job,
-                &header_76b,
-                ext_params,
-                SelfTestFaultInjection::None,
-            );
-            ext_job.free_all(dev);
-            r?;
-            geometries_verified += 1;
-        }
-
-        let cancel_job = prepare_gpu_job_with_options(
-            dev,
-            lane.jobprep_module(),
-            shadow_stream,
-            &header_76b,
-            base_params,
-            JobPrepOptions {
-                cert_version: 3,
-                verify_merkle_parity: true,
-                ..Default::default()
-            },
-        )?;
-        cancel_job.prepare_nonce_on_stream(dev, lane.jobprep_module(), active_stream, 1, 3)?;
+            )?,
+        );
+        cancel_job
+            .get()
+            .prepare_nonce_on_stream(dev, lane.jobprep_module(), active_stream, 1, 3)?;
         dev.stream_synchronize(active_stream)?;
 
-        let probe_res = run_cancel_probe(dev, &mut exec, active_stream, &cancel_job);
-        cancel_job.free_all(dev);
+        let probe_res = run_cancel_probe(dev, exec.get_mut(), active_stream, cancel_job.get());
+        drop(cancel_job);
         cancel_probe_ms = Some(probe_res?);
     }
 
-    exec.free_all(dev);
+    drop(exec);
 
     info!(
         pci = %dev.identity().pci_bdf,
@@ -1021,5 +1081,14 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(merkle_err, SelfTestError::FaultInjected(_)));
+    }
+
+    #[test]
+    fn craft_dual_hit_target_rejects_unsupported_cert_version() {
+        let header = selftest_header();
+        let params = QualifiedProfile::SelfTestCompact.params();
+        let err = craft_dual_hit_target(&header, params, 4, 0, params.search_m(), [1, 2])
+            .expect_err("cert_version > 3 must be rejected");
+        assert!(matches!(err, SelfTestError::InvalidGeometry(_)));
     }
 }

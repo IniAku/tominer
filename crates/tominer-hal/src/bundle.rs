@@ -81,12 +81,23 @@ pub struct BundleEntry {
 impl BundleEntry {
     /// Selects the primary NoisyGEMM slice entry-point symbol advertised in this artifact.
     ///
-    /// Skips graph conditional control helpers (`prl_gemm_cond_control`) and falls back to the
-    /// first listed symbol or caller-supplied default.
+    /// Skips graph conditional control helpers (`prl_gemm_cond_control`) and non-dense auxiliary
+    /// entry points (`prl_gemm_sm75_compact_tile`, `prl_gemm_sm90_tma_tile`,
+    /// `prl_gemm_sm100_tma_tile`) and falls back to the first listed symbol or caller-supplied
+    /// default.
     pub fn primary_gemm_symbol(&self, fallback: &str) -> String {
         self.symbols
             .iter()
-            .find(|s| s.starts_with("prl_gemm_") && s.as_str() != "prl_gemm_cond_control")
+            .find(|s| {
+                s.starts_with("prl_gemm_")
+                    && !matches!(
+                        s.as_str(),
+                        "prl_gemm_cond_control"
+                            | "prl_gemm_sm75_compact_tile"
+                            | "prl_gemm_sm90_tma_tile"
+                            | "prl_gemm_sm100_tma_tile"
+                    )
+            })
             .or_else(|| self.symbols.first())
             .cloned()
             .unwrap_or_else(|| fallback.to_string())
@@ -622,6 +633,11 @@ fn validate_code_object(
                     "PTX entry '{artifact_id}' must be NUL-terminated"
                 )));
             }
+            if payload[..payload.len() - 1].contains(&0) {
+                return Err(HalError::BundleCorrupt(format!(
+                    "PTX entry '{artifact_id}' contains interior NUL byte"
+                )));
+            }
             let text = std::str::from_utf8(&payload[..payload.len() - 1]).map_err(|e| {
                 HalError::BundleCorrupt(format!("PTX entry '{artifact_id}' invalid UTF-8: {e}"))
             })?;
@@ -852,5 +868,73 @@ mod tests {
                 VerifiedBundle::from_file(&repo_cuda_bundle).expect("verify target tominer-cuda.prlkb");
             assert!(!repo_verified.entries().is_empty());
         }
+    }
+
+    #[test]
+    fn primary_gemm_symbol_excludes_auxiliary_turing_and_tma_symbols() {
+        let make_entry = |symbols: Vec<&str>| BundleEntry {
+            artifact_id: "nvidia-sm75-gemm-base-v1".into(),
+            vendor: Vendor::Nvidia,
+            arch: "sm_75".into(),
+            role: BundleRole::NoisyGemm,
+            profile: "standard".into(),
+            format: BundleFormat::CubinElf,
+            elf_machine: ELF_MACHINE_CUDA,
+            min_driver: "525.60".into(),
+            offset: 64,
+            length: 80,
+            sha256: "00".repeat(32),
+            symbols: symbols.into_iter().map(str::to_string).collect(),
+        };
+
+        // Alphabetical sorting places `prl_gemm_sm75_compact_tile` before `prl_gemm_sm75_tile`.
+        let sm75 = make_entry(vec![
+            "prl_gemm_cond_control",
+            "prl_gemm_sm75_compact_tile",
+            "prl_gemm_sm75_tile",
+        ]);
+        assert_eq!(
+            sm75.primary_gemm_symbol("prl_gemm_ptx_tile"),
+            "prl_gemm_sm75_tile"
+        );
+
+        let sm90 = make_entry(vec![
+            "prl_gemm_cond_control",
+            "prl_gemm_sm90_tma_tile",
+            "prl_gemm_sm90_tile",
+        ]);
+        assert_eq!(
+            sm90.primary_gemm_symbol("prl_gemm_ptx_tile"),
+            "prl_gemm_sm90_tile"
+        );
+
+        let sm100 = make_entry(vec![
+            "prl_gemm_cond_control",
+            "prl_gemm_sm100_tma_tile",
+            "prl_gemm_sm100_tile",
+        ]);
+        assert_eq!(
+            sm100.primary_gemm_symbol("prl_gemm_ptx_tile"),
+            "prl_gemm_sm100_tile"
+        );
+    }
+
+    #[test]
+    fn rejects_ptx_with_interior_nul_byte() {
+        let bad_ptx = b".version 8.0\n\0.target sm_80\n\0".to_vec();
+        let inputs = vec![BundleBuildInput {
+            artifact_id: "nvidia-compute80-bad-ptx-v1".into(),
+            vendor: Vendor::Nvidia,
+            arch: "compute_80".into(),
+            role: BundleRole::NoisyGemm,
+            profile: "verified_ptx".into(),
+            format: BundleFormat::PtxText,
+            min_driver: "525.60".into(),
+            symbols: vec!["prl_gemm_ptx_tile".into()],
+            payload: bad_ptx,
+        }];
+        let err = build_bundle("bad-ptx", HOST_OS_ABI_PORTABLE, 0, &inputs)
+            .expect_err("interior NUL byte in PTX must be rejected");
+        assert!(matches!(err, HalError::BundleCorrupt(_)));
     }
 }

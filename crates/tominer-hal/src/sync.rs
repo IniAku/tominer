@@ -301,13 +301,16 @@ impl<B: EventBackendOps> EventSync for AdaptiveEventSync<B> {
         // Fast-path: check if already complete before sleeping.
         if self.backend.query_event()? {
             let total = wait_start.elapsed();
-            self.update_ewma(record_origin.elapsed());
+            let cancelled = cancel_epoch.load(Ordering::Acquire) != expected_epoch;
+            if !cancelled {
+                self.update_ewma(record_origin.elapsed());
+            }
             return Ok(SyncWaitStats {
                 total_wait: total,
                 slept: Duration::ZERO,
                 spun: total,
                 poll_iterations: 1,
-                cancelled: cancel_epoch.load(Ordering::Acquire) != expected_epoch,
+                cancelled,
             });
         }
 
@@ -315,13 +318,16 @@ impl<B: EventBackendOps> EventSync for AdaptiveEventSync<B> {
             SyncPolicy::Blocking => {
                 self.backend.sync_event_blocking()?;
                 let total = wait_start.elapsed();
-                self.update_ewma(record_origin.elapsed());
+                let cancelled = cancel_epoch.load(Ordering::Acquire) != expected_epoch;
+                if !cancelled {
+                    self.update_ewma(record_origin.elapsed());
+                }
                 Ok(SyncWaitStats {
                     total_wait: total,
                     slept: total,
                     spun: Duration::ZERO,
                     poll_iterations: 1,
-                    cancelled: cancel_epoch.load(Ordering::Acquire) != expected_epoch,
+                    cancelled,
                 })
             }
             SyncPolicy::Spin => {
@@ -644,5 +650,21 @@ mod tests {
             "rebased EWMA should reflect only this step (~5 ms), not 30 ms, got {:?}",
             sync.slice_duration_ewma()
         );
+    }
+
+    #[test]
+    fn fast_path_does_not_update_ewma_when_cancelled() {
+        let mut sync = AdaptiveEventSync::with_wake_margin(
+            CountdownBackend::new(0),
+            SyncPolicy::Auto,
+            Duration::from_micros(200),
+        );
+        let epoch = AtomicU32::new(2);
+        sync.record(StreamHandle(1)).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        // expected_epoch (1) != epoch (2) -> cancelled on ready fast path; must NOT pollute EWMA.
+        let stats = sync.wait_calibrated(&epoch, 1).unwrap();
+        assert!(stats.cancelled);
+        assert_eq!(sync.slice_duration_ewma(), Duration::ZERO);
     }
 }

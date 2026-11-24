@@ -111,6 +111,13 @@ pub trait GpuDevice: Send {
     ) -> Result<Box<dyn CompiledLane>, HalError>;
     fn vram_quarantine(&self) -> &dyn VramQuarantine;
 
+    /// Attaches the authenticated `BundleRole::VramCheck` module from `bundle` to this device's
+    /// `VramQuarantine` manager so post-fault checks run full 4-pass write/verify kernels before
+    /// `load_lane`. No-op if already attached or unsupported by the backend.
+    fn attach_vram_check_bundle(&self, _bundle: &VerifiedBundle) -> Result<(), HalError> {
+        Ok(())
+    }
+
     /// Creates a calibrated adaptive event synchronizer bound to a new GPU event (`P0-4`).
     fn create_event_sync(&self, policy: SyncPolicy) -> Result<Box<dyn EventSync>, HalError>;
 

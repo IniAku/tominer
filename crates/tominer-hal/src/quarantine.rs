@@ -132,6 +132,13 @@ impl<O: QuarantineOps> VramQuarantine for VramQuarantineManager<O> {
             }
         }
 
+        if slabs.is_empty() {
+            return Err(HalError::Oom(format!(
+                "vram_check on {} could not allocate even one {} MiB slab (requested {slab_count} slabs)",
+                self.device_label, config.slab_mib
+            )));
+        }
+
         let tested_mib = (slabs.len() as u64) * config.slab_mib;
         let mut cumulative_bad = vec![0u32; slabs.len()];
 
@@ -341,5 +348,30 @@ mod tests {
             .run_post_fault_check(&cfg)
             .expect_err("must exceed threshold");
         assert!(matches!(err, HalError::VramQuarantineExceeded { .. }));
+    }
+
+    #[test]
+    fn returns_oom_when_zero_slabs_can_be_allocated() {
+        struct AlwaysOomOps;
+        impl QuarantineOps for AlwaysOomOps {
+            fn mem_info(&self) -> Result<(u64, u64), HalError> {
+                Ok((4096 * BYTES_PER_MIB, 4096 * BYTES_PER_MIB))
+            }
+            fn alloc_slab(&self, _bytes: usize) -> Result<DeviceBuf, HalError> {
+                Err(HalError::Oom("driver allocation failed".into()))
+            }
+            fn free_slab(&self, _buf: DeviceBuf) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn run_pass(&self, _pass_index: u32, _slabs: &[DeviceBuf]) -> Result<Vec<u32>, HalError> {
+                panic!("run_pass must not be called when zero slabs were allocated");
+            }
+        }
+
+        let mgr = VramQuarantineManager::new(AlwaysOomOps, "0000:09:00.0");
+        let err = mgr
+            .run_post_fault_check(&QuarantineConfig::default())
+            .expect_err("0 allocated slabs must fail with Oom instead of succeeding");
+        assert!(matches!(err, HalError::Oom(_)));
     }
 }

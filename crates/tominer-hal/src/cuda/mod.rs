@@ -48,7 +48,9 @@ use crate::device::{
 };
 use crate::error::HalError;
 use crate::quarantine::{QuarantineOps, VramQuarantineManager};
-use crate::router::{resolve_role_entry, select_gemm_route};
+use crate::router::{
+    is_non_tensor_turing_gpu, resolve_compact128_candidates, resolve_role_entry, select_gemm_route,
+};
 use crate::sync::{AdaptiveEventSync, EventBackendOps};
 use crate::traits::{
     CompiledLane, ComputeBackend, EventSync, ExecutionGraph, GpuDevice, PingPongGraphs,
@@ -65,47 +67,36 @@ pub const fn is_non_tensor_turing_pci_device(pci_device_id: u16) -> bool {
     crate::router::is_non_tensor_turing_pci_device(pci_device_id)
 }
 
-/// Resolves the `compact128` rank-128 basis-resident CUDA module (`P0-1`) from a verified `.prlkb`
-/// bundle for `sm_86`, `sm_89`, `sm_120` (`cuda-sm120-compact128-v1` ->
+/// Returns `true` when an NVIDIA Turing (`sm_75`) GPU's SKU name identifies a non-Tensor-Core
+/// TU116/TU117 card when `pci_device_id == 0` (e.g. Windows).
+pub fn is_non_tensor_turing_sku_name(name: &str) -> bool {
+    crate::router::is_non_tensor_turing_sku_name(name)
+}
+
+/// Resolves all available `compact128` rank-128 basis-resident CUDA candidates (`P0-1`) from a
+/// verified `.prlkb` bundle in priority order: exact CUBIN (`cuda-sm{86,89,120}-compact128-v1`)
+/// -> `cuda-ptx-compute120-compact128-v1` (on `sm_120`) -> portable `cuda-ptx-compute80-compact128-v1`.
+pub fn resolve_cuda_compact128_candidates<'a>(
+    identity: &GpuIdentity,
+    bundle: &'a VerifiedBundle,
+) -> Vec<(&'a BundleEntry, &'a [u8])> {
+    resolve_compact128_candidates(bundle, identity)
+        .into_iter()
+        .map(|(entry, payload, _)| (entry, payload))
+        .collect()
+}
+
+/// Resolves the highest-priority `compact128` rank-128 basis-resident CUDA module (`P0-1`) from a
+/// verified `.prlkb` bundle for `sm_86`, `sm_89`, `sm_120` (`cuda-sm120-compact128-v1` ->
 /// `cuda-ptx-compute120-compact128-v1` -> `cuda-ptx-compute80-compact128-v1`), or `sm >= 80` via
 /// `cuda-ptx-compute80-compact128-v1`.
 pub fn resolve_cuda_compact128_lane<'a>(
     identity: &GpuIdentity,
     bundle: &'a VerifiedBundle,
 ) -> Option<(&'a BundleEntry, &'a [u8])> {
-    let sm = match identity.arch {
-        GpuArch::CudaSm(sm) if sm >= 80 => sm,
-        _ => return None,
-    };
-
-    let exact_id = match sm {
-        86 => Some("cuda-sm86-compact128-v1"),
-        89 => Some("cuda-sm89-compact128-v1"),
-        120 => Some("cuda-sm120-compact128-v1"),
-        _ => None,
-    };
-    if let Some(id) = exact_id {
-        if let Some((entry, _)) = bundle.find_by_id(id) {
-            if let Ok(payload) = bundle.payload_for(entry) {
-                return Some((entry, payload));
-            }
-        }
-    }
-
-    if sm == 120 {
-        if let Some((entry, _)) = bundle.find_by_id("cuda-ptx-compute120-compact128-v1") {
-            if let Ok(payload) = bundle.payload_for(entry) {
-                return Some((entry, payload));
-            }
-        }
-    }
-
-    if let Some((entry, _)) = bundle.find_by_id("cuda-ptx-compute80-compact128-v1") {
-        if let Ok(payload) = bundle.payload_for(entry) {
-            return Some((entry, payload));
-        }
-    }
-    None
+    resolve_cuda_compact128_candidates(identity, bundle)
+        .into_iter()
+        .next()
 }
 
 /// Result of resolving a CUDA NoisyGEMM artifact from a verified `.prlkb` bundle.
@@ -144,10 +135,8 @@ pub fn resolve_cuda_lane<'a>(
         }
     };
 
-    // Non-Tensor-Core Turing SKUs (GTX 16xx / MX450 / T500 / CMP 30HX) must route to `dp4a` lane.
-    let effective_override = if sm == 75
-        && is_non_tensor_turing_pci_device(identity.pci_vendor_device.1)
-    {
+    // Non-Tensor-Core Turing SKUs (GTX 16xx / MX450 / T400-T2000 / CMP 30HX) must route to `dp4a` lane.
+    let effective_override = if is_non_tensor_turing_gpu(identity) {
         Some(LaneProfile::VerifiedPtxFallback)
     } else {
         override_profile
@@ -411,27 +400,94 @@ impl ComputeBackend for CudaBackend {
     }
 }
 
+/// Refcounted RAII owner of a retained CUDA primary context (`cuDevicePrimaryCtxRetain` /
+/// `cuDevicePrimaryCtxRelease`).
+///
+/// Shared via `Arc<PrimaryCtxGuard>` across `CudaDevice`, `CudaQuarantineOps`, `CudaEventOps`,
+/// `CudaLane`, `CudaExecutionGraph`, and `CudaPingPongGraphPool` so child handles can never
+/// invoke CUDA Driver APIs after the primary context has been released.
+pub struct PrimaryCtxGuard {
+    api: Arc<CudaApi>,
+    dev: CUdevice,
+    ctx: CUcontext,
+}
+
+// SAFETY: `CUcontext` is an opaque driver handle bound per thread via `cuCtxSetCurrent`;
+// `PrimaryCtxGuard` releases the primary context only once the final `Arc` clone drops.
+unsafe impl Send for PrimaryCtxGuard {}
+// SAFETY: Sharing `&PrimaryCtxGuard` across threads only reads immutable handles and invokes
+// thread-safe CUDA Driver API entry points.
+unsafe impl Sync for PrimaryCtxGuard {}
+
+impl PrimaryCtxGuard {
+    /// Retains the primary context for `dev` and binds it to the calling thread.
+    pub fn retain(api: Arc<CudaApi>, dev: CUdevice) -> Result<Arc<Self>, HalError> {
+        let mut ctx: CUcontext = ptr::null_mut();
+        // SAFETY: Retains the device's primary context; matched by `cuDevicePrimaryCtxRelease`
+        // in `Drop`.
+        cu_check(
+            unsafe { (api.cu_device_primary_ctx_retain)(&mut ctx, dev) },
+            "cuDevicePrimaryCtxRetain",
+        )?;
+
+        // SAFETY: Bind the newly retained primary context on this thread.
+        if let Err(e) = cu_check(unsafe { (api.cu_ctx_set_current)(ctx) }, "cuCtxSetCurrent") {
+            // SAFETY: Release primary context on error to prevent refcount leak.
+            unsafe {
+                let _ = (api.cu_device_primary_ctx_release)(dev);
+            }
+            return Err(e);
+        }
+
+        Ok(Arc::new(Self { api, dev, ctx }))
+    }
+
+    /// Returns the raw retained `CUcontext` handle.
+    pub const fn raw(&self) -> CUcontext {
+        self.ctx
+    }
+
+    /// Returns the owning `CUdevice` handle.
+    pub const fn device(&self) -> CUdevice {
+        self.dev
+    }
+
+    /// Binds this retained primary context as current on the calling thread.
+    pub fn make_current(&self) -> Result<(), HalError> {
+        // SAFETY: `self.ctx` is retained for the lifetime of `self`.
+        cu_check(
+            unsafe { (self.api.cu_ctx_set_current)(self.ctx) },
+            "cuCtxSetCurrent",
+        )
+    }
+}
+
+impl Drop for PrimaryCtxGuard {
+    fn drop(&mut self) {
+        // SAFETY: Matches `cuDevicePrimaryCtxRetain` called in `PrimaryCtxGuard::retain`,
+        // running only once `CudaDevice` and all child handles have dropped.
+        unsafe {
+            let _ = (self.api.cu_device_primary_ctx_release)(self.dev);
+        }
+    }
+}
+
 /// Quarantine adapter backed by live CUDA Driver API allocations and optional `vram_check`
 /// (`compute_75` PTX / cubin) kernels.
 struct CudaQuarantineOps {
     api: Arc<CudaApi>,
-    ctx: CUcontext,
+    ctx: Arc<PrimaryCtxGuard>,
     vram_check_fns: Arc<Mutex<Option<(FunctionHandle, FunctionHandle)>>>,
 }
 
-// SAFETY: `CUcontext` and `CUfunction` are opaque driver handles; `cuCtxSetCurrent` binds the
-// context per thread and `vram_check_fns` is protected by a `Mutex`.
+// SAFETY: `Arc<PrimaryCtxGuard>` is `Send + Sync` and `vram_check_fns` is protected by a `Mutex`.
 unsafe impl Send for CudaQuarantineOps {}
 // SAFETY: All mutable state is synchronized via `Mutex` and CUDA context binding is thread-local.
 unsafe impl Sync for CudaQuarantineOps {}
 
 impl QuarantineOps for CudaQuarantineOps {
     fn mem_info(&self) -> Result<(u64, u64), HalError> {
-        // SAFETY: Bind owning CUDA context before querying memory info.
-        cu_check(
-            unsafe { (self.api.cu_ctx_set_current)(self.ctx) },
-            "cuCtxSetCurrent",
-        )?;
+        self.ctx.make_current()?;
         let mut free_b: usize = 0;
         let mut total_b: usize = 0;
         // SAFETY: `free_b` and `total_b` are valid mutable `usize` out-pointers.
@@ -443,11 +499,7 @@ impl QuarantineOps for CudaQuarantineOps {
     }
 
     fn alloc_slab(&self, bytes: usize) -> Result<DeviceBuf, HalError> {
-        // SAFETY: Bind owning CUDA context before `cuMemAlloc_v2`.
-        cu_check(
-            unsafe { (self.api.cu_ctx_set_current)(self.ctx) },
-            "cuCtxSetCurrent",
-        )?;
+        self.ctx.make_current()?;
         let mut ptr: CUdeviceptr = 0;
         // SAFETY: `ptr` is a valid out-pointer for `cuMemAlloc_v2`.
         cu_check(
@@ -461,21 +513,13 @@ impl QuarantineOps for CudaQuarantineOps {
         if buf.ptr == 0 {
             return Ok(());
         }
-        // SAFETY: Bind owning CUDA context before `cuMemFree_v2`.
-        cu_check(
-            unsafe { (self.api.cu_ctx_set_current)(self.ctx) },
-            "cuCtxSetCurrent",
-        )?;
+        self.ctx.make_current()?;
         // SAFETY: `buf.ptr` was allocated by `cuMemAlloc_v2` in `alloc_slab`.
         cu_check(unsafe { (self.api.cu_mem_free)(buf.ptr) }, "cuMemFree_v2")
     }
 
     fn run_pass(&self, pass_index: u32, slabs: &[DeviceBuf]) -> Result<Vec<u32>, HalError> {
-        // SAFETY: Bind owning CUDA context before running quarantine pass.
-        cu_check(
-            unsafe { (self.api.cu_ctx_set_current)(self.ctx) },
-            "cuCtxSetCurrent",
-        )?;
+        self.ctx.make_current()?;
 
         let fns = *self
             .vram_check_fns
@@ -640,12 +684,12 @@ impl QuarantineOps for CudaQuarantineOps {
     }
 }
 
-/// Active NVIDIA CUDA GPU device handle owning a retained primary `CUcontext`.
+/// Active NVIDIA CUDA GPU device handle owning a shared primary-context retention guard.
 pub struct CudaDevice {
     api: Arc<CudaApi>,
     identity: GpuIdentity,
     dev: CUdevice,
-    ctx: CUcontext,
+    ctx: Arc<PrimaryCtxGuard>,
     least_stream_prio: c_int,
     greatest_stream_prio: c_int,
     vram_check_fns: Arc<Mutex<Option<(FunctionHandle, FunctionHandle)>>>,
@@ -654,7 +698,7 @@ pub struct CudaDevice {
 }
 
 // SAFETY: `CudaDevice` is exclusively owned by a single GPU worker thread (`Send`), and its
-// `CUcontext` is retained for the lifetime of `CudaDevice` and released in `Drop`.
+// `Arc<PrimaryCtxGuard>` keeps the primary `CUcontext` retained across all child handles.
 unsafe impl Send for CudaDevice {}
 
 impl CudaDevice {
@@ -666,22 +710,7 @@ impl CudaDevice {
             "cuDeviceGet",
         )?;
 
-        let mut ctx: CUcontext = ptr::null_mut();
-        // SAFETY: Retains the device's primary context; matched by `cuDevicePrimaryCtxRelease`
-        // in `Drop`.
-        cu_check(
-            unsafe { (api.cu_device_primary_ctx_retain)(&mut ctx, dev) },
-            "cuDevicePrimaryCtxRetain",
-        )?;
-
-        // SAFETY: Bind the newly retained primary context on this thread.
-        if let Err(e) = cu_check(unsafe { (api.cu_ctx_set_current)(ctx) }, "cuCtxSetCurrent") {
-            // SAFETY: Release primary context on error to prevent refcount leak.
-            unsafe {
-                let _ = (api.cu_device_primary_ctx_release)(dev);
-            }
-            return Err(e);
-        }
+        let ctx = PrimaryCtxGuard::retain(Arc::clone(&api), dev)?;
 
         let mut least: c_int = 0;
         let mut greatest: c_int = 0;
@@ -691,7 +720,7 @@ impl CudaDevice {
         let vram_check_fns = Arc::new(Mutex::new(None));
         let quarantine_ops = CudaQuarantineOps {
             api: Arc::clone(&api),
-            ctx,
+            ctx: Arc::clone(&ctx),
             vram_check_fns: Arc::clone(&vram_check_fns),
         };
         let quarantine = VramQuarantineManager::new(quarantine_ops, identity.pci_bdf.to_string());
@@ -717,7 +746,7 @@ impl CudaDevice {
         Ok(AdaptiveEventSync::new(
             CudaEventOps {
                 api: Arc::clone(&self.api),
-                ctx: self.ctx,
+                ctx: Arc::clone(&self.ctx),
                 event,
             },
             policy,
@@ -878,28 +907,72 @@ impl CudaDevice {
         &self,
         num_chunks: usize,
     ) -> Result<CudaPingPongGraphPool, HalError> {
-        // SAFETY: `self.ctx` is a retained primary `CUcontext` owned by `self`.
-        unsafe { CudaPingPongGraphPool::new(Arc::clone(&self.api), self.ctx, num_chunks) }
+        CudaPingPongGraphPool::new(Arc::clone(&self.api), Arc::clone(&self.ctx), num_chunks)
+    }
+
+    fn unload_tracked_module(&self, module: ModuleHandle) {
+        if let Ok(mut g) = self.loaded_modules.lock() {
+            if let Some(pos) = g.iter().rposition(|&m| m == module) {
+                g.remove(pos);
+            }
+        }
+        let _ = self.unload_module(module);
     }
 
     /// Loads the `compact128` 6-kernel CUDA module (`cuda-sm{86,89,120}-compact128-v1`,
     /// `cuda-ptx-compute120-compact128-v1`, or `cuda-ptx-compute80-compact128-v1`) from `bundle`
     /// if present and supported (`sm >= 80`).
-    /// Returns `Ok(Some((artifact_id, module_handle)))` and automatically configures
-    /// `prl_compact_gemm_jackpot` with `98,432 B` dynamic SMEM + `100%` SMEM carveout.
+    /// Iterates the ordered candidate cascade (exact CUBIN -> `compute_120a` PTX on `sm_120` ->
+    /// portable `compute_80` PTX), logging a warning on fallback instead of failing on the first
+    /// load error.
+    /// Returns `Ok(Some((artifact_id, module_handle)))` and configures `prl_compact_gemm_jackpot`
+    /// with `94,336 B` dynamic SMEM + `100%` SMEM carveout.
     pub fn load_compact128_module(
         &self,
         bundle: &VerifiedBundle,
     ) -> Result<Option<(String, ModuleHandle)>, HalError> {
-        let Some((entry, payload)) = resolve_cuda_compact128_lane(&self.identity, bundle) else {
+        let candidates = resolve_cuda_compact128_candidates(&self.identity, bundle);
+        if candidates.is_empty() {
             return Ok(None);
-        };
-        let is_ptx = entry.format == BundleFormat::PtxText;
-        let module = self.load_module_with_format(payload, is_ptx)?;
-        if let Ok(gemm_fn) = self.get_function(module, "prl_compact_gemm_jackpot") {
-            let _ = self.configure_compact128_function(gemm_fn);
         }
-        Ok(Some((entry.artifact_id.clone(), module)))
+
+        let mut last_err: Option<HalError> = None;
+        for (idx, (entry, payload)) in candidates.iter().enumerate() {
+            let is_ptx = entry.format == BundleFormat::PtxText;
+            match self.load_module_with_format(payload, is_ptx) {
+                Ok(module) => {
+                    let gemm_fn = match self.get_function(module, "prl_compact_gemm_jackpot") {
+                        Ok(f) => f,
+                        Err(err) => {
+                            self.unload_tracked_module(module);
+                            return Err(err);
+                        }
+                    };
+                    if let Err(err) = self.configure_compact128_function(gemm_fn) {
+                        self.unload_tracked_module(module);
+                        return Err(err);
+                    }
+                    return Ok(Some((entry.artifact_id.clone(), module)));
+                }
+                Err(err) => {
+                    if let Some((next_entry, _)) = candidates.get(idx + 1) {
+                        warn!(
+                            pci = %self.identity.pci_bdf,
+                            arch = %self.identity.arch_tag,
+                            failed = %entry.artifact_id,
+                            fallback = %next_entry.artifact_id,
+                            error = %err,
+                            "compact128 CUDA module load failed; falling back to next candidate"
+                        );
+                    }
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            HalError::Internal("compact128 candidate list exhausted unexpectedly".into())
+        }))
     }
 
     fn load_module_with_format(
@@ -1005,8 +1078,10 @@ impl Drop for CudaDevice {
     fn drop(&mut self) {
         self.quarantine.release_all();
         // SAFETY: Bind owning CUDA primary context and synchronize before unloading modules.
+        // The underlying primary context is released by `PrimaryCtxGuard::drop` once all child
+        // handles (`CudaDevice`, lanes, events, graphs, quarantine) have dropped.
         unsafe {
-            let _ = (self.api.cu_ctx_set_current)(self.ctx);
+            let _ = (self.api.cu_ctx_set_current)(self.ctx.raw());
             let _ = (self.api.cu_ctx_synchronize)();
         }
         let mods: Vec<ModuleHandle> = self
@@ -1017,30 +1092,27 @@ impl Drop for CudaDevice {
         for m in mods {
             let _ = self.unload_module(m);
         }
-        // SAFETY: Matches `cuDevicePrimaryCtxRetain` called in `CudaDevice::new`.
-        unsafe {
-            let _ = (self.api.cu_device_primary_ctx_release)(self.dev);
-        }
     }
 }
 
 /// `EventBackendOps` adapter wrapping a CUDA `CUevent` for `CudaEventSync`.
 pub struct CudaEventOps {
     api: Arc<CudaApi>,
-    ctx: CUcontext,
+    ctx: Arc<PrimaryCtxGuard>,
     event: EventHandle,
 }
 
 // SAFETY: `CudaEventOps` is owned by one GPU worker thread (`Send`) and destroys its `CUevent`
-// exclusively in `Drop`.
+// exclusively in `Drop`, while `Arc<PrimaryCtxGuard>` keeps the primary `CUcontext` alive.
 unsafe impl Send for CudaEventOps {}
 
 impl Drop for CudaEventOps {
     fn drop(&mut self) {
         if self.event.0 != 0 {
-            // SAFETY: `self.event` is a valid `CUevent` owned exclusively by `CudaEventOps`.
+            // SAFETY: `self.event` is a valid `CUevent` owned exclusively by `CudaEventOps`
+            // on `self.ctx`.
             unsafe {
-                let _ = (self.api.cu_ctx_set_current)(self.ctx);
+                let _ = (self.api.cu_ctx_set_current)(self.ctx.raw());
                 let _ = (self.api.cu_event_destroy)(self.event.0 as usize as CUevent);
             }
         }
@@ -1049,11 +1121,7 @@ impl Drop for CudaEventOps {
 
 impl EventBackendOps for CudaEventOps {
     fn record_event(&self, stream: StreamHandle) -> Result<(), HalError> {
-        // SAFETY: Bind owning context and record `self.event` on `stream`.
-        cu_check(
-            unsafe { (self.api.cu_ctx_set_current)(self.ctx) },
-            "cuCtxSetCurrent",
-        )?;
+        self.ctx.make_current()?;
         // SAFETY: `self.event` and `stream` are valid CUDA handles on `self.ctx`.
         cu_check(
             unsafe {
@@ -1067,7 +1135,8 @@ impl EventBackendOps for CudaEventOps {
     }
 
     fn query_event(&self) -> Result<bool, HalError> {
-        // SAFETY: `self.event` is a valid `CUevent` handle.
+        self.ctx.make_current()?;
+        // SAFETY: `self.event` is a valid `CUevent` handle on `self.ctx`.
         let rc = unsafe { (self.api.cu_event_query)(self.event.0 as usize as CUevent) };
         if rc == CUDA_SUCCESS {
             Ok(true)
@@ -1080,7 +1149,8 @@ impl EventBackendOps for CudaEventOps {
     }
 
     fn sync_event_blocking(&self) -> Result<(), HalError> {
-        // SAFETY: `self.event` is a valid `CUevent` handle.
+        self.ctx.make_current()?;
+        // SAFETY: `self.event` is a valid `CUevent` handle on `self.ctx`.
         cu_check(
             unsafe { (self.api.cu_event_synchronize)(self.event.0 as usize as CUevent) },
             "cuEventSynchronize",
@@ -1094,11 +1164,7 @@ impl GpuDevice for CudaDevice {
     }
 
     fn make_current(&self) -> Result<(), HalError> {
-        // SAFETY: Binds this device's retained primary `CUcontext` to the calling thread.
-        cu_check(
-            unsafe { (self.api.cu_ctx_set_current)(self.ctx) },
-            "cuCtxSetCurrent",
-        )
+        self.ctx.make_current()
     }
 
     fn free_and_total_vram(&self) -> Result<(u64, u64), HalError> {
@@ -1679,38 +1745,33 @@ impl GpuDevice for CudaDevice {
             gemm_mod
         };
 
-        // Attach `vram_check` (`compute_75` PTX / exact-SM cubin) to the quarantine manager if present.
-        if let Some((e, _, _)) = resolve_role_entry(bundle, &self.identity, BundleRole::VramCheck) {
-            if let Ok(payload) = bundle.payload_for(e) {
-                if let Ok(vc_mod) =
-                    self.load_module_with_format(payload, e.format == BundleFormat::PtxText)
-                {
-                    if let (Ok(w), Ok(v)) = (
-                        self.get_function(vc_mod, "prl_vram_check_write"),
-                        self.get_function(vc_mod, "prl_vram_check_verify"),
-                    ) {
-                        if let Ok(mut guard) = self.vram_check_fns.lock() {
-                            *guard = Some((w, v));
-                        }
-                    }
-                }
-            }
+        // Attach `vram_check` (`compute_75` PTX / exact-SM cubin) to the quarantine manager if not
+        // already attached (tracked in `self.loaded_modules` for clean unload on drop).
+        if let Err(e) = self.attach_vram_check_bundle(bundle) {
+            warn!(
+                pci = %self.identity.pci_bdf,
+                arch = %self.identity.arch_tag,
+                error = %e,
+                "Failed to attach CUDA vram_check module during load_lane"
+            );
         }
 
         // Opt-in Turing `sm_75` 60.75 KiB dynamic SMEM + 100% carveout before first launch.
-        if gemm_symbol == "prl_gemm_sm75_tile" {
+        if matches!(
+            gemm_symbol.as_str(),
+            "prl_gemm_sm75_tile" | "prl_gemm_sm75_compact_tile"
+        ) {
             if let Ok(f) = self.get_function(gemm_mod, &gemm_symbol) {
-                let _ = self.configure_turing_compact_function(f);
+                self.configure_turing_compact_function(f)?;
             }
         } else if gemm_symbol == "prl_compact_gemm_jackpot" {
-            if let Ok(f) = self.get_function(gemm_mod, &gemm_symbol) {
-                let _ = self.configure_compact128_function(f);
-            }
+            let f = self.get_function(gemm_mod, &gemm_symbol)?;
+            self.configure_compact128_function(f)?;
         }
 
         Ok(Box::new(CudaLane {
             api: Arc::clone(&self.api),
-            ctx: self.ctx,
+            ctx: Arc::clone(&self.ctx),
             l2_cache_bytes: self.identity.l2_cache_bytes as usize,
             max_l2_persist_bytes: self.identity.max_l2_persist_bytes as usize,
             artifact_id,
@@ -1725,6 +1786,45 @@ impl GpuDevice for CudaDevice {
 
     fn vram_quarantine(&self) -> &dyn VramQuarantine {
         &self.quarantine
+    }
+
+    fn attach_vram_check_bundle(&self, bundle: &VerifiedBundle) -> Result<(), HalError> {
+        {
+            let guard = self
+                .vram_check_fns
+                .lock()
+                .map_err(|_| HalError::Internal("cuda vram_check_fns lock poisoned".into()))?;
+            if guard.is_some() {
+                return Ok(());
+            }
+        }
+        let Some((entry, _, _)) = resolve_role_entry(bundle, &self.identity, BundleRole::VramCheck)
+        else {
+            warn!(
+                pci = %self.identity.pci_bdf,
+                arch = %self.identity.arch_tag,
+                "No BundleRole::VramCheck artifact found in .prlkb for NVIDIA GPU"
+            );
+            return Ok(());
+        };
+        let payload = bundle.payload_for(entry)?;
+        let vc_mod = self.load_module_with_format(payload, entry.format == BundleFormat::PtxText)?;
+        let (w, v) = match (
+            self.get_function(vc_mod, "prl_vram_check_write"),
+            self.get_function(vc_mod, "prl_vram_check_verify"),
+        ) {
+            (Ok(w), Ok(v)) => (w, v),
+            (Err(e), _) | (_, Err(e)) => {
+                self.unload_tracked_module(vc_mod);
+                return Err(e);
+            }
+        };
+        let mut guard = self
+            .vram_check_fns
+            .lock()
+            .map_err(|_| HalError::Internal("cuda vram_check_fns lock poisoned".into()))?;
+        *guard = Some((w, v));
+        Ok(())
     }
 
     fn create_event_sync(&self, policy: SyncPolicy) -> Result<Box<dyn EventSync>, HalError> {
@@ -1763,7 +1863,7 @@ impl GpuDevice for CudaDevice {
 /// Loaded NVIDIA CUDA `CompiledLane`.
 pub struct CudaLane {
     api: Arc<CudaApi>,
-    ctx: CUcontext,
+    ctx: Arc<PrimaryCtxGuard>,
     l2_cache_bytes: usize,
     max_l2_persist_bytes: usize,
     artifact_id: String,
@@ -1776,7 +1876,7 @@ pub struct CudaLane {
 }
 
 // SAFETY: `CudaLane` is exclusively owned by a single GPU worker thread (`Send`), and its
-// `CUcontext` and `ModuleHandle`s are valid for the lifetime of the owning `CudaDevice`.
+// `Arc<PrimaryCtxGuard>` keeps the primary `CUcontext` alive for the lane and its graphs.
 unsafe impl Send for CudaLane {}
 
 impl CompiledLane for CudaLane {
@@ -1869,9 +1969,7 @@ impl CompiledLane for CudaLane {
         &self,
         spec: &GraphBuildSpec,
     ) -> Result<Box<dyn ExecutionGraph>, HalError> {
-        // SAFETY: `self.ctx` is a retained primary `CUcontext` owned by the parent `CudaDevice`
-        // which outlives `CudaLane` and its execution graphs.
-        let g = unsafe { CudaExecutionGraph::new(Arc::clone(&self.api), self.ctx, *spec)? };
+        let g = CudaExecutionGraph::new(Arc::clone(&self.api), Arc::clone(&self.ctx), *spec)?;
         Ok(Box::new(g))
     }
 }
@@ -2079,6 +2177,26 @@ mod tests {
         let bundle_cubin = VerifiedBundle::from_bytes(&raw_cubin).unwrap();
         let (c120_cubin, _) = resolve_cuda_compact128_lane(&rtx5070, &bundle_cubin).unwrap();
         assert_eq!(c120_cubin.artifact_id, "cuda-sm120-compact128-v1");
+        let c120_candidates: Vec<&str> = resolve_cuda_compact128_candidates(&rtx5070, &bundle_cubin)
+            .into_iter()
+            .map(|(e, _)| e.artifact_id.as_str())
+            .collect();
+        assert_eq!(
+            c120_candidates,
+            vec![
+                "cuda-sm120-compact128-v1",
+                "cuda-ptx-compute120-compact128-v1",
+                "cuda-ptx-compute80-compact128-v1",
+            ]
+        );
+
+        // Windows fallback (pci_device_id == 0): GTX 1660 SUPER still routes to dp4a PTX.
+        let mut gtx_win = mock_nv_id(75, 0);
+        gtx_win.name = "NVIDIA GeForce GTX 1660 SUPER".into();
+        let lane_win =
+            resolve_cuda_lane(&gtx_win, &bundle_cubin, MemoryClockSnapshot::default(), None)
+                .unwrap();
+        assert_eq!(lane_win.entry.artifact_id, "nvidia-compute_75-gemm-ptx-v1");
 
         // When neither sm_120 cubin nor compute_120 PTX is present, sm_120 falls back to compute_80 PTX.
         let without_120: Vec<_> = inputs
