@@ -121,10 +121,10 @@ pub const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: CUfunction_attribute 
 pub const CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT: CUfunction_attribute = 9;
 pub const CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED: CUfunction_attribute = 11;
 
-/// Exact dynamic shared memory footprint (`90,240 B` = `0x16080`) for `prl_compact_gemm_jackpot`
-/// (`48 KiB U_B + 16 KiB U_A + 8 KiB A_stage + 16 KiB jp[16] + 128 B meta`; fits `sm_120`
-/// `101,376 B` ceiling even with `4096 B` dynamic SMEM alignment past `1024 B` driver-reserved SMEM).
-pub const COMPACT128_DYNAMIC_SMEM_BYTES: c_int = 90_240;
+/// Dynamic shared memory footprint (`94,336 B` = `0x17080`) for `prl_compact_gemm_jackpot`
+/// (`90,240 B` logical payload + `4,096 B` upward 4 KiB-alignment slack for Blackwell `sm_120`,
+/// where `dyn_smem` starts at `0x0400` past `1,024 B` driver-reserved SMEM; total `<= 99 KiB`).
+pub const COMPACT128_DYNAMIC_SMEM_BYTES: c_int = 94_336;
 /// Exact dynamic shared memory footprint (`62,208 B` = `60.75 KiB`) for Turing `sm_75` compact/128x256 kernels.
 pub const TURING_COMPACT_DYNAMIC_SMEM_BYTES: c_int = 62_208;
 /// Maximum shared-memory carveout preference (`100%`) for SMEM-heavy kernels (`sm_86..120`).

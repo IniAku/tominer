@@ -522,7 +522,7 @@ async fn run_isolated_worker_async(
                 return EXIT_ALL_GPUS_RETIRED;
             }
         };
-        let compact128_mod = dev.load_compact128_module(&bundle).unwrap_or(None);
+        let mut compact128_mod = dev.load_compact128_module(&bundle).unwrap_or(None);
         let (drv_maj, drv_min) = backend.driver_version();
         let (free_vram, total_vram) = dev
             .free_and_total_vram()
@@ -566,17 +566,50 @@ async fn run_isolated_worker_async(
                     shadow_stream,
                     active_stream,
                 ) {
-                    let _ = dev.destroy_stream(shadow_stream);
-                    let _ = dev.destroy_stream(active_stream);
-                    send_ipc_locked(
-                        &ipc_write,
-                        WorkerToSupervisor::GpuStateChanged {
-                            pci_bus_id: assigned_pci,
-                            state: GpuLifecycleState::Retired,
-                            error: Some(format!("specialized self-test failed: {spec_err}")),
-                        },
-                    );
-                    return EXIT_ALL_GPUS_RETIRED;
+                    let mut recovered = false;
+                    if let Some((art_id, mod_h)) = compact128_mod.take() {
+                        tracing::warn!(
+                            pci = %assigned_pci,
+                            compact128 = %art_id,
+                            fallback_lane = %lane.artifact_id(),
+                            error = %spec_err,
+                            "compact128 specialized lane self-test failed; unloading and falling back to standard lane"
+                        );
+                        let _ = dev.unload_module(mod_h);
+                        if let Err(fb_err) = qualify_specialized_lanes(
+                            dev.as_ref(),
+                            lane.as_ref(),
+                            None,
+                            shadow_stream,
+                            active_stream,
+                        ) {
+                            let _ = dev.destroy_stream(shadow_stream);
+                            let _ = dev.destroy_stream(active_stream);
+                            send_ipc_locked(
+                                &ipc_write,
+                                WorkerToSupervisor::GpuStateChanged {
+                                    pci_bus_id: assigned_pci,
+                                    state: GpuLifecycleState::Retired,
+                                    error: Some(format!("specialized self-test failed: {fb_err}")),
+                                },
+                            );
+                            return EXIT_ALL_GPUS_RETIRED;
+                        }
+                        recovered = true;
+                    }
+                    if !recovered {
+                        let _ = dev.destroy_stream(shadow_stream);
+                        let _ = dev.destroy_stream(active_stream);
+                        send_ipc_locked(
+                            &ipc_write,
+                            WorkerToSupervisor::GpuStateChanged {
+                                pci_bus_id: assigned_pci,
+                                state: GpuLifecycleState::Retired,
+                                error: Some(format!("specialized self-test failed: {spec_err}")),
+                            },
+                        );
+                        return EXIT_ALL_GPUS_RETIRED;
+                    }
                 }
                 r
             }

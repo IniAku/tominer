@@ -728,7 +728,7 @@ fn run_single_gpu_loop<F>(
             return;
         }
     };
-    let compact128_mod = dev.load_compact128_module(&bundle).unwrap_or(None);
+    let mut compact128_mod = dev.load_compact128_module(&bundle).unwrap_or(None);
     let (drv_maj, drv_min) = backend.driver_version();
     let (free_vram, total_vram) = dev
         .free_and_total_vram()
@@ -774,15 +774,49 @@ fn run_single_gpu_loop<F>(
                 shadow_stream,
                 active_stream,
             ) {
-                error!(
-                    pci = %dev.identity().pci_bdf,
-                    error = %spec_err,
-                    "specialized lane self-test failed"
-                );
-                let _ = dev.destroy_stream(shadow_stream);
-                let _ = dev.destroy_stream(active_stream);
-                retire_self(&format!("specialized lane self-test failed: {spec_err}"));
-                return;
+                let mut recovered = false;
+                if let Some((art_id, mod_h)) = compact128_mod.take() {
+                    warn!(
+                        pci = %dev.identity().pci_bdf,
+                        compact128 = %art_id,
+                        fallback_lane = %lane.artifact_id(),
+                        error = %spec_err,
+                        "compact128 specialized lane self-test failed; unloading and falling back to standard lane"
+                    );
+                    let _ = dev.unload_module(mod_h);
+                    update_gpu_snapshot(&snapshot, Some(&pci_bus_id), gpu_idx, |g| {
+                        g.active_lane = Some(lane.artifact_id().to_string());
+                    });
+                    if let Err(fb_err) = qualify_specialized_lanes(
+                        dev.as_ref(),
+                        lane.as_ref(),
+                        None,
+                        shadow_stream,
+                        active_stream,
+                    ) {
+                        error!(
+                            pci = %dev.identity().pci_bdf,
+                            error = %fb_err,
+                            "fallback lane self-test also failed"
+                        );
+                        let _ = dev.destroy_stream(shadow_stream);
+                        let _ = dev.destroy_stream(active_stream);
+                        retire_self(&format!("specialized lane self-test failed: {fb_err}"));
+                        return;
+                    }
+                    recovered = true;
+                }
+                if !recovered {
+                    error!(
+                        pci = %dev.identity().pci_bdf,
+                        error = %spec_err,
+                        "specialized lane self-test failed"
+                    );
+                    let _ = dev.destroy_stream(shadow_stream);
+                    let _ = dev.destroy_stream(active_stream);
+                    retire_self(&format!("specialized lane self-test failed: {spec_err}"));
+                    return;
+                }
             }
             info!(
                 gpu = gpu_idx,

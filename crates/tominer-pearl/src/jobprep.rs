@@ -28,8 +28,9 @@ use crate::pow_ref::{
 /// per top level, cutting per-job host RAM from `~530 MiB` to `< 300 KiB` with `<= 2 ms` lazy open).
 const SPARSE_TOP_LEVEL_CUT: usize = 2_048;
 
-/// Dynamic shared memory requirement for the `128x384` `1x8`-warp compact128 GEMM CTA (`90,240 B` = `0x16080`).
-pub const COMPACT128_CTA_SMEM_BYTES: usize = 90_240;
+/// Dynamic shared memory requirement for the `128x384` `1x8`-warp compact128 GEMM CTA
+/// (`94,336 B` = `0x17080`: `90,240 B` payload + `4,096 B` upward 4 KiB-alignment slack).
+pub const COMPACT128_CTA_SMEM_BYTES: usize = 94_336;
 
 /// Options controlling [`prepare_gpu_job_with_options`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1423,7 +1424,7 @@ mod tests {
         assert_eq!(layout.u_a_bytes, 2 * 5_120 * 128);
         assert_eq!(layout.w0_bytes, 64);
         assert!(layout.total_device_bytes() < 36 * 1024 * 1024);
-        assert_eq!(Compact128BufferLayout::smem_bytes_per_cta(), 90_240);
+        assert_eq!(Compact128BufferLayout::smem_bytes_per_cta(), 94_336);
 
         // Contiguous 16x12 fails compact128 strided validation.
         let contiguous_cfg = MiningConfiguration::from_params(&p).unwrap();

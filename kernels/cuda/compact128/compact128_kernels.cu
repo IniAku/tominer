@@ -744,7 +744,8 @@ __device__ __forceinline__ void k32_step_1x8_t(
 
 // Kernel 7: `prl_compact_gemm_jackpot`
 // Persistent-CTA `128 x 384` `1 x 8`-warp Tensor Core NoisyGEMM + Jackpot kernel.
-// Launch: `__launch_bounds__(256, 1)`, dynamic SMEM `90,240 B` (`0x16080`).
+// Launch: `__launch_bounds__(256, 1)`, dynamic SMEM `94,336 B` (`0x17080`: `90,240 B` payload +
+// `4,096 B` upward 4 KiB-alignment slack for Blackwell `sm_120`, where `dyn_smem` starts at `0x0400`).
 // Arg 2 (`pairs_a_raw`) receives `schedule_joint` (`const uint2*`, stride `(k + 32)` `uint2`/nonce).
 // Arg 3 (`pairs_b_raw`) is retained in the 21-arg ABI for compatibility (unused; encoded in arg 2).
 // ---------------------------------------------------------------------------
@@ -782,7 +783,11 @@ void prl_compact_gemm_jackpot(
     const uint32_t warp_id  = tid >> 5;   // 0..7
     const uint32_t lane     = tid & 31u;  // 0..31
 
-    const uint32_t smem_base = smem_ptr_to_u32(dyn_smem);
+    // Align logical SMEM base up to a 4 KiB (`0x1000`) boundary so bits `9..11` of `a_my_base`
+    // strictly equal `warp_id` on every GPU architecture (on Blackwell `sm_120`, the driver
+    // reserves `0x0400` B before `dyn_smem`, so raw `cvta.to.shared(dyn_smem)` is only 1 KiB-aligned).
+    // Worst-case upward shift is `4080 B <= SMEM_ALIGN_PAD_BYTES (4096 B)`.
+    const uint32_t smem_base = (smem_ptr_to_u32(dyn_smem) + 0xFFFu) & ~0xFFFu;
     if (tid < 8u) {
         sts_u32_imm<SMEM_META_OFF + 32u>(smem_base + (tid << 2), bound_le_words[tid]);
     }
@@ -990,8 +995,10 @@ void prl_compact_gemm_jackpot(
         uint32_t tile_row = ep_m_blk * CTA_M + ((ep_group >> 2) << 4) + ((ep_group & 3u) << 1);
         uint32_t tile_col = ep_n_blk * CTA_N + (ep_warp << 3) + (ep_tig << 1);
         if (tile_row + 105u < search_m && tile_col + 321u < n) {
-            uint32_t* s_seed_a   = reinterpret_cast<uint32_t*>(dyn_smem + SMEM_META_OFF);
-            uint32_t* s_bound_le = reinterpret_cast<uint32_t*>(dyn_smem + SMEM_META_OFF + 32u);
+            uint32_t* s_seed_a =
+                reinterpret_cast<uint32_t*>(smem_u32_to_ptr(smem_base + SMEM_META_OFF));
+            uint32_t* s_bound_le =
+                reinterpret_cast<uint32_t*>(smem_u32_to_ptr(smem_base + SMEM_META_OFF + 32u));
             uint32_t jp0  = lds_u32_imm< 0u << 10>(jp_tid_base);
             uint32_t jp1  = lds_u32_imm< 1u << 10>(jp_tid_base);
             uint32_t jp2  = lds_u32_imm< 2u << 10>(jp_tid_base);
