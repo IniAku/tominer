@@ -292,6 +292,14 @@ impl PreparedGpuJob {
         self.b_noise_seed = b_noise_seed;
         self.cert_version = cert_version;
         if !is_mock_device(dev) && !self.compact128 && !self.basis_only {
+            if self.b_noise_seed_buf.ptr == 0
+                || self.perm_b_buf.ptr == 0
+                || self.noise_b_t_buf.ptr == 0
+            {
+                return Err(JobPrepError::InvalidGeometry(
+                    "dense B noise buffers were already released".into(),
+                ));
+            }
             expand_b_noise_on_stream(
                 dev,
                 jobprep_mod,
@@ -349,6 +357,14 @@ impl PreparedGpuJob {
         let a_noise_seed = self.compute_nonce_seed(nonce, cert_version)?;
 
         if !is_mock_device(dev) && !self.compact128 && !self.basis_only {
+            if self.a_noise_seed_buf.ptr == 0
+                || self.perm_a_buf.ptr == 0
+                || self.noise_a_buf.ptr == 0
+            {
+                return Err(JobPrepError::InvalidGeometry(
+                    "dense A noise buffers were already released".into(),
+                ));
+            }
             dev.memcpy_htod_async(self.a_noise_seed_buf, &a_noise_seed, stream)?;
 
             let gen_perm_fn = dev.get_function(jobprep_mod, "prl_jobprep_gen_perm")?;
@@ -449,6 +465,20 @@ impl PreparedGpuJob {
         }
     }
 
+    /// Releases per-nonce dense A scratch buffers (`noise_a_buf`, `perm_a_buf`, `a_noise_seed_buf`)
+    /// when a ping-pong backend owns dedicated 2-slot A buffers and only retains `noise_b_t_buf`.
+    pub fn release_per_nonce_scratch(&mut self, dev: &dyn GpuDevice) {
+        self.release_noise_a(dev);
+        if self.perm_a_buf.ptr != 0 {
+            let _ = dev.free_device(self.perm_a_buf);
+            self.perm_a_buf = DeviceBuf { ptr: 0, bytes: 0 };
+        }
+        if self.a_noise_seed_buf.ptr != 0 {
+            let _ = dev.free_device(self.a_noise_seed_buf);
+            self.a_noise_seed_buf = DeviceBuf { ptr: 0, bytes: 0 };
+        }
+    }
+
     /// Releases all GPU device buffers owned by this job.
     pub fn free_all(mut self, dev: &dyn GpuDevice) {
         self.free_inner(dev);
@@ -459,13 +489,19 @@ impl PreparedGpuJob {
             return;
         }
         self.freed = true;
-        let _ = dev.free_device(self.noise_a_buf);
-        let _ = dev.free_device(self.noise_b_t_buf);
-        let _ = dev.free_device(self.a_noise_seed_buf);
-        let _ = dev.free_device(self.k_job_buf);
-        let _ = dev.free_device(self.perm_a_buf);
-        let _ = dev.free_device(self.perm_b_buf);
-        let _ = dev.free_device(self.b_noise_seed_buf);
+        for buf in [
+            self.noise_a_buf,
+            self.noise_b_t_buf,
+            self.a_noise_seed_buf,
+            self.k_job_buf,
+            self.perm_a_buf,
+            self.perm_b_buf,
+            self.b_noise_seed_buf,
+        ] {
+            if buf.ptr != 0 {
+                let _ = dev.free_device(buf);
+            }
+        }
     }
 }
 
@@ -558,21 +594,7 @@ pub fn prepare_gpu_job_with_options(
     let nonce_leaf_idx = nonce_leaf_index(&params) as usize;
     let search_m = params.search_m() as usize;
 
-    let (noise_a_bytes, noise_b_bytes) = if opts.compact128 || opts.basis_only {
-        let layout = Compact128BufferLayout::compute(&params, 1)?;
-        (layout.u_a_bytes, layout.u_b_bytes)
-    } else {
-        let na = search_m
-            .checked_mul(params.k as usize)
-            .ok_or_else(|| JobPrepError::InvalidGeometry("noise_a size overflow".into()))?;
-        let nb = (params.n as usize)
-            .checked_mul(params.k as usize)
-            .ok_or_else(|| JobPrepError::InvalidGeometry("noise_b size overflow".into()))?;
-        (na, nb)
-    };
-    let perm_bytes = (params.k as usize)
-        .checked_mul(8)
-        .ok_or_else(|| JobPrepError::InvalidGeometry("perm buffer size overflow".into()))?;
+    let skip_dense_bufs = opts.compact128 || opts.basis_only;
 
     struct DeviceBufGuard<'a> {
         dev: &'a dyn GpuDevice,
@@ -587,6 +609,13 @@ pub fn prepare_gpu_job_with_options(
             })
         }
 
+        fn empty(dev: &'a dyn GpuDevice) -> Self {
+            Self {
+                dev,
+                buf: Some(DeviceBuf { ptr: 0, bytes: 0 }),
+            }
+        }
+
         fn buf(&self) -> DeviceBuf {
             self.buf.expect("DeviceBufGuard buffer still owned")
         }
@@ -599,18 +628,54 @@ pub fn prepare_gpu_job_with_options(
     impl Drop for DeviceBufGuard<'_> {
         fn drop(&mut self) {
             if let Some(buf) = self.buf.take() {
-                let _ = self.dev.free_device(buf);
+                if buf.ptr != 0 {
+                    let _ = self.dev.free_device(buf);
+                }
             }
         }
     }
 
-    let k_job_guard = DeviceBufGuard::alloc(dev, 32, 64)?;
-    let a_noise_seed_guard = DeviceBufGuard::alloc(dev, 32, 64)?;
-    let b_noise_seed_guard = DeviceBufGuard::alloc(dev, 32, 64)?;
-    let perm_a_guard = DeviceBufGuard::alloc(dev, perm_bytes.max(64), 64)?;
-    let perm_b_guard = DeviceBufGuard::alloc(dev, perm_bytes.max(64), 64)?;
-    let noise_a_guard = DeviceBufGuard::alloc(dev, noise_a_bytes.max(64), 256)?;
-    let noise_b_t_guard = DeviceBufGuard::alloc(dev, noise_b_bytes.max(64), 256)?;
+    let (
+        k_job_guard,
+        a_noise_seed_guard,
+        b_noise_seed_guard,
+        perm_a_guard,
+        perm_b_guard,
+        noise_a_guard,
+        noise_b_t_guard,
+    ) = if skip_dense_bufs {
+        // Basis-resident / packed backends (`Compact128JobState`, `Rdna2BasisJobState`,
+        // `HipWmmaPackedJobState`) own all device basis/packed buffers themselves and never
+        // touch `PreparedGpuJob`'s dense buffers; skip allocating ~33 MiB of dead duplicate VRAM.
+        (
+            DeviceBufGuard::empty(dev),
+            DeviceBufGuard::empty(dev),
+            DeviceBufGuard::empty(dev),
+            DeviceBufGuard::empty(dev),
+            DeviceBufGuard::empty(dev),
+            DeviceBufGuard::empty(dev),
+            DeviceBufGuard::empty(dev),
+        )
+    } else {
+        let noise_a_bytes = search_m
+            .checked_mul(params.k as usize)
+            .ok_or_else(|| JobPrepError::InvalidGeometry("noise_a size overflow".into()))?;
+        let noise_b_bytes = (params.n as usize)
+            .checked_mul(params.k as usize)
+            .ok_or_else(|| JobPrepError::InvalidGeometry("noise_b size overflow".into()))?;
+        let perm_bytes = (params.k as usize)
+            .checked_mul(8)
+            .ok_or_else(|| JobPrepError::InvalidGeometry("perm buffer size overflow".into()))?;
+        (
+            DeviceBufGuard::alloc(dev, 32, 64)?,
+            DeviceBufGuard::alloc(dev, 32, 64)?,
+            DeviceBufGuard::alloc(dev, 32, 64)?,
+            DeviceBufGuard::alloc(dev, perm_bytes.max(64), 64)?,
+            DeviceBufGuard::alloc(dev, perm_bytes.max(64), 64)?,
+            DeviceBufGuard::alloc(dev, noise_a_bytes.max(64), 256)?,
+            DeviceBufGuard::alloc(dev, noise_b_bytes.max(64), 256)?,
+        )
+    };
 
     let k_job_buf = k_job_guard.buf();
     let b_noise_seed_buf = b_noise_seed_guard.buf();
@@ -708,6 +773,15 @@ pub fn prepare_gpu_job_with_options(
         } else {
             None
         };
+
+        let tmp_k_job_guard = if skip_dense_bufs {
+            Some(DeviceBufGuard::alloc(dev, 32, 64)?)
+        } else {
+            None
+        };
+        let k_job_buf = tmp_k_job_guard
+            .as_ref()
+            .map_or(k_job_buf, DeviceBufGuard::buf);
 
         dev.memcpy_htod_async(k_job_buf, &job_key, stream)?;
 
@@ -917,9 +991,13 @@ pub fn prepare_gpu_job_with_options(
             }
         })();
 
+        if trees_res.is_err() {
+            let _ = dev.stream_synchronize(stream);
+        }
         drop(scratch_b_guard);
         drop(scratch_a_guard);
         drop(zero_leaves_guard);
+        drop(tmp_k_job_guard);
 
         let (a_tree, b_tree) = trees_res?;
         let root_a = a_tree.root();
@@ -1626,5 +1704,129 @@ mod tests {
 
         full_job.free_all(dev.as_ref());
         compact_job.free_all(dev.as_ref());
+    }
+
+    #[test]
+    fn compact128_and_basis_only_skip_dead_duplicate_vram_allocations() {
+        use tominer_core::protocol::PearlMiningConfig;
+        use tominer_hal::ComputeBackend;
+
+        let backend = tominer_hal::mock::MockBackend::single_rx6700xt();
+        let ids = backend.enumerate_devices().unwrap();
+        let dev = backend.open_device(&ids[0]).unwrap();
+        let mod_h = dev.load_module_bytes(&[0u8; 4]).unwrap();
+        let stream = dev.create_stream(tominer_hal::StreamPriority::Low).unwrap();
+        let header = [0x33u8; 76];
+
+        let (free_initial, _) = dev.free_and_total_vram().unwrap();
+
+        // 1. compact128 (Gen16x12 live path): 0 bytes of persistent VRAM held in PreparedGpuJob
+        //    (previously wasted ~33.0 MiB in dead noise_b_t/noise_a/perm_a/perm_b buffers).
+        let gen16 = QualifiedProfile::Gen16x12.mining_config();
+        let mut c128_job = prepare_gpu_job_with_options(
+            dev.as_ref(),
+            mod_h,
+            stream,
+            &header,
+            gen16.params,
+            JobPrepOptions {
+                cert_version: 3,
+                verify_merkle_parity: false,
+                rows_pattern_spec: gen16.rows_pattern_spec,
+                cols_pattern_spec: gen16.cols_pattern_spec,
+                compact128: true,
+                basis_only: false,
+                use_base_fill_63: false,
+            },
+        )
+        .expect("Gen16x12 compact128 prep");
+        let (free_after_c128, _) = dev.free_and_total_vram().unwrap();
+        assert_eq!(
+            free_after_c128, free_initial,
+            "compact128 PreparedGpuJob must allocate 0 persistent device bytes"
+        );
+        assert_eq!(c128_job.noise_a_buf, DeviceBuf { ptr: 0, bytes: 0 });
+        assert_eq!(c128_job.noise_b_t_buf, DeviceBuf { ptr: 0, bytes: 0 });
+        assert_eq!(c128_job.a_noise_seed_buf, DeviceBuf { ptr: 0, bytes: 0 });
+        assert_eq!(c128_job.k_job_buf, DeviceBuf { ptr: 0, bytes: 0 });
+        assert_eq!(c128_job.perm_a_buf, DeviceBuf { ptr: 0, bytes: 0 });
+        assert_eq!(c128_job.perm_b_buf, DeviceBuf { ptr: 0, bytes: 0 });
+        assert_eq!(c128_job.b_noise_seed_buf, DeviceBuf { ptr: 0, bytes: 0 });
+        // Safe no-op calls on skipped buffers:
+        let seed = c128_job
+            .prepare_nonce_on_stream(dev.as_ref(), mod_h, stream, 42, 3)
+            .expect("prepare_nonce_on_stream on compact128");
+        assert_eq!(seed, c128_job.compute_nonce_seed(42, 3).unwrap());
+        c128_job
+            .ensure_cert_version_on_stream(dev.as_ref(), mod_h, stream, 2)
+            .expect("ensure_cert_version_on_stream on compact128");
+        let _proof = c128_job.open_plain_proof(42, 0, 0).expect("open_plain_proof");
+        c128_job.free_all(dev.as_ref());
+        assert_eq!(dev.free_and_total_vram().unwrap().0, free_initial);
+
+        // 2. basis_only (RDNA2 strided 8x16 Main8192 + RDNA3/4 WMMA packed): also 0 persistent VRAM!
+        let r2_cfg = PearlMiningConfig::with_strided_rdna2_8x16(QualifiedProfile::Main8192.params());
+        let basis_job = prepare_gpu_job_with_options(
+            dev.as_ref(),
+            mod_h,
+            stream,
+            &header,
+            r2_cfg.params,
+            JobPrepOptions {
+                cert_version: 3,
+                verify_merkle_parity: false,
+                rows_pattern_spec: r2_cfg.rows_pattern_spec,
+                cols_pattern_spec: r2_cfg.cols_pattern_spec,
+                compact128: false,
+                basis_only: true,
+                use_base_fill_63: true,
+            },
+        )
+        .expect("Main8192 basis_only prep");
+        assert_eq!(
+            dev.free_and_total_vram().unwrap().0,
+            free_initial,
+            "basis_only PreparedGpuJob must allocate 0 persistent device bytes"
+        );
+        assert_eq!(basis_job.noise_a_buf.ptr, 0);
+        assert_eq!(basis_job.noise_b_t_buf.ptr, 0);
+        assert_eq!(basis_job.perm_a_buf.ptr, 0);
+        assert_eq!(basis_job.perm_b_buf.ptr, 0);
+        basis_job.free_all(dev.as_ref());
+        assert_eq!(dev.free_and_total_vram().unwrap().0, free_initial);
+
+        // 3. Dense mode still allocates noise_a + noise_b_t, and release_per_nonce_scratch reclaims A.
+        let dense_p = QualifiedProfile::SelfTestCompact.params();
+        let mut dense_job = prepare_gpu_job_with_options(
+            dev.as_ref(),
+            mod_h,
+            stream,
+            &header,
+            dense_p,
+            JobPrepOptions {
+                cert_version: 3,
+                verify_merkle_parity: false,
+                ..Default::default()
+            },
+        )
+        .expect("dense prep");
+        assert_ne!(dense_job.noise_a_buf.ptr, 0);
+        assert_ne!(dense_job.noise_b_t_buf.ptr, 0);
+        let free_dense_full = dev.free_and_total_vram().unwrap().0;
+        assert!(free_dense_full < free_initial);
+        let expected_reclaimed = (dense_job.noise_a_buf.bytes
+            + dense_job.perm_a_buf.bytes
+            + dense_job.a_noise_seed_buf.bytes) as u64;
+        dense_job.release_per_nonce_scratch(dev.as_ref());
+        assert_eq!(dense_job.noise_a_buf.ptr, 0);
+        assert_eq!(dense_job.perm_a_buf.ptr, 0);
+        assert_eq!(dense_job.a_noise_seed_buf.ptr, 0);
+        assert_ne!(dense_job.noise_b_t_buf.ptr, 0);
+        assert_eq!(
+            dev.free_and_total_vram().unwrap().0,
+            free_dense_full + expected_reclaimed
+        );
+        dense_job.free_all(dev.as_ref());
+        assert_eq!(dev.free_and_total_vram().unwrap().0, free_initial);
     }
 }
