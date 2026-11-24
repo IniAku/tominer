@@ -74,6 +74,8 @@ const COMMON_HIP_KERNELS: &[KernelSpec] = &[
             "prl_hip_gen_basis_b_rm",
             "prl_hip_gen_pack_a_rdna3_k16",
             "prl_hip_gen_pack_a_rdna4_k64",
+            "prl_hip_gen_pack_b_rdna3_k16",
+            "prl_hip_gen_pack_b_rdna4_k64",
             "prl_hip_gen_pairs",
             "prl_hip_pack_b_kmajor",
             "prl_hip_pack_b_rdna3_k16",

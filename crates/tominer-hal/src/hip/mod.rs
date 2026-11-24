@@ -1339,10 +1339,13 @@ impl GpuDevice for HipDevice {
             .get_function(gemm_mod, HIP_SYMBOL_RDNA3_WMMA_STRIDED_8X16)
             .is_ok()
             && self
-                .get_function(jobprep_mod, HIP_SYMBOL_PACK_B_RDNA3_K16)
+                .get_function(jobprep_mod, HIP_SYMBOL_GEN_PACK_B_RDNA3_K16)
                 .is_ok()
             && self
                 .get_function(jobprep_mod, HIP_SYMBOL_GEN_PACK_A_RDNA3_K16)
+                .is_ok()
+            && self
+                .get_function(jobprep_mod, HIP_SYMBOL_GEN_PAIRS)
                 .is_ok();
         let supports_rdna4_wmma_packed = matches!(
             self.identity.arch,
@@ -1351,10 +1354,13 @@ impl GpuDevice for HipDevice {
             .get_function(gemm_mod, HIP_SYMBOL_RDNA4_WMMA_W64_STRIDED_8X16)
             .is_ok()
             && self
-                .get_function(jobprep_mod, HIP_SYMBOL_PACK_B_RDNA4_K64)
+                .get_function(jobprep_mod, HIP_SYMBOL_GEN_PACK_B_RDNA4_K64)
                 .is_ok()
             && self
                 .get_function(jobprep_mod, HIP_SYMBOL_GEN_PACK_A_RDNA4_K64)
+                .is_ok()
+            && self
+                .get_function(jobprep_mod, HIP_SYMBOL_GEN_PAIRS)
                 .is_ok();
 
         Ok(Box::new(HipLane {
@@ -1417,8 +1423,10 @@ pub const HIP_SYMBOL_SEEDS_PACK_A_RM: &str = "prl_hip_seeds_pack_a_rm";
 pub const HIP_SYMBOL_PACK_B_KMAJOR: &str = "prl_hip_pack_b_kmajor";
 pub const HIP_SYMBOL_PACK_B_RDNA3_K16: &str = "prl_hip_pack_b_rdna3_k16";
 pub const HIP_SYMBOL_GEN_PACK_A_RDNA3_K16: &str = "prl_hip_gen_pack_a_rdna3_k16";
+pub const HIP_SYMBOL_GEN_PACK_B_RDNA3_K16: &str = "prl_hip_gen_pack_b_rdna3_k16";
 pub const HIP_SYMBOL_PACK_B_RDNA4_K64: &str = "prl_hip_pack_b_rdna4_k64";
 pub const HIP_SYMBOL_GEN_PACK_A_RDNA4_K64: &str = "prl_hip_gen_pack_a_rdna4_k64";
+pub const HIP_SYMBOL_GEN_PACK_B_RDNA4_K64: &str = "prl_hip_gen_pack_b_rdna4_k64";
 
 /// Selects the primary 19-arg dense NoisyGEMM entry point from a verified `.prlkb` entry,
 /// ensuring multi-symbol HSACOs (basis-gather / RDNA4 variants) never displace the 19-arg ABI.
@@ -2179,6 +2187,118 @@ pub fn launch_hip_gen_pack_a_rdna3_k16(
         (&mut arg_out as *mut u64).cast(),
     ];
     // SAFETY: `params` strictly matches `prl_hip_gen_pack_a_rdna3_k16(const uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, int8_t*)`.
+    unsafe { dev.launch_kernel(func, dims, 0, stream, &mut params) }
+}
+
+/// Launches fused `prl_hip_gen_pack_b_rdna3_k16` once per job to generate and pack `B` directly
+/// into RDNA3 Wave32 `16x16` K-panels with zero intermediate `noise_b_t` allocation
+/// (`n % 32 == 0, k % 128 == 0`, power-of-two `rank in 32..=256`).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_hip_gen_pack_b_rdna3_k16(
+    dev: &dyn GpuDevice,
+    jobprep_mod: ModuleHandle,
+    stream: StreamHandle,
+    b_key_buf: DeviceBuf,
+    pairs_b_buf: DeviceBuf,
+    n: u32,
+    k: u32,
+    rank: u32,
+    out_b_packed: DeviceBuf,
+) -> Result<(), HalError> {
+    if n < 32
+        || (n & 31) != 0
+        || k < 128
+        || (k & 127) != 0
+        || !(32..=256).contains(&rank)
+        || !rank.is_power_of_two()
+    {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_gen_pack_b_rdna3_k16 invalid args: n={n} k={k} rank={rank}"
+        )));
+    }
+    let needed = (n as usize) * (k as usize);
+    if out_b_packed.bytes < needed {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_gen_pack_b_rdna3_k16 output buffer too small: {} < {needed}",
+            out_b_packed.bytes
+        )));
+    }
+    let func = dev.get_function(jobprep_mod, HIP_SYMBOL_GEN_PACK_B_RDNA3_K16)?;
+    let dims = LaunchDims {
+        grid: [n >> 5, 1, 1],
+        block: [256, 1, 1],
+    };
+    let mut arg_key = b_key_buf.ptr;
+    let mut arg_pairs = pairs_b_buf.ptr;
+    let mut arg_n = n;
+    let mut arg_k = k;
+    let mut arg_rank = rank;
+    let mut arg_out = out_b_packed.ptr;
+    let mut params: [*mut c_void; 6] = [
+        (&mut arg_key as *mut u64).cast(),
+        (&mut arg_pairs as *mut u64).cast(),
+        (&mut arg_n as *mut u32).cast(),
+        (&mut arg_k as *mut u32).cast(),
+        (&mut arg_rank as *mut u32).cast(),
+        (&mut arg_out as *mut u64).cast(),
+    ];
+    // SAFETY: `params` strictly matches `prl_hip_gen_pack_b_rdna3_k16(const uint32_t*, const uint16_t*, uint32_t, uint32_t, uint32_t, int8_t*)`.
+    unsafe { dev.launch_kernel(func, dims, 0, stream, &mut params) }
+}
+
+/// Launches fused `prl_hip_gen_pack_b_rdna4_k64` once per job to generate and pack `B` directly
+/// into RDNA4 Wave64 `16x64` quad-step K-panels with zero intermediate `noise_b_t` allocation
+/// (`n % 64 == 0, k % 64 == 0`, power-of-two `rank in 32..=256`).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_hip_gen_pack_b_rdna4_k64(
+    dev: &dyn GpuDevice,
+    jobprep_mod: ModuleHandle,
+    stream: StreamHandle,
+    b_key_buf: DeviceBuf,
+    pairs_b_buf: DeviceBuf,
+    n: u32,
+    k: u32,
+    rank: u32,
+    out_b_packed: DeviceBuf,
+) -> Result<(), HalError> {
+    if n < 64
+        || (n & 63) != 0
+        || k < 64
+        || (k & 63) != 0
+        || !(32..=256).contains(&rank)
+        || !rank.is_power_of_two()
+    {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_gen_pack_b_rdna4_k64 invalid args: n={n} k={k} rank={rank}"
+        )));
+    }
+    let needed = (n as usize) * (k as usize);
+    if out_b_packed.bytes < needed {
+        return Err(HalError::InvalidArg(format!(
+            "prl_hip_gen_pack_b_rdna4_k64 output buffer too small: {} < {needed}",
+            out_b_packed.bytes
+        )));
+    }
+    let func = dev.get_function(jobprep_mod, HIP_SYMBOL_GEN_PACK_B_RDNA4_K64)?;
+    let dims = LaunchDims {
+        grid: [n >> 6, 1, 1],
+        block: [256, 1, 1],
+    };
+    let mut arg_key = b_key_buf.ptr;
+    let mut arg_pairs = pairs_b_buf.ptr;
+    let mut arg_n = n;
+    let mut arg_k = k;
+    let mut arg_rank = rank;
+    let mut arg_out = out_b_packed.ptr;
+    let mut params: [*mut c_void; 6] = [
+        (&mut arg_key as *mut u64).cast(),
+        (&mut arg_pairs as *mut u64).cast(),
+        (&mut arg_n as *mut u32).cast(),
+        (&mut arg_k as *mut u32).cast(),
+        (&mut arg_rank as *mut u32).cast(),
+        (&mut arg_out as *mut u64).cast(),
+    ];
+    // SAFETY: `params` strictly matches `prl_hip_gen_pack_b_rdna4_k64(const uint32_t*, const uint16_t*, uint32_t, uint32_t, uint32_t, int8_t*)`.
     unsafe { dev.launch_kernel(func, dims, 0, stream, &mut params) }
 }
 

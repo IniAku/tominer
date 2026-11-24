@@ -10,14 +10,15 @@ use tominer_core::protocol::{ActiveJob, PearlMiningConfig, PearlMiningParams};
 use tominer_core::types::{ActiveGeometrySnapshot, GpuExtendedTelemetry, IterProfileSnapshot};
 use tominer_hal::hip::{
     launch_hip_basis_slice, launch_hip_gen_basis_b, launch_hip_gen_basis_b_rm,
-    launch_hip_gen_pack_a_rdna3_k16, launch_hip_gen_pack_a_rdna4_k64, launch_hip_gen_pairs,
-    launch_hip_pack_b_rdna3_k16, launch_hip_pack_b_rdna4_k64, launch_hip_rdna2_basis_strided_8x16,
-    launch_hip_rdna3_wmma_strided_8x16, launch_hip_rdna4_wmma_w64_strided_8x16,
-    launch_hip_seeds_pack_a, launch_hip_seeds_pack_a_rm, rdna2_basis_a_rm_bytes,
-    rdna2_basis_b_rm_bytes, rdna2_basis_macro_tile_dims, HipBasisSliceArgs,
-    HipRdna2BasisStrided8x16Args, HipWmmaStrided8x16Args, HIP_SYMBOL_GEN_BASIS_B,
-    HIP_SYMBOL_GEN_BASIS_B_RM, HIP_SYMBOL_GEN_PACK_A_RDNA3_K16, HIP_SYMBOL_GEN_PACK_A_RDNA4_K64,
-    HIP_SYMBOL_PACK_B_RDNA3_K16, HIP_SYMBOL_PACK_B_RDNA4_K64, HIP_SYMBOL_RDNA2_BASIS_SLICE,
+    launch_hip_gen_pack_a_rdna3_k16, launch_hip_gen_pack_a_rdna4_k64,
+    launch_hip_gen_pack_b_rdna3_k16, launch_hip_gen_pack_b_rdna4_k64, launch_hip_gen_pairs,
+    launch_hip_rdna2_basis_strided_8x16, launch_hip_rdna3_wmma_strided_8x16,
+    launch_hip_rdna4_wmma_w64_strided_8x16, launch_hip_seeds_pack_a, launch_hip_seeds_pack_a_rm,
+    rdna2_basis_a_rm_bytes, rdna2_basis_b_rm_bytes, rdna2_basis_macro_tile_dims,
+    HipBasisSliceArgs, HipRdna2BasisStrided8x16Args, HipWmmaStrided8x16Args,
+    HIP_SYMBOL_GEN_BASIS_B, HIP_SYMBOL_GEN_BASIS_B_RM, HIP_SYMBOL_GEN_PACK_A_RDNA3_K16,
+    HIP_SYMBOL_GEN_PACK_A_RDNA4_K64, HIP_SYMBOL_GEN_PACK_B_RDNA3_K16,
+    HIP_SYMBOL_GEN_PACK_B_RDNA4_K64, HIP_SYMBOL_GEN_PAIRS, HIP_SYMBOL_RDNA2_BASIS_SLICE,
     HIP_SYMBOL_RDNA2_BASIS_STRIDED_8X16, HIP_SYMBOL_RDNA3_WMMA_STRIDED_8X16,
     HIP_SYMBOL_RDNA4_WMMA_W64_STRIDED_8X16, HIP_SYMBOL_SEEDS_PACK_A_RM,
 };
@@ -260,7 +261,7 @@ pub fn resolve_job_dispatch(
         && p.k % 128 == 0
     {
         let peak_vram = estimate_vram_bytes(&p, false)
-            .saturating_add((p.n as u64).saturating_mul(p.k as u64));
+            .saturating_add((p.search_m() as u64).saturating_mul(p.k as u64));
         if peak_vram <= effective_budget {
             return ResolvedJobDispatch {
                 config: PearlMiningConfig::with_strided_rdna3_8x16(p),
@@ -284,7 +285,7 @@ pub fn resolve_job_dispatch(
         && p.k % 128 == 0
     {
         let peak_vram = estimate_vram_bytes(&p, false)
-            .saturating_add((p.n as u64).saturating_mul(p.k as u64));
+            .saturating_add((p.search_m() as u64).saturating_mul(p.k as u64));
         if peak_vram <= effective_budget {
             return ResolvedJobDispatch {
                 config: PearlMiningConfig::with_strided_rdna4_8x16(p),
@@ -1339,8 +1340,11 @@ impl HipWmmaPackedSlotBufs {
 
 struct HipWmmaPackedJobState {
     wmma_arch: HipWmmaArch,
+    packed_params: PearlMiningParams,
     gemm_fn: FunctionHandle,
     jobprep_mod: ModuleHandle,
+    b_seed_buf: DeviceBuf,
+    pairs_b_buf: DeviceBuf,
     bound_le_buf: DeviceBuf,
     b_packed_buf: DeviceBuf,
     /// Device-VRAM cancel epoch mirror (avoids uncached host-PCIe coherent atomic stalls
@@ -1355,78 +1359,65 @@ impl HipWmmaPackedJobState {
         dev: &dyn GpuDevice,
         lane: &dyn CompiledLane,
         shadow_stream: StreamHandle,
-        gpu_job: &mut PreparedGpuJob,
+        gpu_job: &PreparedGpuJob,
         target_be: &[u8; 32],
         wmma_arch: HipWmmaArch,
     ) -> Result<Self, SelfTestError> {
         let p = gpu_job.params;
-        let (gemm_sym, pack_b_sym, gen_a_sym) = match wmma_arch {
+        let (gemm_sym, gen_b_sym, gen_a_sym) = match wmma_arch {
             HipWmmaArch::Rdna3 => (
                 HIP_SYMBOL_RDNA3_WMMA_STRIDED_8X16,
-                HIP_SYMBOL_PACK_B_RDNA3_K16,
+                HIP_SYMBOL_GEN_PACK_B_RDNA3_K16,
                 HIP_SYMBOL_GEN_PACK_A_RDNA3_K16,
             ),
             HipWmmaArch::Rdna4 => (
                 HIP_SYMBOL_RDNA4_WMMA_W64_STRIDED_8X16,
-                HIP_SYMBOL_PACK_B_RDNA4_K64,
+                HIP_SYMBOL_GEN_PACK_B_RDNA4_K64,
                 HIP_SYMBOL_GEN_PACK_A_RDNA4_K64,
             ),
         };
         let gemm_fn = dev.get_function(lane.gemm_module(), gemm_sym)?;
         let jobprep_mod = lane.jobprep_module();
-        let _ = dev.get_function(jobprep_mod, pack_b_sym)?;
+        let _ = dev.get_function(jobprep_mod, gen_b_sym)?;
         let _ = dev.get_function(jobprep_mod, gen_a_sym)?;
+        let _ = dev.get_function(jobprep_mod, HIP_SYMBOL_GEN_PAIRS)?;
 
         let b_packed_bytes = (p.n as usize)
             .checked_mul(p.k as usize)
             .ok_or_else(|| SelfTestError::InvalidGeometry("HipWmmaPacked b_packed overflow".into()))?;
-        let bound_le_buf = dev.alloc_device(32, 64)?;
+        let b_seed_buf = dev.alloc_device(32, 64)?;
+        let pairs_b_buf = match dev.alloc_device(((p.k as usize) * 2).max(64), 64) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = dev.free_device(b_seed_buf);
+                return Err(e.into());
+            }
+        };
+        let bound_le_buf = match dev.alloc_device(32, 64) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = dev.free_device(pairs_b_buf);
+                let _ = dev.free_device(b_seed_buf);
+                return Err(e.into());
+            }
+        };
         let b_packed_buf = match dev.alloc_device(b_packed_bytes.max(64), 256) {
             Ok(b) => b,
             Err(e) => {
                 let _ = dev.free_device(bound_le_buf);
+                let _ = dev.free_device(pairs_b_buf);
+                let _ = dev.free_device(b_seed_buf);
                 return Err(e.into());
             }
         };
-
-        // Pack dense `noise_b_t` once per job into K-panels, sync `shadow_stream`, then
-        // immediately free raw `noise_b_t` + `noise_a` to cut steady-state VRAM from ~4.3 GiB
-        // down to ~2.1 GiB on 8 GiB cards (RX 7600 / RX 9060 XT).
-        if !is_mock_dev(dev) {
-            let pack_res = match wmma_arch {
-                HipWmmaArch::Rdna3 => launch_hip_pack_b_rdna3_k16(
-                    dev,
-                    jobprep_mod,
-                    shadow_stream,
-                    gpu_job.noise_b_t_buf,
-                    p.n,
-                    p.k,
-                    b_packed_buf,
-                ),
-                HipWmmaArch::Rdna4 => launch_hip_pack_b_rdna4_k64(
-                    dev,
-                    jobprep_mod,
-                    shadow_stream,
-                    gpu_job.noise_b_t_buf,
-                    p.n,
-                    p.k,
-                    b_packed_buf,
-                ),
-            };
-            if let Err(e) = pack_res.and_then(|()| dev.stream_synchronize(shadow_stream)) {
-                let _ = dev.free_device(b_packed_buf);
-                let _ = dev.free_device(bound_le_buf);
-                return Err(e.into());
-            }
-        }
-        gpu_job.release_noise_b_t(dev);
-        gpu_job.release_noise_a(dev);
 
         let slot0 = match HipWmmaPackedSlotBufs::alloc(dev, &p, 1, PIPELINE_HIT_RING_CAP) {
             Ok(s) => s,
             Err(e) => {
                 let _ = dev.free_device(b_packed_buf);
                 let _ = dev.free_device(bound_le_buf);
+                let _ = dev.free_device(pairs_b_buf);
+                let _ = dev.free_device(b_seed_buf);
                 return Err(e.into());
             }
         };
@@ -1436,6 +1427,8 @@ impl HipWmmaPackedJobState {
                 slot0.free_all(dev);
                 let _ = dev.free_device(b_packed_buf);
                 let _ = dev.free_device(bound_le_buf);
+                let _ = dev.free_device(pairs_b_buf);
+                let _ = dev.free_device(b_seed_buf);
                 return Err(e.into());
             }
         };
@@ -1447,25 +1440,83 @@ impl HipWmmaPackedJobState {
                 slot0.free_all(dev);
                 let _ = dev.free_device(b_packed_buf);
                 let _ = dev.free_device(bound_le_buf);
+                let _ = dev.free_device(pairs_b_buf);
+                let _ = dev.free_device(b_seed_buf);
                 return Err(e.into());
             }
         };
 
         let state = Self {
             wmma_arch,
+            packed_params: p,
             gemm_fn,
             jobprep_mod,
+            b_seed_buf,
+            pairs_b_buf,
             bound_le_buf,
             b_packed_buf,
             cancel_epoch_dev,
             cancel_epoch_synced: None,
             slots: [slot0, slot1],
         };
-        if let Err(e) = state.upload_bound(dev, shadow_stream, gpu_job, target_be) {
+        if let Err(e) = state.rebind_job(dev, shadow_stream, gpu_job, target_be) {
             state.free_all(dev);
             return Err(e);
         }
         Ok(state)
+    }
+
+    /// Generates `b_packed_buf` directly from `gpu_job.b_noise_seed` (fused `gen_pack_b`, zero
+    /// intermediate `noise_b_t` allocation) and uploads `bound_le_buf`. Reuses all existing VRAM
+    /// allocations across same-geometry job switches for sub-100 ms bind latency.
+    fn rebind_job(
+        &self,
+        dev: &dyn GpuDevice,
+        shadow_stream: StreamHandle,
+        gpu_job: &PreparedGpuJob,
+        target_be: &[u8; 32],
+    ) -> Result<(), SelfTestError> {
+        let p = gpu_job.params;
+        self.upload_bound(dev, shadow_stream, gpu_job, target_be)?;
+        if !is_mock_dev(dev) {
+            dev.memcpy_htod_async(self.b_seed_buf, &gpu_job.b_noise_seed, shadow_stream)?;
+            launch_hip_gen_pairs(
+                dev,
+                self.jobprep_mod,
+                shadow_stream,
+                self.b_seed_buf,
+                true,
+                p.k,
+                p.rank,
+                self.pairs_b_buf,
+            )?;
+            match self.wmma_arch {
+                HipWmmaArch::Rdna3 => launch_hip_gen_pack_b_rdna3_k16(
+                    dev,
+                    self.jobprep_mod,
+                    shadow_stream,
+                    self.b_seed_buf,
+                    self.pairs_b_buf,
+                    p.n,
+                    p.k,
+                    p.rank,
+                    self.b_packed_buf,
+                )?,
+                HipWmmaArch::Rdna4 => launch_hip_gen_pack_b_rdna4_k64(
+                    dev,
+                    self.jobprep_mod,
+                    shadow_stream,
+                    self.b_seed_buf,
+                    self.pairs_b_buf,
+                    p.n,
+                    p.k,
+                    p.rank,
+                    self.b_packed_buf,
+                )?,
+            }
+            dev.stream_synchronize(shadow_stream)?;
+        }
+        Ok(())
     }
 
     fn upload_bound(
@@ -1607,6 +1658,8 @@ impl HipWmmaPackedJobState {
         let _ = dev.free_device(self.cancel_epoch_dev);
         let _ = dev.free_device(self.b_packed_buf);
         let _ = dev.free_device(self.bound_le_buf);
+        let _ = dev.free_device(self.pairs_b_buf);
+        let _ = dev.free_device(self.b_seed_buf);
     }
 }
 
@@ -2129,6 +2182,105 @@ impl GpuExecutionPipeline {
             return Ok(false);
         }
 
+        // Fast-path in-place rebind for `HipWmmaPacked`: when pool geometry is unchanged across a
+        // new block/job, keep the existing `2 GiB` `b_packed_buf` + slot allocations and run fused
+        // `gen_pack_b` directly in-place (cuts job switch from ~3 s down to ~30-80 ms on WDDM).
+        if self.pool_params == Some(raw_pool_params) {
+            let can_reuse_wmma = matches!(
+                self.backend_state,
+                Some(BackendJobState::HipWmmaPacked(_))
+            ) && self.active_gpu_job.is_some();
+            if can_reuse_wmma {
+                let prev_gj = self.active_gpu_job.as_ref().unwrap();
+                let prev_params = prev_gj.params;
+                let prev_rows_spec = Some(prev_gj.config.rows_pattern.to_spec());
+                let prev_cols_spec = Some(prev_gj.config.cols_pattern.to_spec());
+                let _ = dev.stream_synchronize(active_stream);
+                let _ = dev.stream_synchronize(shadow_stream);
+                self.in_flight = None;
+                self.prepared = [None, None];
+                if let Some(ref mut g) = self.graphs {
+                    g.invalidate_all();
+                }
+                self.graphs_epoch = None;
+                self.submitted_nonces.clear();
+                self.pending_tuner_reconfig = false;
+
+                let opts = JobPrepOptions {
+                    cert_version: job.cert_version,
+                    verify_merkle_parity: false,
+                    rows_pattern_spec: prev_rows_spec,
+                    cols_pattern_spec: prev_cols_spec,
+                    compact128: false,
+                    basis_only: true,
+                    use_base_fill_63: false,
+                };
+                if let Ok(prep) = prepare_gpu_job_with_options(
+                    dev,
+                    lane.jobprep_module(),
+                    shadow_stream,
+                    &job.header_76b,
+                    prev_params,
+                    opts,
+                ) {
+                    let rebind_ok = match self.backend_state.as_mut() {
+                        Some(BackendJobState::HipWmmaPacked(w))
+                            if w.packed_params == prev_params =>
+                        {
+                            w.rebind_job(dev, shadow_stream, &prep, &job.target_be)
+                        }
+                        _ => Err(SelfTestError::InvalidGeometry("state mismatch".into())),
+                    };
+                    match rebind_ok {
+                        Ok(()) => {
+                            let root_a = prep.root_a;
+                            let root_b = prep.root_b;
+                            if let Some(old_gj) = self.active_gpu_job.replace(prep) {
+                                old_gj.free_all(dev);
+                            }
+                            let eff_job = {
+                                let mut j = job;
+                                j.params = prev_params;
+                                std::sync::Arc::new(j)
+                            };
+                            let frame = std::sync::Arc::new(FrozenNonceFrame {
+                                job_generation: eff_job.job_generation,
+                                job_id: eff_job.job_id.clone(),
+                                header_hash: compute_header_hash(&eff_job.header_76b),
+                                params: prev_params,
+                                root_a,
+                                root_b,
+                            });
+                            self.active_frame = Some(frame);
+                            self.active_job = Some(eff_job);
+                            let (batch, chunks) = self
+                                .tuner
+                                .as_ref()
+                                .map(|t| (t.batch_size(), t.row_chunk_count()))
+                                .unwrap_or((1, 1));
+                            info!(
+                                pci = %dev.identity().pci_bdf,
+                                mode = "hip-wmma-packed",
+                                in_place = true,
+                                m = prev_params.m,
+                                n = prev_params.n,
+                                k = prev_params.k,
+                                tile = format_args!("{}x{}", prev_params.rows_pattern, prev_params.cols_pattern),
+                                batch,
+                                chunks,
+                                "rebound GPU job geometry (in-place fused gen_pack_b)"
+                            );
+                            return Ok(true);
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "in-place HipWmmaPacked rebind failed; performing full rebind");
+                            prep.free_all(dev);
+                        }
+                    }
+                }
+            }
+        }
+
         self.clear_job(dev, active_stream, shadow_stream);
         self.pool_params = Some(raw_pool_params);
 
@@ -2155,11 +2307,14 @@ impl GpuExecutionPipeline {
             rows_pattern_spec: dispatch.config.rows_pattern_spec.clone(),
             cols_pattern_spec: dispatch.config.cols_pattern_spec.clone(),
             compact128: dispatch.mode == ActiveDispatchMode::CudaCompact128,
-            basis_only: dispatch.mode == ActiveDispatchMode::HipRdna2Basis,
+            basis_only: matches!(
+                dispatch.mode,
+                ActiveDispatchMode::HipRdna2Basis | ActiveDispatchMode::HipWmmaPacked
+            ),
             use_base_fill_63: is_rdna2_strided,
         };
 
-        let mut prep = prepare_gpu_job_with_options(
+        let prep = prepare_gpu_job_with_options(
             dev,
             lane.jobprep_module(),
             shadow_stream,
@@ -2289,7 +2444,7 @@ impl GpuExecutionPipeline {
                     dev,
                     lane,
                     shadow_stream,
-                    &mut prep,
+                    &prep,
                     &job.target_be,
                     wmma_arch,
                 ) {
@@ -4190,5 +4345,150 @@ mod tests {
         pipe.teardown(dev.as_ref(), active_stream, shadow_stream);
         dev.destroy_stream(shadow_stream).unwrap();
         dev.destroy_stream(active_stream).unwrap();
+    }
+
+    #[test]
+    fn live_hip_fused_gen_pack_b_rdna3_and_rdna4_bit_exact_parity() {
+        use tominer_hal::hip::{
+            launch_hip_gen_pack_b_rdna3_k16, launch_hip_gen_pack_b_rdna4_k64,
+            launch_hip_pack_b_rdna3_k16, launch_hip_pack_b_rdna4_k64, HipBackend,
+        };
+        use tominer_hal::{ComputeBackend, StreamPriority, VerifiedBundle};
+
+        let bundle_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/prlkb/tominer-hip.prlkb");
+        if !bundle_path.is_file() {
+            eprintln!("skipping fused gen_pack_b parity test (bundle absent)");
+            return;
+        }
+        let Ok(backend) = HipBackend::load() else {
+            eprintln!("skipping fused gen_pack_b parity test (HIP unavailable)");
+            return;
+        };
+        let Ok(devs) = backend.enumerate_devices() else {
+            return;
+        };
+        if devs.is_empty() {
+            return;
+        }
+        let bundle = VerifiedBundle::from_file(&bundle_path).expect("verify hip bundle");
+        let dev = backend.open_device(&devs[0]).expect("open HIP device 0");
+        let stream = dev.create_stream(StreamPriority::Low).expect("stream");
+        let clock = dev.probe_loaded_clocks(stream).unwrap_or_default();
+        let lane = dev.load_lane(&bundle, clock, None).expect("load HIP lane");
+
+        let p = PearlMiningParams {
+            m: 129,
+            n: 256,
+            k: 2_048,
+            rank: 128,
+            rows_pattern: 8,
+            cols_pattern: 16,
+        };
+        let header = [0x5Au8; 76];
+        let dense_job = prepare_gpu_job_with_options(
+            dev.as_ref(),
+            lane.jobprep_module(),
+            stream,
+            &header,
+            p,
+            JobPrepOptions {
+                cert_version: 3,
+                verify_merkle_parity: false,
+                ..Default::default()
+            },
+        )
+        .expect("prepare dense reference job");
+
+        let n_bytes = (p.n as usize) * (p.k as usize);
+        let b_seed_buf = dev.alloc_device(32, 64).unwrap();
+        let pairs_b_buf = dev.alloc_device((p.k as usize) * 2, 64).unwrap();
+        let ref_buf = dev.alloc_device(n_bytes, 256).unwrap();
+        let fused_buf = dev.alloc_device(n_bytes, 256).unwrap();
+
+        dev.memcpy_htod_async(b_seed_buf, &dense_job.b_noise_seed, stream)
+            .unwrap();
+        launch_hip_gen_pairs(
+            dev.as_ref(),
+            lane.jobprep_module(),
+            stream,
+            b_seed_buf,
+            true,
+            p.k,
+            p.rank,
+            pairs_b_buf,
+        )
+        .unwrap();
+
+        // 1. RDNA3 K=16 panel layout parity
+        launch_hip_pack_b_rdna3_k16(
+            dev.as_ref(),
+            lane.jobprep_module(),
+            stream,
+            dense_job.noise_b_t_buf,
+            p.n,
+            p.k,
+            ref_buf,
+        )
+        .unwrap();
+        launch_hip_gen_pack_b_rdna3_k16(
+            dev.as_ref(),
+            lane.jobprep_module(),
+            stream,
+            b_seed_buf,
+            pairs_b_buf,
+            p.n,
+            p.k,
+            p.rank,
+            fused_buf,
+        )
+        .unwrap();
+        dev.stream_synchronize(stream).unwrap();
+        let mut ref_host = vec![0u8; n_bytes];
+        let mut fused_host = vec![0u8; n_bytes];
+        dev.memcpy_dtoh(&mut ref_host, ref_buf).unwrap();
+        dev.memcpy_dtoh(&mut fused_host, fused_buf).unwrap();
+        assert_eq!(
+            ref_host, fused_host,
+            "prl_hip_gen_pack_b_rdna3_k16 must match expand_noise + pack_b_rdna3_k16 bit-for-bit"
+        );
+
+        // 2. RDNA4 K=64 quad-step panel layout parity
+        launch_hip_pack_b_rdna4_k64(
+            dev.as_ref(),
+            lane.jobprep_module(),
+            stream,
+            dense_job.noise_b_t_buf,
+            p.n,
+            p.k,
+            ref_buf,
+        )
+        .unwrap();
+        launch_hip_gen_pack_b_rdna4_k64(
+            dev.as_ref(),
+            lane.jobprep_module(),
+            stream,
+            b_seed_buf,
+            pairs_b_buf,
+            p.n,
+            p.k,
+            p.rank,
+            fused_buf,
+        )
+        .unwrap();
+        dev.stream_synchronize(stream).unwrap();
+        dev.memcpy_dtoh(&mut ref_host, ref_buf).unwrap();
+        dev.memcpy_dtoh(&mut fused_host, fused_buf).unwrap();
+        assert_eq!(
+            ref_host, fused_host,
+            "prl_hip_gen_pack_b_rdna4_k64 must match expand_noise + pack_b_rdna4_k64 bit-for-bit"
+        );
+
+        let _ = dev.free_device(fused_buf);
+        let _ = dev.free_device(ref_buf);
+        let _ = dev.free_device(pairs_b_buf);
+        let _ = dev.free_device(b_seed_buf);
+        dense_job.free_all(dev.as_ref());
+        dev.destroy_stream(stream).unwrap();
     }
 }

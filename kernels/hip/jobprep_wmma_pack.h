@@ -43,6 +43,26 @@ __device__ __forceinline__ uint32_t wmma_pack_diff_i8x4_u16(
          | (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(d3))) << 24);
 }
 
+__device__ __forceinline__ uint32_t wmma_pack_diff_i8x4_packed16(
+    const int8_t*   __restrict__ u_row,
+    const uint16_t* __restrict__ pairs,
+    uint32_t                     c_base
+) {
+    uint32_t p0 = pairs[c_base + 0u];
+    uint32_t p1 = pairs[c_base + 1u];
+    uint32_t p2 = pairs[c_base + 2u];
+    uint32_t p3 = pairs[c_base + 3u];
+    int32_t d0 = static_cast<int32_t>(u_row[p0 & 0xFFu]) - static_cast<int32_t>(u_row[p0 >> 8]);
+    int32_t d1 = static_cast<int32_t>(u_row[p1 & 0xFFu]) - static_cast<int32_t>(u_row[p1 >> 8]);
+    int32_t d2 = static_cast<int32_t>(u_row[p2 & 0xFFu]) - static_cast<int32_t>(u_row[p2 >> 8]);
+    int32_t d3 = static_cast<int32_t>(u_row[p3 & 0xFFu]) - static_cast<int32_t>(u_row[p3 >> 8]);
+
+    return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(d0)))
+         | (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(d1))) << 8)
+         | (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(d2))) << 16)
+         | (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(d3))) << 24);
+}
+
 }  // namespace pearl
 }  // namespace tominer
 
@@ -405,6 +425,172 @@ void prl_hip_gen_pack_a_rdna4_k64(
             uint32_t in_chunk  = (m16_in_16 << 6) + l64;
             dst_u4[chunk_off + in_chunk] = packed;
         }
+        __syncthreads();
+    }
+}
+
+// =============================================================================
+// 3. Fused Once-Per-Job `B` Noise Generator + K-Panel Packers (Zero Intermediate `noise_b_t`)
+// =============================================================================
+
+// Fused once-per-job `B` noise generator (`base_fill = 0`, bit-exact with
+// `prl_jobprep_expand_noise(is_b=1)` + `prl_hip_pack_b_rdna3_k16`) writing directly into
+// RDNA3 Wave32 `16x16` K-panels (`out_b_packed`, `n * k` bytes) with zero intermediate `noise_b_t`.
+//
+// `pairs_b` is produced once per job by `prl_hip_gen_pairs(b_key_words, is_b=1, k, rank, pairs_b)`.
+// Constraints: `n % 32 == 0`, `k % 128 == 0`, power-of-two `rank` in `32..=256` (standard: `128`).
+// Launch:      grid = (n / 32, 1, 1), block = (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256, 2)
+void prl_hip_gen_pack_b_rdna3_k16(
+    const uint32_t* __restrict__ b_key_words,  // [8] LE u32 words (`b_noise_seed`)
+    const uint16_t* __restrict__ pairs_b,      // [k] packed `pos | (neg << 8)`
+    uint32_t                     n,
+    uint32_t                     k,
+    uint32_t                     rank,
+    int8_t*         __restrict__ out_b_packed
+) {
+    uint32_t n32     = blockIdx.x;
+    uint32_t num_n32 = n >> 5;
+    uint32_t num_k16 = k >> 4;
+    if (n32 >= num_n32 || (n & 31u) != 0u || (k & 127u) != 0u
+        || rank < 32u || rank > 256u || (rank & (rank - 1u)) != 0u) {
+        return;
+    }
+
+    __shared__ uint32_t s_key[8];
+    __shared__ alignas(16) int8_t s_u[32][256];  // 8 KiB: uniform basis for 32 cols (`rank <= 256`)
+    __shared__ uint16_t s_pairs[128];            // 256 B: sparse `(pos, neg)` pairs for K=128
+
+    uint32_t tid = threadIdx.x; // 0..255
+    if (tid < 8u) {
+        s_key[tid] = b_key_words[tid];
+    }
+    __syncthreads();
+
+    // 1. Expand uniform basis `U_B` for all 32 columns in this strip (`is_b = 1`, `prepend_index = 0`).
+    uint32_t hashes_per_col = rank >> 5;
+    uint32_t hashes_shift   = static_cast<uint32_t>(__ffs(static_cast<int>(hashes_per_col)) - 1);
+    uint32_t hashes_mask    = hashes_per_col - 1u;
+    uint32_t total_u_hashes = hashes_per_col << 5; // 32 * (rank / 32)
+    uint32_t col_base       = n32 << 5;
+    for (uint32_t idx = tid; idx < total_u_hashes; idx += 256u) {
+        uint32_t c_local = idx >> hashes_shift;
+        uint32_t h       = idx & hashes_mask;
+        uint32_t blk_idx = ((col_base + c_local) << hashes_shift) + h;
+        uint32_t digest[8];
+        tominer::pearl::get_random_hash_words(blk_idx, 1u, s_key, 0u, digest);
+        uint32_t* dst32 = reinterpret_cast<uint32_t*>(&s_u[c_local][h << 5]);
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            dst32[w] = tominer::pearl::pack_uniform_i8x4(digest[w]);
+        }
+    }
+    __syncthreads();
+
+    // 2. Sweep `K` in `K=128` chunks (`8 x K16` x `32` cols = `256` threads x `uint4` = 4 KiB coalesced).
+    uint32_t wr_k16   = tid >> 5;   // 0..7
+    uint32_t wr_col32 = tid & 31u;  // 0..31 (`n_i = wr_col32 >> 4`, `col16 = wr_col32 & 15`)
+    uint32_t c0       = wr_k16 << 4;
+    const int8_t* u_col = s_u[wr_col32];
+    uint4* dst_u4 = reinterpret_cast<uint4*>(out_b_packed);
+    uint64_t strip_base_k16 = static_cast<uint64_t>(n32) * static_cast<uint64_t>(num_k16);
+    uint32_t num_k128 = k >> 7;
+
+    for (uint32_t k128 = 0u; k128 < num_k128; ++k128) {
+        if (tid < 128u) {
+            s_pairs[tid] = pairs_b[(k128 << 7) + tid];
+        }
+        __syncthreads();
+
+        uint4 packed;
+        packed.x = tominer::pearl::wmma_pack_diff_i8x4_packed16(u_col, s_pairs, c0 + 0u);
+        packed.y = tominer::pearl::wmma_pack_diff_i8x4_packed16(u_col, s_pairs, c0 + 4u);
+        packed.z = tominer::pearl::wmma_pack_diff_i8x4_packed16(u_col, s_pairs, c0 + 8u);
+        packed.w = tominer::pearl::wmma_pack_diff_i8x4_packed16(u_col, s_pairs, c0 + 12u);
+
+        uint64_t dst_panel = (strip_base_k16 + (static_cast<uint64_t>(k128) << 3)) << 5;
+        dst_u4[dst_panel + tid] = packed;
+        __syncthreads();
+    }
+}
+
+// Fused once-per-job `B` noise generator (`base_fill = 0`, bit-exact with
+// `prl_jobprep_expand_noise(is_b=1)` + `prl_hip_pack_b_rdna4_k64`) writing directly into
+// RDNA4 Wave64 `16x64` quad-step K-panels (`out_b_packed`, `n * k` bytes) with zero intermediate `noise_b_t`.
+//
+// `pairs_b` is produced once per job by `prl_hip_gen_pairs(b_key_words, is_b=1, k, rank, pairs_b)`.
+// Constraints: `n % 64 == 0`, `k % 64 == 0`, power-of-two `rank` in `32..=256` (standard: `128`).
+// Launch:      grid = (n / 64, 1, 1), block = (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256, 2)
+void prl_hip_gen_pack_b_rdna4_k64(
+    const uint32_t* __restrict__ b_key_words,  // [8] LE u32 words (`b_noise_seed`)
+    const uint16_t* __restrict__ pairs_b,      // [k] packed `pos | (neg << 8)`
+    uint32_t                     n,
+    uint32_t                     k,
+    uint32_t                     rank,
+    int8_t*         __restrict__ out_b_packed
+) {
+    uint32_t n64     = blockIdx.x;
+    uint32_t num_n64 = n >> 6;
+    uint32_t num_k64 = k >> 6;
+    if (n64 >= num_n64 || (n & 63u) != 0u || (k & 63u) != 0u
+        || rank < 32u || rank > 256u || (rank & (rank - 1u)) != 0u) {
+        return;
+    }
+
+    __shared__ uint32_t s_key[8];
+    __shared__ alignas(16) int8_t s_u[64][256];  // 16 KiB: uniform basis for 64 cols (`rank <= 256`)
+    __shared__ uint16_t s_pairs[64];             // 128 B: sparse `(pos, neg)` pairs for K=64
+
+    uint32_t tid = threadIdx.x; // 0..255
+    if (tid < 8u) {
+        s_key[tid] = b_key_words[tid];
+    }
+    __syncthreads();
+
+    // 1. Expand uniform basis `U_B` for all 64 columns in this strip (`is_b = 1`, `prepend_index = 0`).
+    uint32_t hashes_per_col = rank >> 5;
+    uint32_t hashes_shift   = static_cast<uint32_t>(__ffs(static_cast<int>(hashes_per_col)) - 1);
+    uint32_t hashes_mask    = hashes_per_col - 1u;
+    uint32_t total_u_hashes = hashes_per_col << 6; // 64 * (rank / 32)
+    uint32_t col_base       = n64 << 6;
+    for (uint32_t idx = tid; idx < total_u_hashes; idx += 256u) {
+        uint32_t c_local = idx >> hashes_shift;
+        uint32_t h       = idx & hashes_mask;
+        uint32_t blk_idx = ((col_base + c_local) << hashes_shift) + h;
+        uint32_t digest[8];
+        tominer::pearl::get_random_hash_words(blk_idx, 1u, s_key, 0u, digest);
+        uint32_t* dst32 = reinterpret_cast<uint32_t*>(&s_u[c_local][h << 5]);
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            dst32[w] = tominer::pearl::pack_uniform_i8x4(digest[w]);
+        }
+    }
+    __syncthreads();
+
+    // 2. Sweep `K` in `K=64` quad-step chunks (`4` `16x64` panels = `256` threads x `uint4` = 4 KiB coalesced).
+    uint32_t n_i       = tid >> 6;  // 0..3
+    uint32_t l64       = tid & 63u; // 0..63 (Wave64 lane)
+    uint32_t col64     = (n_i << 4) | (l64 & 15u);
+    uint32_t k_quarter = (((l64 >> 4) & 1u) << 3) | ((l64 >> 5) << 2); // 0, 8, 4, 12
+    const int8_t* u_col = s_u[col64];
+    uint4* dst_u4 = reinterpret_cast<uint4*>(out_b_packed);
+    uint64_t strip_base_k64 = static_cast<uint64_t>(n64) * static_cast<uint64_t>(num_k64);
+
+    for (uint32_t k64 = 0u; k64 < num_k64; ++k64) {
+        if (tid < 64u) {
+            s_pairs[tid] = pairs_b[(k64 << 6) + tid];
+        }
+        __syncthreads();
+
+        uint4 packed;
+        packed.x = tominer::pearl::wmma_pack_diff_i8x4_packed16(u_col, s_pairs, 0u  + k_quarter);
+        packed.y = tominer::pearl::wmma_pack_diff_i8x4_packed16(u_col, s_pairs, 16u + k_quarter);
+        packed.z = tominer::pearl::wmma_pack_diff_i8x4_packed16(u_col, s_pairs, 32u + k_quarter);
+        packed.w = tominer::pearl::wmma_pack_diff_i8x4_packed16(u_col, s_pairs, 48u + k_quarter);
+
+        uint64_t chunk_u4 = (strip_base_k64 + k64) << 8;
+        dst_u4[chunk_u4 + tid] = packed;
         __syncthreads();
     }
 }

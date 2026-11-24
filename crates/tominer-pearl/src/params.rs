@@ -222,9 +222,9 @@ fn try_scale_n_to_fit(
     None
 }
 
-/// Scales `N` downward in 256-col steps for RDNA3/4 packed-WMMA, accounting for transient
-/// `noise_b_t` + `b_packed` (`2 * N * K`) coexistence during one-shot `pack_b` before `noise_b_t`
-/// is released (leaving `~2.1 GiB` steady-state on `Main8192`).
+/// Scales `N` downward in 256-col steps for RDNA3/4 fused packed-WMMA (`prl_hip_gen_pack_b_*`),
+/// which generates `b_packed` directly (`N * K` bytes, zero intermediate `noise_b_t`) plus
+/// double-buffered `a_packed` (`2 * search_m * K`) and Merkle leaf workspace (`~2.2 GiB` peak on `Main8192`).
 fn try_scale_n_to_fit_wmma_packed(
     mut base: PearlMiningParams,
     n_min: u32,
@@ -235,11 +235,10 @@ fn try_scale_n_to_fit_wmma_packed(
     while n >= n_min.max(step) {
         base.n = n;
         if base.validate().is_ok() {
-            let dense_est = estimate_vram_bytes(&base, false);
-            let packed_b_bytes = (base.n as u64).saturating_mul(base.k as u64);
-            let peak_est = dense_est.saturating_add(packed_b_bytes);
-            if peak_est <= budget {
-                return Some((base, peak_est));
+            let est = estimate_vram_bytes(&base, false)
+                .saturating_add((base.search_m() as u64).saturating_mul(base.k as u64));
+            if est <= budget {
+                return Some((base, est));
             }
         }
         if n == step || n <= n_min {
@@ -581,7 +580,7 @@ mod tests {
         assert!(constrained.params().n < 262_144);
         assert!(constrained.estimated_vram_bytes <= 1_200 * 1024 * 1024);
 
-        // Tight vram_budget_mib (2500 MiB) on RDNA3 scales N down so transient pack_b never OOMs.
+        // Tight vram_budget_mib (1500 MiB) on RDNA3 scales N down so fused gen_pack_b never OOMs.
         let r3_tight = select_auto_geometry(
             GpuArch::AmdGfx {
                 major: 11,
@@ -589,13 +588,13 @@ mod tests {
                 stepping: 2,
             },
             8 * 1024 * 1024 * 1024,
-            Some(2_500),
+            Some(1_500),
             false,
         );
         assert!(r3_tight.params().validate().is_ok());
         assert!(r3_tight.config.is_strided_rdna3_8x16());
         assert!(r3_tight.params().n < 262_144);
         assert_eq!(r3_tight.params().n % 256, 0);
-        assert!(r3_tight.estimated_vram_bytes <= 2_500 * 1024 * 1024);
+        assert!(r3_tight.estimated_vram_bytes <= 1_500 * 1024 * 1024);
     }
 }
