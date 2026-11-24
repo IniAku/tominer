@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 
 use base64::engine::general_purpose::STANDARD as B64_STANDARD;
 use base64::Engine;
+use bincode::Options;
 use bytes::BytesMut;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -25,6 +26,10 @@ pub const MAX_INBOUND_LINE_BYTES: usize = 1_048_576;
 /// Accommodates uncompressed (`ProofEncoding::Raw`) `K=32768` proofs (`~934 KiB`) as well as
 /// compressed (`zstd`/`gzip`) proofs while still bounding memory allocation.
 pub const MAX_SUBMIT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Hard maximum decompressed `PlainProof` byte size (`4 MiB`) to defeat zstd/gzip decompression
+/// bombs and `bincode` OOM allocations.
+pub const MAX_DECOMPRESSED_BYTES: usize = MAX_SUBMIT_BYTES;
 
 /// Maximum consecutive unparseable JSON lines before tearing down a Stratum session.
 pub const MAX_CONSECUTIVE_JSON_ERRORS: usize = 3;
@@ -121,10 +126,16 @@ impl<R: AsyncRead + Unpin> BoundedLineReader<R> {
                 if self.buf.is_empty() {
                     return Ok(None);
                 }
+                if self.buf.len() > self.max_line_bytes {
+                    return Err(CodecError::FrameTooLarge);
+                }
                 let remaining = self.buf.split();
                 let mut slice = remaining.as_ref();
                 if slice.last() == Some(&b'\r') {
                     slice = &slice[..slice.len() - 1];
+                }
+                if slice.len() > self.max_line_bytes {
+                    return Err(CodecError::FrameTooLarge);
                 }
                 return decode_utf8_bytes(slice).map(Some);
             }
@@ -611,6 +622,22 @@ pub fn encode_plain_proof(
     Ok(B64_STANDARD.encode(compressed))
 }
 
+fn decompress_bounded<R: Read>(mut reader: R, codec_name: &str) -> Result<Vec<u8>, CodecError> {
+    let mut out = Vec::new();
+    let limit = (MAX_DECOMPRESSED_BYTES as u64).saturating_add(1);
+    reader
+        .by_ref()
+        .take(limit)
+        .read_to_end(&mut out)
+        .map_err(|e| CodecError::ProofDecode(format!("{codec_name} decode failed: {e}")))?;
+    if out.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(CodecError::ProofDecode(format!(
+            "{codec_name} decompressed payload exceeded {MAX_DECOMPRESSED_BYTES} byte limit"
+        )));
+    }
+    Ok(out)
+}
+
 /// Decodes a base64-encoded compressed `PlainProof` (inverse of [`encode_plain_proof`]).
 pub fn decode_plain_proof(
     encoded_b64: &str,
@@ -628,18 +655,22 @@ pub fn decode_plain_proof(
 
     let raw = match encoding {
         ProofEncoding::Raw => compressed,
-        ProofEncoding::Zstd => zstd::decode_all(compressed.as_slice())
-            .map_err(|e| CodecError::ProofDecode(format!("zstd decode failed: {e}")))?,
+        ProofEncoding::Zstd => {
+            let dec = zstd::stream::read::Decoder::new(compressed.as_slice())
+                .map_err(|e| CodecError::ProofDecode(format!("zstd decode failed: {e}")))?;
+            decompress_bounded(dec, "zstd")?
+        }
         ProofEncoding::Gzip => {
-            let mut dec = GzDecoder::new(compressed.as_slice());
-            let mut out = Vec::new();
-            dec.read_to_end(&mut out)
-                .map_err(|e| CodecError::ProofDecode(format!("gzip decode failed: {e}")))?;
-            out
+            let dec = GzDecoder::new(compressed.as_slice());
+            decompress_bounded(dec, "gzip")?
         }
     };
 
-    let proof: PlainProof = bincode::deserialize(&raw)
+    let proof: PlainProof = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(MAX_DECOMPRESSED_BYTES as u64)
+        .deserialize(&raw)
         .map_err(|e| CodecError::ProofDecode(format!("bincode deserialize failed: {e}")))?;
     proof.validate_structure()?;
     Ok(proof)
@@ -887,5 +918,32 @@ mod tests {
             small_reader.read_line().await,
             Err(CodecError::FrameTooLarge)
         ));
+
+        // Oversized line at EOF (no trailing newline) even if already buffered -> FrameTooLarge.
+        let mut eof_reader = BoundedLineReader::with_limit(&[][..], 16);
+        eof_reader.buf.extend_from_slice(&[b'x'; 20]);
+        assert!(matches!(
+            eof_reader.read_line().await,
+            Err(CodecError::FrameTooLarge)
+        ));
+    }
+
+    #[test]
+    fn decode_plain_proof_rejects_zstd_and_gzip_decompression_bombs() {
+        let bomb_raw = vec![0u8; MAX_DECOMPRESSED_BYTES + 65_536];
+
+        let zstd_bomb = zstd::encode_all(bomb_raw.as_slice(), 3).unwrap();
+        assert!(zstd_bomb.len() < MAX_SUBMIT_BYTES);
+        let zstd_b64 = B64_STANDARD.encode(&zstd_bomb);
+        let err = decode_plain_proof(&zstd_b64, ProofEncoding::Zstd).unwrap_err();
+        assert!(matches!(err, CodecError::ProofDecode(ref m) if m.contains("exceeded")));
+
+        let mut gz_enc = GzEncoder::new(Vec::new(), Compression::best());
+        gz_enc.write_all(&bomb_raw).unwrap();
+        let gz_bomb = gz_enc.finish().unwrap();
+        assert!(gz_bomb.len() < MAX_SUBMIT_BYTES);
+        let gz_b64 = B64_STANDARD.encode(&gz_bomb);
+        let err = decode_plain_proof(&gz_b64, ProofEncoding::Gzip).unwrap_err();
+        assert!(matches!(err, CodecError::ProofDecode(ref m) if m.contains("exceeded")));
     }
 }

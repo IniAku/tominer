@@ -108,7 +108,7 @@ fn sample_snapshot(stage: RuntimeStage) -> RigRuntimeSnapshot {
         active_lane: Some("rdna2_dot4_gfx1031".to_string()),
     };
 
-    let mut snap = RigRuntimeSnapshot::new("0.1.0", pool, vec![gpu0, gpu1]);
+    let mut snap = RigRuntimeSnapshot::new("1.0.0", pool, vec![gpu0, gpu1]);
     snap.uptime = 3612;
     snap.stage = stage;
     snap.hashrate = 403.10;
@@ -173,7 +173,7 @@ async fn spawn_test_server(
         snap,
         cfg,
         bridge,
-        "0.1.0",
+        "1.0.0",
         reconfig_count,
         reconfig_last_ago,
     ));
@@ -251,7 +251,7 @@ async fn public_health_and_readyz_transition_without_auth() {
     assert_eq!(status, StatusCode::OK);
     let json: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["ok"], true);
-    assert_eq!(json["version"], "0.1.0");
+    assert_eq!(json["version"], "1.0.0");
 
     // GET /readyz is 503 pre-selftest without credentials
     let (status, _, body) = send_request(srv.addr, Method::GET, "/readyz", &[], None).await;
@@ -522,7 +522,7 @@ async fn control_pause_cooldown_and_ored_thermal_api_mask() {
     });
 
     let bridge = Arc::new(DefaultControlBridge::new(Arc::clone(&snap)).with_pause_table(pause_table));
-    let api_state = Arc::new(ApiState::new(snap, cfg, bridge, "0.1.0", 0, None));
+    let api_state = Arc::new(ApiState::new(snap, cfg, bridge, "1.0.0", 0, None));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel();
@@ -1020,17 +1020,38 @@ async fn control_oc_gates_validation_roundtrip_and_overlay_persistence() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // OC enabled
-    let (srv, reload_hits) = spawn_test_server(
-        RuntimeStage::Mining,
-        Some("k"),
-        Some("oc"),
-        None,
-        false,
-        0,
-        None,
-    )
-    .await;
+    // OC enabled (with zero cooldown for rapid multi-step roundtrip assertions; cooldown is tested separately)
+    let state_dir = tempfile::tempdir().unwrap();
+    let cfg = build_resolved_config(state_dir.path(), Some("k"), Some("oc"), None, false);
+    let snap = Arc::new(ArcSwap::from_pointee(sample_snapshot(RuntimeStage::Mining)));
+    let reload_hits = Arc::new(AtomicUsize::new(0));
+    let reload_hits_cb = Arc::clone(&reload_hits);
+    let bridge = Arc::new(
+        DefaultControlBridge::new(Arc::clone(&snap)).with_on_reload_exit_73(move || {
+            reload_hits_cb.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let api_state = Arc::new(
+        ApiState::new(snap, cfg, bridge, "1.0.0", 0, None)
+            .with_oc_cooldown(std::time::Duration::ZERO),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let state_clone = Arc::clone(&api_state);
+    tokio::spawn(async move {
+        serve_listener(listener, state_clone, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+        .unwrap();
+    });
+    let srv = TestServer {
+        addr,
+        state: api_state,
+        shutdown_tx: Some(shutdown_tx),
+        _state_dir: state_dir,
+    };
 
     // Seed existing config section in config.overlay.json to verify OC writes preserve it
     let seeded_cfg = OverlayConfigSection {
@@ -1297,4 +1318,114 @@ async fn metrics_summary_and_opt_in_iter_profile_telemetry() {
     assert!(html_prof.contains("gemm_ms"));
     assert!(html_prof.contains("142.500"));
     assert!(html_prof.contains("blake3_hits"));
+}
+
+#[tokio::test]
+async fn config_get_never_leaks_overlay_password() {
+    let (srv, _) = spawn_test_server(
+        RuntimeStage::Mining,
+        Some("k"),
+        Some("config"),
+        None,
+        false,
+        0,
+        None,
+    )
+    .await;
+
+    // Write an overlay containing a plaintext password via PUT /config.
+    let (status, _, _) = send_request(
+        srv.addr,
+        Method::PUT,
+        "/config",
+        &[("X-API-Key", "k")],
+        Some(br#"{"user":"prl1qsecretuser","password":"ultra-secret-pool-password"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    // Persisted 0600 overlay on disk retains the actual password for worker startup.
+    let persisted = load_overlay(&srv.state.state_dir).unwrap().unwrap();
+    assert_eq!(
+        persisted.config.as_ref().unwrap().password.as_deref(),
+        Some("ultra-secret-pool-password")
+    );
+
+    // GET /config MUST redact overlay.config.password and never leak the plaintext!
+    let (status, _, body) = send_request(
+        srv.addr,
+        Method::GET,
+        "/config",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let raw_text = String::from_utf8(body.clone()).unwrap();
+    assert!(
+        !raw_text.contains("ultra-secret-pool-password"),
+        "GET /config leaked overlay.config.password in response body"
+    );
+    let cfg_json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(cfg_json["overlay"]["config"]["password"], "***");
+}
+
+#[tokio::test]
+async fn control_oc_enforces_cooldown_and_body_limit() {
+    let (srv, _) = spawn_test_server(
+        RuntimeStage::Mining,
+        Some("k"),
+        Some("oc"),
+        None,
+        false,
+        0,
+        None,
+    )
+    .await;
+
+    // Oversized body (> 64 KiB) is rejected with 413 Payload Too Large.
+    let huge = vec![b'a'; 70 * 1024];
+    let (status, _, _) = send_request(
+        srv.addr,
+        Method::PUT,
+        "/control/oc/0",
+        &[("X-API-Key", "k")],
+        Some(&huge),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // First valid OC mutation succeeds.
+    let (status, _, _) = send_request(
+        srv.addr,
+        Method::PUT,
+        "/control/oc/0",
+        &[("X-API-Key", "k")],
+        Some(br#"{"core":100}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Immediate subsequent OC mutation (PATCH / DELETE) hits cooldown -> 429 + Retry-After.
+    let (status, headers, _) = send_request(
+        srv.addr,
+        Method::PATCH,
+        "/control/oc/0",
+        &[("X-API-Key", "k")],
+        Some(br#"{"mem":200}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.contains_key(header::RETRY_AFTER));
+
+    let (status, headers, _) = send_request(
+        srv.addr,
+        Method::DELETE,
+        "/control/oc/0",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.contains_key(header::RETRY_AFTER));
 }

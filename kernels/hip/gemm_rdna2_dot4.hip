@@ -1368,6 +1368,7 @@ void prl_gemm_rdna2_dot4_basis_strided_8x16(
     };
     static_assert(sizeof(Strided8x16Lds) == 57344u, "Strided8x16Lds must be exactly 56 KiB");
     __shared__ Strided8x16Lds s_lds;
+    __shared__ uint32_t s_cancelled;
 
     const uint32_t tid     = threadIdx.x;
     const uint32_t wave_id = __builtin_amdgcn_readfirstlane(tid >> 5);
@@ -1588,18 +1589,25 @@ void prl_gemm_rdna2_dot4_basis_strided_8x16(
             s_lds.jp[slice_idx_mod16][tid] = rotl32(prev, 13u) ^ folded;
             slice_idx_mod16 = (slice_idx_mod16 + 1u) & 15u;
 
-            // Optional cooperative cancellation probe every 8 slices (K=1024); exits via the single
-            // loop backedge so LLVM keeps a clean 1-exit loop without header flag branches.
+            // Optional cooperative cancellation probe every 8 slices (K=1024): tid == 0
+            // writes s_cancelled BEFORE the existing end-of-iteration workgroup barrier so
+            // all 8 waves observe a single workgroup-uniform decision after the barrier.
             if (poll_enabled && ((chunk & 31u) == 30u)) {
-                if (__builtin_amdgcn_readfirstlane(__atomic_load_n(cancel_epoch_ptr, __ATOMIC_RELAXED))
-                    != expected_epoch) {
-                    cancelled = 1u;
-                    chunk     = num_chunks - 2u;
+                if (tid == 0u) {
+                    uint32_t cur_epoch = __atomic_load_n(cancel_epoch_ptr, __ATOMIC_RELAXED);
+                    s_cancelled = (cur_epoch != expected_epoch) ? 1u : 0u;
                 }
             }
         }
 
         lds_workgroup_barrier_pin(pb_cur, pa_cur);
+
+        if (poll_enabled && ((chunk & 31u) == 30u)) {
+            if (__builtin_amdgcn_readfirstlane(s_cancelled) != 0u) {
+                cancelled = 1u;
+                chunk     = num_chunks - 2u;
+            }
+        }
     }
 
     if (cancelled != 0u) {

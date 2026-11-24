@@ -797,9 +797,7 @@ impl PingPongGraphs for MockPingPongGraphs {
     }
 
     fn invalidate_all(&mut self) {
-        for pair in &mut self.captured {
-            *pair = [false, false];
-        }
+        self.captured.fill([false, false]);
     }
 }
 

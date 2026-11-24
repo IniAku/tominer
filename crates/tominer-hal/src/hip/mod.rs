@@ -1579,6 +1579,7 @@ pub fn launch_hip_gen_basis_b(
 }
 
 /// Launches `prl_hip_gen_pairs` to generate compact `k` `uint16_t` `(pos_u8 | (neg_u8 << 8))` pairs.
+#[allow(clippy::too_many_arguments)]
 pub fn launch_hip_gen_pairs(
     dev: &dyn GpuDevice,
     jobprep_mod: ModuleHandle,

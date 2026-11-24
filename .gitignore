@@ -40,6 +40,8 @@ id_rsa*
 id_ed25519*
 tominer-fault-*.json
 tominer-freeze-*.json
+oc-baseline.json
+oc-baseline.json.tmp.*
 oc-baselines.json
 *.log
 *.log.*

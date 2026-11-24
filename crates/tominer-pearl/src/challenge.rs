@@ -224,101 +224,149 @@ impl GpuChallengeRunner {
 
         let func = dev.get_function(challenge_mod, "prl_challenge_blake3_search")?;
 
+        struct ChallengeGpuResources<'a> {
+            dev: &'a dyn GpuDevice,
+            seed_buf: Option<tominer_hal::DeviceBuf>,
+            cancel_pinned: Option<tominer_hal::PinnedBuf>,
+            found_buf: Option<tominer_hal::DeviceBuf>,
+            out_nonce_buf: Option<tominer_hal::DeviceBuf>,
+            out_hash_buf: Option<tominer_hal::DeviceBuf>,
+            done_event: Option<tominer_hal::EventHandle>,
+        }
+
+        impl Drop for ChallengeGpuResources<'_> {
+            fn drop(&mut self) {
+                if let Some(ev) = self.done_event.take() {
+                    let _ = self.dev.destroy_event(ev);
+                }
+                if let Some(buf) = self.out_hash_buf.take() {
+                    let _ = self.dev.free_device(buf);
+                }
+                if let Some(buf) = self.out_nonce_buf.take() {
+                    let _ = self.dev.free_device(buf);
+                }
+                if let Some(buf) = self.found_buf.take() {
+                    let _ = self.dev.free_device(buf);
+                }
+                if let Some(buf) = self.cancel_pinned.take() {
+                    let _ = self.dev.free_pinned_mapped(buf);
+                }
+                if let Some(buf) = self.seed_buf.take() {
+                    let _ = self.dev.free_device(buf);
+                }
+            }
+        }
+
+        let mut res = ChallengeGpuResources {
+            dev,
+            seed_buf: None,
+            cancel_pinned: None,
+            found_buf: None,
+            out_nonce_buf: None,
+            out_hash_buf: None,
+            done_event: None,
+        };
         let seed_buf = dev.alloc_device(256, 64)?;
+        res.seed_buf = Some(seed_buf);
         let cancel_pinned = dev.alloc_pinned_mapped(64)?;
+        res.cancel_pinned = Some(cancel_pinned);
         let found_buf = dev.alloc_device(4, 64)?;
+        res.found_buf = Some(found_buf);
         let out_nonce_buf = dev.alloc_device(8, 64)?;
+        res.out_nonce_buf = Some(out_nonce_buf);
         let out_hash_buf = dev.alloc_device(32, 64)?;
+        res.out_hash_buf = Some(out_hash_buf);
+        let done_event = dev.create_event(false)?;
+        res.done_event = Some(done_event);
 
-        let run_res = (|| -> Result<Option<ChallengeSolution>, ChallengeError> {
-            dev.memcpy_htod_async(seed_buf, &task.seed_bytes, stream)?;
-            dev.memcpy_htod_async(found_buf, &0u32.to_le_bytes(), stream)?;
+        dev.memcpy_htod(seed_buf, &task.seed_bytes)?;
+        dev.memset_d32_async(found_buf, 0, 1, stream)?;
 
-            // SAFETY: `cancel_pinned.host_ptr` is a valid 64-byte aligned host-pinned buffer.
-            let cancel_atomic = unsafe { &*(cancel_pinned.host_ptr as *const AtomicU32) };
-            cancel_atomic.store(0, Ordering::Release);
+        // SAFETY: `cancel_pinned.host_ptr` is a valid 64-byte aligned host-pinned buffer.
+        let cancel_atomic = unsafe { &*(cancel_pinned.host_ptr as *const AtomicU32) };
+        cancel_atomic.store(0, Ordering::Release);
 
-            let threads_per_batch = (CHALLENGE_GRID_X as u64) * (CHALLENGE_BLOCK_X as u64);
-            let nonces_per_batch = threads_per_batch * NONCES_PER_THREAD_BATCH;
-            let mut nonce_start: u64 = 0;
+        let threads_per_batch = (CHALLENGE_GRID_X as u64) * (CHALLENGE_BLOCK_X as u64);
+        let nonces_per_batch = threads_per_batch * NONCES_PER_THREAD_BATCH;
+        let mut nonce_start: u64 = 0;
 
-            loop {
+        loop {
+            if cancel.is_cancelled() {
+                cancel_atomic.store(1, Ordering::Release);
+                return Ok(None);
+            }
+
+            let mut p_seed = seed_buf.ptr;
+            let mut seed_len = task.seed_bytes.len() as u32;
+            let mut diff = task.difficulty as u32;
+            let mut n_start = nonce_start;
+            let mut n_per_thread = NONCES_PER_THREAD_BATCH;
+            let mut p_cancel = cancel_pinned.device_ptr;
+            let mut p_found = found_buf.ptr;
+            let mut p_nonce = out_nonce_buf.ptr;
+            let mut p_hash = out_hash_buf.ptr;
+
+            let mut args: [*mut c_void; 9] = [
+                (&mut p_seed as *mut u64).cast(),
+                (&mut seed_len as *mut u32).cast(),
+                (&mut diff as *mut u32).cast(),
+                (&mut n_start as *mut u64).cast(),
+                (&mut n_per_thread as *mut u64).cast(),
+                (&mut p_cancel as *mut u64).cast(),
+                (&mut p_found as *mut u64).cast(),
+                (&mut p_nonce as *mut u64).cast(),
+                (&mut p_hash as *mut u64).cast(),
+            ];
+
+            // SAFETY: `args` matches `prl_challenge_blake3_search(const uint8_t*, uint32_t, uint32_t, uint64_t, uint64_t, const uint32_t*, uint32_t*, uint64_t*, uint8_t*)`.
+            unsafe {
+                dev.launch_kernel(
+                    func,
+                    LaunchDims::linear(CHALLENGE_GRID_X, CHALLENGE_BLOCK_X),
+                    0,
+                    stream,
+                    &mut args,
+                )?;
+            }
+            dev.event_record(done_event, stream)?;
+            while !dev.event_query(done_event)? {
                 if cancel.is_cancelled() {
                     cancel_atomic.store(1, Ordering::Release);
-                    return Ok(None);
                 }
-
-                let mut p_seed = seed_buf.ptr;
-                let mut seed_len = task.seed_bytes.len() as u32;
-                let mut diff = task.difficulty as u32;
-                let mut n_start = nonce_start;
-                let mut n_per_thread = NONCES_PER_THREAD_BATCH;
-                let mut p_cancel = cancel_pinned.device_ptr;
-                let mut p_found = found_buf.ptr;
-                let mut p_nonce = out_nonce_buf.ptr;
-                let mut p_hash = out_hash_buf.ptr;
-
-                let mut args: [*mut c_void; 9] = [
-                    (&mut p_seed as *mut u64).cast(),
-                    (&mut seed_len as *mut u32).cast(),
-                    (&mut diff as *mut u32).cast(),
-                    (&mut n_start as *mut u64).cast(),
-                    (&mut n_per_thread as *mut u64).cast(),
-                    (&mut p_cancel as *mut u64).cast(),
-                    (&mut p_found as *mut u64).cast(),
-                    (&mut p_nonce as *mut u64).cast(),
-                    (&mut p_hash as *mut u64).cast(),
-                ];
-
-                // SAFETY: `args` matches `prl_challenge_blake3_search(const uint8_t*, uint32_t, uint32_t, uint64_t, uint64_t, const uint32_t*, uint32_t*, uint64_t*, uint8_t*)`.
-                unsafe {
-                    dev.launch_kernel(
-                        func,
-                        LaunchDims::linear(CHALLENGE_GRID_X, CHALLENGE_BLOCK_X),
-                        0,
-                        stream,
-                        &mut args,
-                    )?;
-                }
-                dev.stream_synchronize(stream)?;
-
-                let mut found_bytes = [0u8; 4];
-                dev.memcpy_dtoh(&mut found_bytes, found_buf)?;
-                if u32::from_le_bytes(found_bytes) != 0 {
-                    let mut nonce_bytes = [0u8; 8];
-                    let mut gpu_hash = [0u8; 32];
-                    dev.memcpy_dtoh(&mut nonce_bytes, out_nonce_buf)?;
-                    dev.memcpy_dtoh(&mut gpu_hash, out_hash_buf)?;
-                    let nonce = u64::from_le_bytes(nonce_bytes);
-
-                    let cpu_hash =
-                        verify_challenge_solution_cpu(&task.seed_bytes, nonce, task.difficulty)?;
-                    if cpu_hash != gpu_hash {
-                        return Err(ChallengeError::CpuVerifyFailed {
-                            nonce,
-                            actual_bits: leading_zero_bits(&cpu_hash),
-                            required_bits: task.difficulty,
-                        });
-                    }
-
-                    return Ok(Some(ChallengeSolution {
-                        challenge_id: task.challenge_id,
-                        seed_hex: task.seed_hex.clone(),
-                        nonce,
-                        hash_hex: hex::encode(cpu_hash),
-                    }));
-                }
-
-                nonce_start = nonce_start.wrapping_add(nonces_per_batch);
+                std::thread::sleep(Duration::from_millis(1));
             }
-        })();
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
 
-        let _ = dev.free_device(seed_buf);
-        let _ = dev.free_pinned_mapped(cancel_pinned);
-        let _ = dev.free_device(found_buf);
-        let _ = dev.free_device(out_nonce_buf);
-        let _ = dev.free_device(out_hash_buf);
+            let mut found_bytes = [0u8; 4];
+            dev.memcpy_dtoh(&mut found_bytes, found_buf)?;
+            if u32::from_le_bytes(found_bytes) != 0 {
+                let mut nonce_bytes = [0u8; 8];
+                let mut gpu_hash = [0u8; 32];
+                dev.memcpy_dtoh(&mut nonce_bytes, out_nonce_buf)?;
+                dev.memcpy_dtoh(&mut gpu_hash, out_hash_buf)?;
+                let nonce = u64::from_le_bytes(nonce_bytes);
 
-        run_res
+                let cpu_hash =
+                    verify_challenge_solution_cpu(&task.seed_bytes, nonce, task.difficulty)?;
+                if cpu_hash != gpu_hash {
+                    return Err(ChallengeError::CpuVerifyFailed {
+                        nonce,
+                        actual_bits: leading_zero_bits(&cpu_hash),
+                        required_bits: task.difficulty,
+                    });
+                }
+
+                return Ok(Some(ChallengeSolution {
+                    challenge_id: task.challenge_id,
+                    seed_hex: task.seed_hex.clone(),
+                    nonce,
+                    hash_hex: hex::encode(cpu_hash),
+                }));
+            }
+
+            nonce_start = nonce_start.wrapping_add(nonces_per_batch);
+        }
     }
 }

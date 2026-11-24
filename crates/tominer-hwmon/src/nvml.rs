@@ -96,6 +96,25 @@ pub struct NvmlBaseline {
     pub num_fans: u32,
 }
 
+impl NvmlBaseline {
+    /// Records which NVML OC and fan domains have been mutated so [`NvmlBackend::rollback_baseline`]
+    /// reliably resets every touched domain on exit, fault, or lease expiry.
+    pub fn mark_applied_domains(
+        &mut self,
+        gpu_locked_clocks: bool,
+        mem_locked_clocks: bool,
+        gpc_offset: bool,
+        mem_offset: bool,
+        fan_manual: bool,
+    ) {
+        self.gpu_locked_clocks_applied |= gpu_locked_clocks;
+        self.mem_locked_clocks_applied |= mem_locked_clocks;
+        self.gpc_offset_applied |= gpc_offset;
+        self.mem_offset_applied |= mem_offset;
+        self.fan_manual_applied |= fan_manual;
+    }
+}
+
 type FnInitV2 = unsafe extern "C" fn() -> NvmlReturn;
 type FnShutdown = unsafe extern "C" fn() -> NvmlReturn;
 type FnDeviceGetCountV2 = unsafe extern "C" fn(*mut c_uint) -> NvmlReturn;
@@ -650,89 +669,12 @@ impl NvmlBackend {
     /// Rolls back all NVML OC & fan mutations recorded in `baseline`.
     pub fn rollback_baseline(&self, baseline: &NvmlBaseline) -> Result<(), NvmlError> {
         let handle = self.handle_by_pci(&baseline.pci_bus_id)?;
-        let mut first_err = None;
-
-        if baseline.gpu_locked_clocks_applied {
-            if let Some(reset_fn) = self.syms.reset_gpu_locked_clocks {
-                let rc = unsafe {
-                    // SAFETY: `handle` is a valid NVML device handle.
-                    reset_fn(handle)
-                };
-                if let Err(e) = map_nvml_rc("nvmlDeviceResetGpuLockedClocks", rc) {
-                    first_err.get_or_insert(e);
-                }
-            }
-        }
-        if baseline.mem_locked_clocks_applied {
-            if let Some(reset_fn) = self.syms.reset_mem_locked_clocks {
-                let rc = unsafe {
-                    // SAFETY: `handle` is a valid NVML device handle.
-                    reset_fn(handle)
-                };
-                if let Err(e) = map_nvml_rc("nvmlDeviceResetMemoryLockedClocks", rc) {
-                    first_err.get_or_insert(e);
-                }
-            }
-        }
-        if baseline.gpc_offset_applied {
-            if let Some(set_fn) = self.syms.set_gpc_vf_offset {
-                let rc = unsafe {
-                    // SAFETY: `handle` is valid; resetting VF offset to 0 MHz.
-                    set_fn(handle, 0)
-                };
-                if let Err(e) = map_nvml_rc("nvmlDeviceSetGpcClkVfOffset", rc) {
-                    first_err.get_or_insert(e);
-                }
-            }
-        }
-        if baseline.mem_offset_applied {
-            if let Some(set_fn) = self.syms.set_mem_vf_offset {
-                let rc = unsafe {
-                    // SAFETY: `handle` is valid; resetting mem VF offset to 0 MHz.
-                    set_fn(handle, 0)
-                };
-                if let Err(e) = map_nvml_rc("nvmlDeviceSetMemClkVfOffset", rc) {
-                    first_err.get_or_insert(e);
-                }
-            }
-        }
-        if let Some(pwr_mw) = baseline.power_limit_mw {
-            if let Some(set_fn) = self.syms.set_power_limit {
-                let rc = unsafe {
-                    // SAFETY: `handle` is valid and `pwr_mw` is the previously saved baseline limit.
-                    set_fn(handle, pwr_mw)
-                };
-                if let Err(e) = map_nvml_rc("nvmlDeviceSetPowerManagementLimit", rc) {
-                    first_err.get_or_insert(e);
-                }
-            }
-        }
-        if baseline.fan_manual_applied {
-            for fan_idx in 0..baseline.num_fans {
-                if let Some(def_fn) = self.syms.set_default_fan_speed_v2 {
-                    let _ = unsafe {
-                        // SAFETY: `handle` is valid; restores default VBIOS fan control.
-                        def_fn(handle, fan_idx)
-                    };
-                }
-                if let Some(pol_fn) = self.syms.set_fan_control_policy {
-                    let _ = unsafe {
-                        // SAFETY: `handle` is valid; restores temperature-controlled fan policy.
-                        pol_fn(handle, fan_idx, NVML_FAN_POLICY_TEMPERATURE_CONTOL)
-                    };
-                }
-            }
-        }
-
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        rollback_baseline_with_syms(&self.syms, handle, baseline)
     }
 
     /// Queries `nvmlInternalGetExportTable` for `guid` and verifies via `dladdr()` +
-    /// `/proc/self/maps` that the returned export table pointer resides within the selected
-    /// `libnvidia-ml` library bounds.
+    /// `/proc/self/maps` (Linux) or PE module bounds (Windows) that the returned export
+    /// table pointer resides within the selected NVML library bounds.
     pub fn verified_internal_export_table(&self, guid: &[u8; 16]) -> Result<*const c_void, String> {
         let get_table = self
             .syms
@@ -746,7 +688,11 @@ impl NvmlBackend {
         if rc != NVML_SUCCESS || table_ptr.is_null() {
             return Err(format!("nvmlInternalGetExportTable failed with rc={rc}"));
         }
-        verify_nvml_symbol_linux(table_ptr as usize, "libnvidia-ml")
+        #[cfg(windows)]
+        let expected_lib = "nvml";
+        #[cfg(not(windows))]
+        let expected_lib = "libnvidia-ml";
+        verify_nvml_symbol_linux(table_ptr as usize, expected_lib)
             .map_err(|e| e.to_string())?;
         Ok(table_ptr)
     }
@@ -842,11 +788,234 @@ impl Drop for NvmlBackend {
     }
 }
 
+fn rollback_baseline_with_syms(
+    syms: &NvmlSymbols,
+    handle: NvmlDevice,
+    baseline: &NvmlBaseline,
+) -> Result<(), NvmlError> {
+    let mut first_err = None;
+
+    if baseline.gpu_locked_clocks_applied {
+        if let Some(reset_fn) = syms.reset_gpu_locked_clocks {
+            let rc = unsafe {
+                // SAFETY: `handle` is a valid NVML device handle.
+                reset_fn(handle)
+            };
+            if let Err(e) = map_nvml_rc("nvmlDeviceResetGpuLockedClocks", rc) {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    if baseline.mem_locked_clocks_applied {
+        if let Some(reset_fn) = syms.reset_mem_locked_clocks {
+            let rc = unsafe {
+                // SAFETY: `handle` is a valid NVML device handle.
+                reset_fn(handle)
+            };
+            if let Err(e) = map_nvml_rc("nvmlDeviceResetMemoryLockedClocks", rc) {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    if baseline.gpc_offset_applied {
+        if let Some(set_fn) = syms.set_gpc_vf_offset {
+            let rc = unsafe {
+                // SAFETY: `handle` is valid; resetting VF offset to 0 MHz.
+                set_fn(handle, 0)
+            };
+            if let Err(e) = map_nvml_rc("nvmlDeviceSetGpcClkVfOffset", rc) {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    if baseline.mem_offset_applied {
+        if let Some(set_fn) = syms.set_mem_vf_offset {
+            let rc = unsafe {
+                // SAFETY: `handle` is valid; resetting mem VF offset to 0 MHz.
+                set_fn(handle, 0)
+            };
+            if let Err(e) = map_nvml_rc("nvmlDeviceSetMemClkVfOffset", rc) {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    if let Some(pwr_mw) = baseline.power_limit_mw {
+        if let Some(set_fn) = syms.set_power_limit {
+            let rc = unsafe {
+                // SAFETY: `handle` is valid and `pwr_mw` is the previously saved baseline limit.
+                set_fn(handle, pwr_mw)
+            };
+            if let Err(e) = map_nvml_rc("nvmlDeviceSetPowerManagementLimit", rc) {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    if baseline.fan_manual_applied {
+        for fan_idx in 0..baseline.num_fans {
+            if let Some(def_fn) = syms.set_default_fan_speed_v2 {
+                let _ = unsafe {
+                    // SAFETY: `handle` is valid; restores default VBIOS fan control.
+                    def_fn(handle, fan_idx)
+                };
+            }
+            if let Some(pol_fn) = syms.set_fan_control_policy {
+                let _ = unsafe {
+                    // SAFETY: `handle` is valid; restores temperature-controlled fan policy.
+                    pol_fn(handle, fan_idx, NVML_FAN_POLICY_TEMPERATURE_CONTOL)
+                };
+            }
+        }
+    }
+
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
 fn map_nvml_rc(op: &'static str, rc: NvmlReturn) -> Result<(), NvmlError> {
     match rc {
         NVML_SUCCESS => Ok(()),
         NVML_ERROR_NOT_SUPPORTED => Err(NvmlError::NotSupported),
         NVML_ERROR_NO_PERMISSION => Err(NvmlError::NoPermission),
         code => Err(NvmlError::DriverError { op, code }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
+
+    static GPU_LOCK_RESETS: AtomicUsize = AtomicUsize::new(0);
+    static MEM_LOCK_RESETS: AtomicUsize = AtomicUsize::new(0);
+    static GPC_OFFSET_RESETS: AtomicUsize = AtomicUsize::new(0);
+    static GPC_OFFSET_VAL: AtomicI32 = AtomicI32::new(-1);
+    static MEM_OFFSET_RESETS: AtomicUsize = AtomicUsize::new(0);
+    static MEM_OFFSET_VAL: AtomicI32 = AtomicI32::new(-1);
+    static POWER_RESTORES: AtomicUsize = AtomicUsize::new(0);
+    static POWER_RESTORED_MW: AtomicU32 = AtomicU32::new(0);
+    static FAN_DEFAULT_RESETS: AtomicUsize = AtomicUsize::new(0);
+    static FAN_POLICY_RESETS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn stub_init() -> NvmlReturn {
+        NVML_SUCCESS
+    }
+    unsafe extern "C" fn stub_count(_: *mut c_uint) -> NvmlReturn {
+        NVML_SUCCESS
+    }
+    unsafe extern "C" fn stub_by_idx(_: c_uint, _: *mut NvmlDevice) -> NvmlReturn {
+        NVML_SUCCESS
+    }
+    unsafe extern "C" fn stub_by_pci(_: *const c_char, _: *mut NvmlDevice) -> NvmlReturn {
+        NVML_SUCCESS
+    }
+    unsafe extern "C" fn mock_reset_gpu_locked(_: NvmlDevice) -> NvmlReturn {
+        GPU_LOCK_RESETS.fetch_add(1, Ordering::SeqCst);
+        NVML_SUCCESS
+    }
+    unsafe extern "C" fn mock_reset_mem_locked(_: NvmlDevice) -> NvmlReturn {
+        MEM_LOCK_RESETS.fetch_add(1, Ordering::SeqCst);
+        NVML_SUCCESS
+    }
+    unsafe extern "C" fn mock_set_gpc_offset(_: NvmlDevice, off: c_int) -> NvmlReturn {
+        GPC_OFFSET_RESETS.fetch_add(1, Ordering::SeqCst);
+        GPC_OFFSET_VAL.store(off, Ordering::SeqCst);
+        NVML_SUCCESS
+    }
+    unsafe extern "C" fn mock_set_mem_offset(_: NvmlDevice, off: c_int) -> NvmlReturn {
+        MEM_OFFSET_RESETS.fetch_add(1, Ordering::SeqCst);
+        MEM_OFFSET_VAL.store(off, Ordering::SeqCst);
+        NVML_SUCCESS
+    }
+    unsafe extern "C" fn mock_set_power(_: NvmlDevice, mw: c_uint) -> NvmlReturn {
+        POWER_RESTORES.fetch_add(1, Ordering::SeqCst);
+        POWER_RESTORED_MW.store(mw, Ordering::SeqCst);
+        NVML_SUCCESS
+    }
+    unsafe extern "C" fn mock_set_default_fan(_: NvmlDevice, _idx: c_uint) -> NvmlReturn {
+        FAN_DEFAULT_RESETS.fetch_add(1, Ordering::SeqCst);
+        NVML_SUCCESS
+    }
+    unsafe extern "C" fn mock_set_fan_policy(
+        _: NvmlDevice,
+        _idx: c_uint,
+        pol: c_uint,
+    ) -> NvmlReturn {
+        if pol == NVML_FAN_POLICY_TEMPERATURE_CONTOL {
+            FAN_POLICY_RESETS.fetch_add(1, Ordering::SeqCst);
+        }
+        NVML_SUCCESS
+    }
+
+    #[test]
+    fn rollback_baseline_resets_every_applied_domain() {
+        GPU_LOCK_RESETS.store(0, Ordering::SeqCst);
+        MEM_LOCK_RESETS.store(0, Ordering::SeqCst);
+        GPC_OFFSET_RESETS.store(0, Ordering::SeqCst);
+        GPC_OFFSET_VAL.store(-1, Ordering::SeqCst);
+        MEM_OFFSET_RESETS.store(0, Ordering::SeqCst);
+        MEM_OFFSET_VAL.store(-1, Ordering::SeqCst);
+        POWER_RESTORES.store(0, Ordering::SeqCst);
+        POWER_RESTORED_MW.store(0, Ordering::SeqCst);
+        FAN_DEFAULT_RESETS.store(0, Ordering::SeqCst);
+        FAN_POLICY_RESETS.store(0, Ordering::SeqCst);
+
+        let syms = NvmlSymbols {
+            init_v2: stub_init,
+            shutdown: stub_init,
+            device_get_count_v2: stub_count,
+            device_get_handle_by_index_v2: stub_by_idx,
+            device_get_handle_by_pci_bus_id_v2: stub_by_pci,
+            device_get_pci_info_v3: None,
+            device_get_uuid: None,
+            device_get_name: None,
+            device_get_temperature: None,
+            device_get_power_usage: None,
+            device_get_power_limit: None,
+            device_get_power_default_limit: None,
+            device_get_power_constraints: None,
+            device_get_num_fans: None,
+            device_get_fan_speed_v2: None,
+            device_get_fan_speed: None,
+            device_get_clock_info: None,
+            device_get_utilization: None,
+            set_power_limit: Some(mock_set_power),
+            set_gpu_locked_clocks: None,
+            reset_gpu_locked_clocks: Some(mock_reset_gpu_locked),
+            set_mem_locked_clocks: None,
+            reset_mem_locked_clocks: Some(mock_reset_mem_locked),
+            set_gpc_vf_offset: Some(mock_set_gpc_offset),
+            set_mem_vf_offset: Some(mock_set_mem_offset),
+            set_fan_control_policy: Some(mock_set_fan_policy),
+            set_fan_speed_v2: None,
+            set_default_fan_speed_v2: Some(mock_set_default_fan),
+            internal_get_export_table: None,
+        };
+
+        let mut baseline = NvmlBaseline {
+            pci_bus_id: PciBusId::parse("0000:01:00.0").unwrap(),
+            power_limit_mw: Some(320_000),
+            gpu_locked_clocks_applied: false,
+            mem_locked_clocks_applied: false,
+            gpc_offset_applied: false,
+            mem_offset_applied: false,
+            fan_manual_applied: false,
+            num_fans: 2,
+        };
+        baseline.mark_applied_domains(true, true, true, true, true);
+
+        rollback_baseline_with_syms(&syms, std::ptr::null_mut(), &baseline).unwrap();
+
+        assert_eq!(GPU_LOCK_RESETS.load(Ordering::SeqCst), 1);
+        assert_eq!(MEM_LOCK_RESETS.load(Ordering::SeqCst), 1);
+        assert_eq!(GPC_OFFSET_RESETS.load(Ordering::SeqCst), 1);
+        assert_eq!(GPC_OFFSET_VAL.load(Ordering::SeqCst), 0);
+        assert_eq!(MEM_OFFSET_RESETS.load(Ordering::SeqCst), 1);
+        assert_eq!(MEM_OFFSET_VAL.load(Ordering::SeqCst), 0);
+        assert_eq!(POWER_RESTORES.load(Ordering::SeqCst), 1);
+        assert_eq!(POWER_RESTORED_MW.load(Ordering::SeqCst), 320_000);
+        assert_eq!(FAN_DEFAULT_RESETS.load(Ordering::SeqCst), 2);
+        assert_eq!(FAN_POLICY_RESETS.load(Ordering::SeqCst), 2);
     }
 }

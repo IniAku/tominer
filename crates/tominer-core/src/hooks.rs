@@ -106,7 +106,15 @@ pub fn run_hook_script(
     let mut cmd = Command::new(path);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .env_remove("TOMINER_API_KEY")
+        .env_remove("TOMINER_PASSWORD")
+        .env_remove("TOMINER_PROXY_PASS");
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("TOMINER_INTERNAL_") {
+            cmd.env_remove(k);
+        }
+    }
     for &(k, v) in envs {
         cmd.env(k, v);
     }
@@ -193,5 +201,36 @@ mod tests {
         .unwrap();
         assert_eq!(out.exit_code, Some(0));
         assert_eq!(out.stdout.trim(), "hook=startup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_script_scrubs_secret_and_internal_env_vars() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("envcheck.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'key=%s;pw=%s;pp=%s;int=%s' \"$TOMINER_API_KEY\" \"$TOMINER_PASSWORD\" \"$TOMINER_PROXY_PASS\" \"$TOMINER_INTERNAL_IPC_TOKEN\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Set env vars temporarily in this test process and verify child sees none of them.
+        std::env::set_var("TOMINER_API_KEY", "secret-api-key");
+        std::env::set_var("TOMINER_PASSWORD", "secret-pool-pw");
+        std::env::set_var("TOMINER_PROXY_PASS", "secret-proxy-pw");
+        std::env::set_var("TOMINER_INTERNAL_IPC_TOKEN", "secret-ipc-tok");
+
+        let out = run_hook_script(&script, &[], Duration::from_secs(5)).unwrap();
+
+        std::env::remove_var("TOMINER_API_KEY");
+        std::env::remove_var("TOMINER_PASSWORD");
+        std::env::remove_var("TOMINER_PROXY_PASS");
+        std::env::remove_var("TOMINER_INTERNAL_IPC_TOKEN");
+
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.stdout, "key=;pw=;pp=;int=");
     }
 }

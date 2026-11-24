@@ -104,6 +104,7 @@ pub struct CudaApi {
     // CUDA Graphs (12.0+) & Conditional Handles (12.4+, optional)
     pub cu_graph_create: Option<FnCuGraphCreate>,
     pub cu_graph_add_node_v2: Option<FnCuGraphAddNodeV2>,
+    pub cu_graph_add_kernel_node_v2: Option<FnCuGraphAddKernelNodeV2>,
     pub cu_graph_add_kernel_node: Option<FnCuGraphAddKernelNode>,
     pub cu_graph_conditional_handle_create: Option<FnCuGraphConditionalHandleCreate>,
     pub cu_stream_begin_capture: Option<FnCuStreamBeginCapture>,
@@ -161,7 +162,8 @@ impl CudaApi {
     pub fn has_conditional_graph_api(&self) -> bool {
         self.cu_graph_create.is_some()
             && self.cu_graph_add_node_v2.is_some()
-            && self.cu_graph_add_kernel_node.is_some()
+            && (self.cu_graph_add_kernel_node_v2.is_some()
+                || self.cu_graph_add_kernel_node.is_some())
             && self.cu_graph_conditional_handle_create.is_some()
             && self.cu_graph_instantiate_with_flags.is_some()
             && self.cu_graph_launch.is_some()
@@ -397,13 +399,18 @@ impl CudaApi {
             cu_event_synchronize: load_sym!("cuEventSynchronize", FnCuEventSynchronize),
 
             cu_graph_create: load_opt_sym!("cuGraphCreate", FnCuGraphCreate),
-            cu_graph_add_node_v2: load_opt_sym!("cuGraphAddNode_v2", FnCuGraphAddNodeV2)
-                .or_else(|| load_opt_sym!("cuGraphAddNode", FnCuGraphAddNodeV2)),
-            cu_graph_add_kernel_node: load_opt_sym!(
+            // Strictly bind 6-arg `cuGraphAddNode_v2`; never alias 5-arg `cuGraphAddNode`.
+            cu_graph_add_node_v2: load_opt_sym!("cuGraphAddNode_v2", FnCuGraphAddNodeV2),
+            // Bind v2 (72-byte `CudaKernelNodeParamsV2`) and v1 (56-byte `CUDA_KERNEL_NODE_PARAMS`)
+            // separately so the struct ABI always matches the invoked symbol.
+            cu_graph_add_kernel_node_v2: load_opt_sym!(
                 "cuGraphAddKernelNode_v2",
+                FnCuGraphAddKernelNodeV2
+            ),
+            cu_graph_add_kernel_node: load_opt_sym!(
+                "cuGraphAddKernelNode",
                 FnCuGraphAddKernelNode
-            )
-            .or_else(|| load_opt_sym!("cuGraphAddKernelNode", FnCuGraphAddKernelNode)),
+            ),
             cu_graph_conditional_handle_create: load_opt_sym!(
                 "cuGraphConditionalHandleCreate",
                 FnCuGraphConditionalHandleCreate

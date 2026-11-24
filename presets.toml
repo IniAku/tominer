@@ -85,14 +85,14 @@ fan_target_c = 70
 # --- NVIDIA CMP 50HX (TU102 / sm_75) ---
 
 [profiles."nvidia:sm_75:10de:2189".eco]
-label = "CMP 50HX Eco (AZV3 405 MHz)"
+label = "CMP 50HX Eco (low-bandwidth 405 MHz memory lane)"
 lcore_mhz = 1470
 lmem_mhz = 405
 power_limit = "65%"
 fan_target_c = 64
 
 [profiles."nvidia:sm_75:10de:2189".balanced]
-label = "CMP 50HX Balanced (AZV3 405 MHz)"
+label = "CMP 50HX Balanced (low-bandwidth 405 MHz memory lane)"
 lcore_mhz = 1650
 lmem_mhz = 405
 core_offset_mhz = 90

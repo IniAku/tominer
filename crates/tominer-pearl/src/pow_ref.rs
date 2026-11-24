@@ -162,7 +162,7 @@ impl PeriodicPattern {
             )));
         }
         let list: Vec<u32> = (0..len).collect();
-        Self::from_list(&list).map_err(|e| VerifyError::InvalidParams(e))
+        Self::from_list(&list).map_err(VerifyError::InvalidParams)
     }
 
     /// Canonical hardware-aligned strided 16-row pattern for `128x384` compact128 CTAs:
@@ -203,7 +203,12 @@ impl PeriodicPattern {
         let mut period = 1u32;
         for (i, &(stride, count)) in spec.strides.iter().enumerate() {
             shape[i] = (stride, count);
-            period = stride.saturating_mul(count);
+            period = stride.checked_mul(count).ok_or_else(|| {
+                VerifyError::InvalidParams(format!(
+                    "PeriodicPatternSpec {:?} period overflow",
+                    spec.strides
+                ))
+            })?;
         }
         for slot in &mut shape[spec.strides.len()..] {
             *slot = (period, 1);
@@ -269,24 +274,46 @@ impl PeriodicPattern {
         }
 
         let result = Self { shape };
-        if result.to_bytes() != data {
+        if result.try_to_bytes().ok().as_ref().map(|b| b.as_slice()) != Some(data) {
             return Err("PeriodicPattern round-trip mismatch".to_string());
         }
         Ok(result)
     }
 
-    pub fn to_bytes(&self) -> [u8; 2 * Self::NUM_DIMS] {
+    pub fn try_to_bytes(&self) -> Result<[u8; 2 * Self::NUM_DIMS], String> {
         let mut data = [0u8; 2 * Self::NUM_DIMS];
         let mut min_stride = 1u32;
 
         for (i, &(stride, length)) in self.shape.iter().enumerate() {
+            if stride == 0 || length == 0 || length > 256 {
+                return Err(format!(
+                    "invalid PeriodicPattern dim {i}: stride={stride}, length={length}"
+                ));
+            }
+            if stride % min_stride != 0 {
+                return Err(format!(
+                    "PeriodicPattern dim {i} stride {stride} is not divisible by min_stride {min_stride}"
+                ));
+            }
             let factor = stride / min_stride;
+            if factor == 0 || factor > 256 {
+                return Err(format!(
+                    "PeriodicPattern dim {i} factor {factor} must be in 1..=256"
+                ));
+            }
             data[2 * i] = (factor - 1) as u8;
             data[2 * i + 1] = (length - 1) as u8;
-            min_stride = stride * length;
+            min_stride = stride.checked_mul(length).ok_or_else(|| {
+                format!("PeriodicPattern dim {i} stride * length overflow ({stride} * {length})")
+            })?;
         }
 
-        data
+        Ok(data)
+    }
+
+    pub fn to_bytes(&self) -> [u8; 2 * Self::NUM_DIMS] {
+        self.try_to_bytes()
+            .expect("PeriodicPattern::to_bytes called on invalid PeriodicPattern")
     }
 
     pub fn to_list(&self) -> Vec<u32> {
@@ -366,9 +393,10 @@ impl PeriodicPattern {
     }
 
     pub fn is_valid(&self) -> bool {
-        Self::from_bytes(&self.to_bytes())
-            .map(|r| r.shape == self.shape)
-            .unwrap_or(false)
+        self.try_to_bytes()
+            .ok()
+            .and_then(|bytes| Self::from_bytes(&bytes).ok())
+            .is_some_and(|r| r.shape == self.shape)
     }
 
     pub fn period(&self) -> u32 {
@@ -2054,6 +2082,7 @@ pub fn compute_noise_for_indices(
 /// Matches `zk_pow::circuit::chip::jackpot::helper::compute_jackpot`:
 /// accumulators persist across slices `ll = r, 2r, ..., k`, XOR-fold across the `h x w` tile after
 /// each `r`-step slice, and fold via `rotl(msg[tid], 13) ^ xored_tile`.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_jackpot(
     h: usize,
     w: usize,
@@ -2102,9 +2131,9 @@ pub fn compute_jackpot_hash(jackpot_msg: &[u32; JACKPOT_WORDS], a_noise_seed: &[
 #[inline]
 pub fn target_be_to_words_le(target_be: &[u8; 32]) -> [u32; 8] {
     let mut out = [0u32; 8];
-    for i in 0..8 {
+    for (i, slot) in out.iter_mut().enumerate() {
         let be_off = (7 - i) * 4;
-        out[i] = u32::from_be_bytes([
+        *slot = u32::from_be_bytes([
             target_be[be_off],
             target_be[be_off + 1],
             target_be[be_off + 2],
@@ -2118,9 +2147,9 @@ pub fn target_be_to_words_le(target_be: &[u8; 32]) -> [u32; 8] {
 #[inline]
 pub fn words_le_to_target_be(words: &[u32; 8]) -> [u8; 32] {
     let mut out = [0u8; 32];
-    for i in 0..8 {
+    for (i, &word) in words.iter().enumerate() {
         let be_off = (7 - i) * 4;
-        out[be_off..be_off + 4].copy_from_slice(&words[i].to_be_bytes());
+        out[be_off..be_off + 4].copy_from_slice(&word.to_be_bytes());
     }
     out
 }
@@ -2487,7 +2516,9 @@ pub fn verify_plain_proof(
             "invalid tile size {h}x{w}"
         )));
     }
-    if t_rows + rows_pattern.max() >= m || t_cols + cols_pattern.max() >= n {
+    if t_rows.saturating_add(rows_pattern.max()) >= m
+        || t_cols.saturating_add(cols_pattern.max()) >= n
+    {
         return Err(VerifyError::OutOfBoundsCheckerCoord {
             row: t_rows,
             col: t_cols,
@@ -3370,6 +3401,47 @@ mod tests {
         for pat in [r2_rows, r2_cols, r34_rows, r3_cols, r4_cols] {
             let bytes = pat.to_bytes();
             assert_eq!(PeriodicPattern::from_bytes(&bytes).unwrap(), pat);
+        }
+    }
+
+    #[test]
+    fn periodic_pattern_rejects_crafted_overflow_and_non_divisible_specs_without_panicking() {
+        // Non-divisible stride: dim0 min_stride becomes 4, dim1 stride=3 => factor=0 / non-divisible.
+        let non_div = PeriodicPatternSpec {
+            strides: vec![(2, 2), (3, 2)],
+        };
+        assert!(PeriodicPattern::from_spec(&non_div).is_err());
+
+        // Overflowing stride * count: 0x8000_0000 * 2 wraps u32 to 0 (previously div-by-zero in release).
+        let overflow_spec = PeriodicPatternSpec {
+            strides: vec![(0x8000_0000, 2)],
+        };
+        assert!(PeriodicPattern::from_spec(&overflow_spec).is_err());
+
+        // Direct struct construction with crafted overflow/zero/out-of-range fields must not panic.
+        let crafted = [
+            PeriodicPattern {
+                shape: [(2, 2), (3, 2), (6, 1)],
+            },
+            PeriodicPattern {
+                shape: [(0x8000_0000, 2), (1, 1), (1, 1)],
+            },
+            PeriodicPattern {
+                shape: [(0, 2), (2, 1), (2, 1)],
+            },
+            PeriodicPattern {
+                shape: [(1, 0), (1, 1), (1, 1)],
+            },
+            PeriodicPattern {
+                shape: [(1, 257), (257, 1), (257, 1)],
+            },
+            PeriodicPattern {
+                shape: [(257, 2), (514, 1), (514, 1)],
+            },
+        ];
+        for pat in crafted {
+            assert!(pat.try_to_bytes().is_err());
+            assert!(!pat.is_valid());
         }
     }
 }

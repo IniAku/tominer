@@ -13,11 +13,12 @@ SupplementaryGroups=video render
 WorkingDirectory=/var/lib/tominer
 ExecStart=/usr/local/bin/tominer --config /etc/tominer/config.toml
 Restart=on-failure
+RestartPreventExitStatus=70
 RestartSec=5s
 TimeoutStopSec=35s
 KillSignal=SIGTERM
 
-# Hardening (Doc 08 §5)
+# Service sandboxing and hardening
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true

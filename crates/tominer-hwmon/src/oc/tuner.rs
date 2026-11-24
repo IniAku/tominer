@@ -844,7 +844,7 @@ mod tests {
             allow_unmonitored: false,
             apply: false,
         };
-        let mut sm = TuneStateMachine::new(cfg, sample_meta(), "0.1.0").unwrap();
+        let mut sm = TuneStateMachine::new(cfg, sample_meta(), "1.0.0").unwrap();
         sm.complete_preflight(true).unwrap();
 
         // 1. Baseline step

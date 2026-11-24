@@ -17,8 +17,8 @@ pub use router::build_router;
 pub use state::{
     ApiState, ControlBridge, ControlError, ControlStateResponse, DefaultControlBridge,
     GpuOcStatus, GpuPauseStatus, OcApplyResponse, OcFanSetting, OcMutationPayload, OcStateResponse,
-    PoolSwitchAction, PoolSwitchRequest, PoolSwitchResponse, PAUSE_COOLDOWN_SECS,
-    POOL_SWITCH_COOLDOWN_SECS,
+    PoolSwitchAction, PoolSwitchRequest, PoolSwitchResponse, OC_COOLDOWN_SECS,
+    PAUSE_COOLDOWN_SECS, POOL_SWITCH_COOLDOWN_SECS,
 };
 
 /// Errors returned by the HTTP API server listener.
@@ -62,6 +62,21 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let local_addr = listener.local_addr()?;
+    if !local_addr.ip().is_loopback() {
+        if state.api_key.as_deref().is_none_or(str::is_empty) {
+            tracing::warn!(
+                addr = %local_addr,
+                "HTTP API bound to non-loopback address without --api-key; telemetry endpoints are unauthenticated on the network"
+            );
+        }
+        if state.api_control.is_any_enabled() {
+            tracing::warn!(
+                addr = %local_addr,
+                control = ?state.api_control.to_vec(),
+                "HTTP API --api-control is enabled on a non-loopback cleartext HTTP listener; bind to 127.0.0.1 or front with TLS/VPN"
+            );
+        }
+    }
     tracing::info!(addr = %local_addr, "HTTP telemetry & control API listening");
 
     let app = build_router(state);

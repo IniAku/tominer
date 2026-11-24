@@ -1,6 +1,6 @@
 //! Per-connection Pearl Stratum `v2` / legacy V1 session FSM, timers, and `pearl.challenge` orchestration.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,6 +53,15 @@ pub const MAX_PENDING_CHALLENGES: usize = 4;
 
 /// Maximum `pearl.challenge` requests accepted per 60-second sliding window per connection.
 pub const MAX_CHALLENGES_PER_MINUTE: usize = 12;
+
+/// Maximum early notifications buffered during the authorize handshake window.
+pub const MAX_EARLY_NOTIFICATIONS: usize = 64;
+
+/// Maximum distinct unknown Stratum method names tracked per session.
+pub const MAX_SEEN_UNKNOWN_METHODS: usize = 256;
+
+/// Maximum unacknowledged control request IDs (`ping`/`stats`/`challenge_response`) tracked per session.
+pub const MAX_PENDING_CONTROL_IDS: usize = 256;
 
 /// Pluggable async solver for `pearl.challenge` tasks (GPU BLAKE3 solver in `tominer-daemon`
 /// or [`CpuBlake3ChallengeSolver`] for tests/fallback).
@@ -443,7 +452,15 @@ async fn wait_for_rpc_response(
                 debug!(id, expected_id, "ignoring unexpected response ID during authorize");
             }
             Ok(RpcMessage::Notification { method, params, .. }) => {
-                early_notifications.push((method, params));
+                if early_notifications.len() < MAX_EARLY_NOTIFICATIONS {
+                    early_notifications.push((method, params));
+                } else {
+                    warn!(
+                        method,
+                        cap = MAX_EARLY_NOTIFICATIONS,
+                        "dropping early notification during authorize: buffer cap reached"
+                    );
+                }
             }
             Err(CodecError::JsonParse(e)) => {
                 consecutive_json_errors += 1;
@@ -612,7 +629,7 @@ pub async fn run_authorized_session(
                     state.active_challenge = None;
                     if let Some(sol) = maybe_solution {
                         let req_id = next_req_id.fetch_add(1, Ordering::Relaxed);
-                        state.pending_control_ids.insert(req_id, PendingControl::ChallengeResponse);
+                        state.track_pending_control(req_id, PendingControl::ChallengeResponse);
                         let frame = encode_challenge_response(req_id, &sol);
                         let _ = writer_handle.send_control(frame).await;
                         debug!(challenge_id, req_id, "submitted pearl.challenge_response");
@@ -645,7 +662,7 @@ pub async fn run_authorized_session(
             // 7. Keepalive (`mining.ping`).
             _ = keepalive_tick.tick(), if !draining && state.keepalive_enabled => {
                 let req_id = next_req_id.fetch_add(1, Ordering::Relaxed);
-                state.pending_control_ids.insert(req_id, PendingControl::Ping(Instant::now()));
+                state.track_pending_control(req_id, PendingControl::Ping(Instant::now()));
                 let frame = encode_ping(req_id);
                 let _ = writer_handle.send_control(frame).await;
             }
@@ -658,7 +675,7 @@ pub async fn run_authorized_session(
                     .map(|g| g.clone())
                     .unwrap_or_else(|_| Value::Object(Default::default()));
                 let req_id = next_req_id.fetch_add(1, Ordering::Relaxed);
-                state.pending_control_ids.insert(req_id, PendingControl::Stats);
+                state.track_pending_control(req_id, PendingControl::Stats);
                 let frame = encode_stats(req_id, &payload);
                 let _ = writer_handle.send_control(frame).await;
             }
@@ -729,7 +746,7 @@ struct ActiveSessionState {
     warned_legacy_cert_version: bool,
     max_difficulty: Option<f64>,
     diff_factor: Option<f64>,
-    pending_control_ids: HashMap<u64, PendingControl>,
+    pending_control_ids: BTreeMap<u64, PendingControl>,
 
     // Challenge dedup, rate-limiting & cancellation state.
     challenge_dedup_set: HashSet<String>,
@@ -765,7 +782,7 @@ impl ActiveSessionState {
             warned_legacy_cert_version: false,
             max_difficulty,
             diff_factor,
-            pending_control_ids: HashMap::new(),
+            pending_control_ids: BTreeMap::new(),
             challenge_dedup_set: HashSet::new(),
             challenge_dedup_ring: VecDeque::with_capacity(CHALLENGE_DEDUP_CAP),
             challenge_timestamps: VecDeque::with_capacity(MAX_CHALLENGES_PER_MINUTE),
@@ -778,6 +795,13 @@ impl ActiveSessionState {
             _writer_handle: writer_handle,
             _next_req_id: next_req_id,
         }
+    }
+
+    fn track_pending_control(&mut self, req_id: u64, ctrl: PendingControl) {
+        while self.pending_control_ids.len() >= MAX_PENDING_CONTROL_IDS {
+            let _ = self.pending_control_ids.pop_first();
+        }
+        self.pending_control_ids.insert(req_id, ctrl);
     }
 
     fn cancel_all_challenges(&mut self) {
@@ -1026,10 +1050,17 @@ async fn handle_notification(
             warn!(params = %params, "ignoring unsolicited client.reconnect");
         }
         other => {
-            if state.seen_unknown_methods.insert(other.to_string()) {
+            if state.seen_unknown_methods.contains(other) {
+                debug!(method = other, "ignoring unknown Stratum method");
+            } else if state.seen_unknown_methods.len() < MAX_SEEN_UNKNOWN_METHODS {
+                state.seen_unknown_methods.insert(other.to_string());
                 warn!(method = other, "ignoring unknown Stratum method (logged once per session)");
             } else {
-                debug!(method = other, "ignoring unknown Stratum method");
+                debug!(
+                    method = other,
+                    cap = MAX_SEEN_UNKNOWN_METHODS,
+                    "ignoring unknown Stratum method (seen-method cap reached)"
+                );
             }
         }
     }

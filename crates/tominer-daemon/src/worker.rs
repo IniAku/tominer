@@ -2732,7 +2732,7 @@ mod tests {
             index: 0,
             pools: vec![pool_url],
         };
-        let mut rig_snap = RigRuntimeSnapshot::new("0.1.0", initial_pool, vec![gpu_snap]);
+        let mut rig_snap = RigRuntimeSnapshot::new("1.0.0", initial_pool, vec![gpu_snap]);
         rig_snap.stage = RuntimeStage::Mining;
         let snapshot = Arc::new(ArcSwap::from_pointee(rig_snap));
 
@@ -2784,7 +2784,7 @@ mod tests {
             Arc::clone(&snapshot),
             Arc::new(cfg),
             Arc::new(bridge),
-            "0.1.0",
+            "1.0.0",
             0,
             None,
         ));
@@ -2874,7 +2874,7 @@ mod tests {
             active_lane: None,
         };
         let snap = Arc::new(ArcSwap::from_pointee(RigRuntimeSnapshot::new(
-            "0.1.0",
+            "1.0.0",
             pool,
             vec![make_gpu(0, pci0.clone()), make_gpu(1, pci1.clone())],
         )));
@@ -2903,7 +2903,7 @@ mod tests {
             pools: vec!["stratum+tcp://127.0.0.1:3333".into()],
         };
         let mut rig = RigRuntimeSnapshot::new(
-            "0.1.0",
+            "1.0.0",
             pool,
             vec![GpuRuntimeSnapshot {
                 id: 0,

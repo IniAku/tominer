@@ -24,6 +24,9 @@ pub const PAUSE_COOLDOWN_SECS: u64 = 10;
 /// Default cooldown between `POST /control/pool` switches.
 pub const POOL_SWITCH_COOLDOWN_SECS: u64 = 5;
 
+/// Default cooldown between mutating `/control/oc` (`PUT`/`PATCH`/`DELETE`) operations.
+pub const OC_COOLDOWN_SECS: u64 = 5;
+
 /// Relative pool switch direction for `POST /control/pool`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -590,7 +593,9 @@ pub struct ApiState {
     pub control: Arc<dyn ControlBridge>,
     pub pause_limiter: Arc<CooldownLimiter>,
     pub pool_limiter: Arc<CooldownLimiter>,
+    pub oc_limiter: Arc<CooldownLimiter>,
     pub reconfig_tracker: Arc<Mutex<ReconfigLimiter>>,
+    pub overlay_lock: Arc<Mutex<()>>,
     pub version: String,
 }
 
@@ -621,11 +626,21 @@ impl ApiState {
             pool_limiter: Arc::new(CooldownLimiter::new(Duration::from_secs(
                 POOL_SWITCH_COOLDOWN_SECS,
             ))),
+            oc_limiter: Arc::new(CooldownLimiter::new(Duration::from_secs(
+                OC_COOLDOWN_SECS,
+            ))),
             reconfig_tracker: Arc::new(Mutex::new(ReconfigLimiter::from_supervisor(
                 reconfig_count,
                 reconfig_last_ago_secs,
             ))),
+            overlay_lock: Arc::new(Mutex::new(())),
             version: version.into(),
         }
+    }
+
+    /// Overrides the `/control/oc` mutation cooldown duration (primarily for tests).
+    pub fn with_oc_cooldown(mut self, cooldown: Duration) -> Self {
+        self.oc_limiter = Arc::new(CooldownLimiter::new(cooldown));
+        self
     }
 }

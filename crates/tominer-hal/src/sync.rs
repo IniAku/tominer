@@ -2,7 +2,7 @@
 //!
 //! Zero heap allocations occur inside `wait_calibrated`.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::device::{StreamHandle, SyncPolicy, SyncWaitStats};
@@ -13,6 +13,7 @@ const CALIBRATION_SAMPLES: usize = 16;
 const CALIBRATION_TARGET_US: u64 = 200;
 const MIN_WAKE_MARGIN_US: u64 = 150;
 const MAX_WAKE_MARGIN_US: u64 = 20_000;
+const MAX_CANCEL_POLL_SLICE: Duration = Duration::from_millis(4);
 const WARMUP_SLICES: u32 = 4;
 const EWMA_ALPHA: f64 = 0.15;
 const EWMA_KEEP: f64 = 1.0 - EWMA_ALPHA;
@@ -194,7 +195,10 @@ pub struct AdaptiveEventSync<B: EventBackendOps> {
     ewma_us: f64,
     mad_us: f64,
     warmup_remaining: u32,
-    last_record_at: Option<Instant>,
+    origin: Instant,
+    /// Nanoseconds since `origin` + 1 (`0` means no `record()` timestamp pending).
+    /// Stored atomically so `EventSync::record(&self)` captures overlapped CPU prep time.
+    last_record_offset_ns: AtomicU64,
 }
 
 impl<B: EventBackendOps> AdaptiveEventSync<B> {
@@ -216,7 +220,8 @@ impl<B: EventBackendOps> AdaptiveEventSync<B> {
             ewma_us: 0.0,
             mad_us: 0.0,
             warmup_remaining: WARMUP_SLICES,
-            last_record_at: None,
+            origin: Instant::now(),
+            last_record_offset_ns: AtomicU64::new(0),
         }
     }
 
@@ -230,6 +235,18 @@ impl<B: EventBackendOps> AdaptiveEventSync<B> {
         self.ewma_us = 0.0;
         self.mad_us = 0.0;
         self.warmup_remaining = WARMUP_SLICES;
+        self.last_record_offset_ns.store(0, Ordering::Release);
+    }
+
+    fn take_record_origin(&self, fallback: Instant) -> Instant {
+        let raw = self.last_record_offset_ns.swap(0, Ordering::AcqRel);
+        if raw == 0 {
+            fallback
+        } else {
+            self.origin
+                .checked_add(Duration::from_nanos(raw - 1))
+                .unwrap_or(fallback)
+        }
     }
 
     /// Returns the calibrated OS wakeup margin.
@@ -265,7 +282,10 @@ impl<B: EventBackendOps> AdaptiveEventSync<B> {
 
 impl<B: EventBackendOps> EventSync for AdaptiveEventSync<B> {
     fn record(&self, stream: StreamHandle) -> Result<(), HalError> {
-        self.backend.record_event(stream)
+        self.backend.record_event(stream)?;
+        let ns = self.origin.elapsed().as_nanos().min(u64::MAX as u128 - 1) as u64;
+        self.last_record_offset_ns.store(ns + 1, Ordering::Release);
+        Ok(())
     }
 
     fn wait_calibrated(
@@ -274,7 +294,7 @@ impl<B: EventBackendOps> EventSync for AdaptiveEventSync<B> {
         expected_epoch: u32,
     ) -> Result<SyncWaitStats, HalError> {
         let wait_start = Instant::now();
-        let record_origin = self.last_record_at.unwrap_or(wait_start);
+        let record_origin = self.take_record_origin(wait_start);
         let mut slept = Duration::ZERO;
         let mut poll_iterations: u32 = 0;
 
@@ -282,13 +302,12 @@ impl<B: EventBackendOps> EventSync for AdaptiveEventSync<B> {
         if self.backend.query_event()? {
             let total = wait_start.elapsed();
             self.update_ewma(record_origin.elapsed());
-            self.last_record_at = None;
             return Ok(SyncWaitStats {
                 total_wait: total,
                 slept: Duration::ZERO,
                 spun: total,
                 poll_iterations: 1,
-                cancelled: cancel_epoch.load(Ordering::Relaxed) != expected_epoch,
+                cancelled: cancel_epoch.load(Ordering::Acquire) != expected_epoch,
             });
         }
 
@@ -297,13 +316,12 @@ impl<B: EventBackendOps> EventSync for AdaptiveEventSync<B> {
                 self.backend.sync_event_blocking()?;
                 let total = wait_start.elapsed();
                 self.update_ewma(record_origin.elapsed());
-                self.last_record_at = None;
                 Ok(SyncWaitStats {
                     total_wait: total,
                     slept: total,
                     spun: Duration::ZERO,
                     poll_iterations: 1,
-                    cancelled: cancel_epoch.load(Ordering::Relaxed) != expected_epoch,
+                    cancelled: cancel_epoch.load(Ordering::Acquire) != expected_epoch,
                 })
             }
             SyncPolicy::Spin => {
@@ -314,7 +332,7 @@ impl<B: EventBackendOps> EventSync for AdaptiveEventSync<B> {
                     if self.backend.query_event()? {
                         break;
                     }
-                    if cancel_epoch.load(Ordering::Relaxed) != expected_epoch {
+                    if cancel_epoch.load(Ordering::Acquire) != expected_epoch {
                         cancelled = true;
                         break;
                     }
@@ -325,7 +343,6 @@ impl<B: EventBackendOps> EventSync for AdaptiveEventSync<B> {
                 if !cancelled {
                     self.update_ewma(record_origin.elapsed());
                 }
-                self.last_record_at = None;
                 Ok(SyncWaitStats {
                     total_wait: total,
                     slept: Duration::ZERO,
@@ -335,10 +352,16 @@ impl<B: EventBackendOps> EventSync for AdaptiveEventSync<B> {
                 })
             }
             SyncPolicy::Auto => {
-                let mut cancelled = false;
+                let mut cancelled = cancel_epoch.load(Ordering::Acquire) != expected_epoch;
 
                 // Only perform predictive sleep once warmup has seeded EWMA.
-                if self.warmup_remaining == 0 && self.fixed_poll_us == 0 && self.ewma_us > 0.0 {
+                // Chunk sleep into <= 4 ms slices so cancellation wakes in < 5 ms even on
+                // 400-500 ms AMD steps.
+                if !cancelled
+                    && self.warmup_remaining == 0
+                    && self.fixed_poll_us == 0
+                    && self.ewma_us > 0.0
+                {
                     let wake_margin_us = self.wake_margin.as_secs_f64() * 1_000_000.0;
                     let target_sleep_us =
                         (self.ewma_us - 2.0 * self.mad_us - wake_margin_us).max(0.0);
@@ -347,7 +370,21 @@ impl<B: EventBackendOps> EventSync for AdaptiveEventSync<B> {
                     if remaining_sleep_us >= 100.0 {
                         let sleep_dur = Duration::from_micros(remaining_sleep_us as u64);
                         let s0 = Instant::now();
-                        sleep_high_res(sleep_dur);
+                        let sleep_deadline = s0 + sleep_dur;
+                        loop {
+                            if cancel_epoch.load(Ordering::Acquire) != expected_epoch {
+                                cancelled = true;
+                                break;
+                            }
+                            let Some(rem) = sleep_deadline.checked_duration_since(Instant::now())
+                            else {
+                                break;
+                            };
+                            if rem < Duration::from_micros(100) {
+                                break;
+                            }
+                            sleep_high_res(rem.min(MAX_CANCEL_POLL_SLICE));
+                        }
                         slept = s0.elapsed();
                     }
                 }
@@ -355,24 +392,26 @@ impl<B: EventBackendOps> EventSync for AdaptiveEventSync<B> {
                 // Final low-jitter poll tail (checks cancel_epoch every iteration).
                 let spin_start = Instant::now();
                 let mut backoff_us: u64 = 1;
-                loop {
-                    poll_iterations = poll_iterations.saturating_add(1);
-                    if self.backend.query_event()? {
-                        break;
-                    }
-                    if cancel_epoch.load(Ordering::Relaxed) != expected_epoch {
-                        cancelled = true;
-                        break;
-                    }
-                    if self.fixed_poll_us > 0 {
-                        sleep_high_res(Duration::from_micros(self.fixed_poll_us as u64));
-                    } else if self.warmup_remaining > 0 {
-                        sleep_high_res(Duration::from_micros(50));
-                    } else {
-                        for _ in 0..(backoff_us * 8) {
-                            std::hint::spin_loop();
+                if !cancelled {
+                    loop {
+                        poll_iterations = poll_iterations.saturating_add(1);
+                        if self.backend.query_event()? {
+                            break;
                         }
-                        backoff_us = (backoff_us * 2).min(4);
+                        if cancel_epoch.load(Ordering::Acquire) != expected_epoch {
+                            cancelled = true;
+                            break;
+                        }
+                        if self.fixed_poll_us > 0 {
+                            sleep_high_res(Duration::from_micros(self.fixed_poll_us as u64));
+                        } else if self.warmup_remaining > 0 {
+                            sleep_high_res(Duration::from_micros(50));
+                        } else {
+                            for _ in 0..(backoff_us * 8) {
+                                std::hint::spin_loop();
+                            }
+                            backoff_us = (backoff_us * 2).min(4);
+                        }
                     }
                 }
                 let spun = spin_start.elapsed();
@@ -380,7 +419,6 @@ impl<B: EventBackendOps> EventSync for AdaptiveEventSync<B> {
                 if !cancelled {
                     self.update_ewma(record_origin.elapsed());
                 }
-                self.last_record_at = None;
                 Ok(SyncWaitStats {
                     total_wait: total,
                     slept,
@@ -478,5 +516,55 @@ mod tests {
         let epoch = AtomicU32::new(2);
         let stats = sync.wait_calibrated(&epoch, 1).unwrap();
         assert!(stats.cancelled);
+    }
+
+    #[test]
+    fn auto_policy_predictive_sleep_wakes_promptly_on_cancel() {
+        let mut sync = AdaptiveEventSync::with_wake_margin(
+            CountdownBackend::new(usize::MAX),
+            SyncPolicy::Auto,
+            Duration::from_micros(200),
+        );
+        // Simulate a 400 ms GPU step after warmup.
+        sync.warmup_remaining = 0;
+        sync.ewma_us = 400_000.0;
+        sync.mad_us = 1_000.0;
+
+        let epoch = std::sync::Arc::new(AtomicU32::new(10));
+        let epoch_bg = std::sync::Arc::clone(&epoch);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(12));
+            epoch_bg.store(11, Ordering::Release);
+        });
+
+        let start = Instant::now();
+        let stats = sync.wait_calibrated(&epoch, 10).unwrap();
+        let elapsed = start.elapsed();
+        handle.join().unwrap();
+
+        assert!(stats.cancelled);
+        assert!(
+            elapsed < Duration::from_millis(80),
+            "predictive sleep should wake promptly on cancel (took {elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn record_tracks_overlapped_cpu_time_in_ewma() {
+        let mut sync = AdaptiveEventSync::with_wake_margin(
+            CountdownBackend::new(0),
+            SyncPolicy::Auto,
+            Duration::from_micros(200),
+        );
+        let epoch = AtomicU32::new(1);
+        sync.record(StreamHandle(1)).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        let stats = sync.wait_calibrated(&epoch, 1).unwrap();
+        assert!(!stats.cancelled);
+        assert!(
+            sync.slice_duration_ewma() >= Duration::from_millis(8),
+            "EWMA should reflect elapsed time since record(), got {:?}",
+            sync.slice_duration_ewma()
+        );
     }
 }

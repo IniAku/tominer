@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Phase A (RX 6700 XT gfx1031) & Phase B (RTX 4080 sm_89 / RDNA3/4) Benchmark & Profiler Helper (Doc 08 §4).
+# Phase A (RX 6700 XT gfx1031) & Phase B (RTX 4080 sm_89 / RDNA3/4) Benchmark & Profiler Helper.
 set -euo pipefail
 
 TOMINER_BIN="${TOMINER_BIN:-./target/release/tominer}"
@@ -38,7 +38,7 @@ case "${PHASE}" in
             find "${XDG_CACHE_HOME:-$HOME/.cache}/comgr" -name 'llvmcache-*' | tee "${OUT_DIR}/comgr_before.txt"
         fi
         timeout "${DURATION_SECS}" "${TOMINER_BIN}" \
-            -o "${POOL_URL}" -u "${WALLET}" -w x \
+            -o "${POOL_URL}" -u "${WALLET}" -p x \
             --api-port 4068 \
             --log-file "${OUT_DIR}/phase_a.log" || true
         ;;
@@ -46,14 +46,14 @@ case "${PHASE}" in
         echo "[Phase B] NVIDIA RTX 4080 (sm_89) steady-state benchmark -> ${OUT_DIR}"
         CUDA_MODULE_LOADING=LAZY CUDA_DEVICE_ORDER=PCI_BUS_ID \
         timeout "${DURATION_SECS}" "${TOMINER_BIN}" \
-            -o "${POOL_URL}" -u "${WALLET}" -w x \
+            -o "${POOL_URL}" -u "${WALLET}" -p x \
             --api-port 4068 \
             --log-file "${OUT_DIR}/phase_b_nvidia.log" || true
         ;;
     phase-b-amd)
         echo "[Phase B] AMD RDNA3/4 (WMMA) steady-state benchmark -> ${OUT_DIR}"
         timeout "${DURATION_SECS}" "${TOMINER_BIN}" \
-            -o "${POOL_URL}" -u "${WALLET}" -w x \
+            -o "${POOL_URL}" -u "${WALLET}" -p x \
             --api-port 4068 \
             --log-file "${OUT_DIR}/phase_b_amd.log" || true
         ;;
@@ -75,7 +75,7 @@ case "${PHASE}" in
         fi
         CUDA_MODULE_LOADING=LAZY CUDA_DEVICE_ORDER=PCI_BUS_ID \
         ncu --set full --target-processes all -o "${OUT_DIR}/tominer_ncu" \
-            timeout 30 "${TOMINER_BIN}" -o "${POOL_URL}" -u "${WALLET}" -w x || true
+            timeout 30 "${TOMINER_BIN}" -o "${POOL_URL}" -u "${WALLET}" -p x || true
         ;;
     -h|--help|help)
         usage

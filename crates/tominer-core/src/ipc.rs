@@ -2,6 +2,7 @@
 
 use std::io::{Read, Write};
 
+use bincode::Options;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_big_array::BigArray;
 use thiserror::Error;
@@ -256,14 +257,19 @@ pub fn decode_frame_header(header: &[u8; IPC_HEADER_BYTES]) -> Result<IpcFrameHe
     })
 }
 
-/// Decodes a `bincode`-serialized [`IpcEnvelope`] payload.
+/// Decodes a `bincode`-serialized [`IpcEnvelope`] payload with a strict allocation limit.
 pub fn decode_frame_payload<T: DeserializeOwned>(
     payload: &[u8],
 ) -> Result<IpcEnvelope<T>, IpcError> {
     if payload.len() > MAX_IPC_FRAME_BYTES {
         return Err(IpcError::FrameTooLarge { len: payload.len() });
     }
-    bincode::deserialize(payload).map_err(|e| IpcError::Decode(e.to_string()))
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(MAX_IPC_FRAME_BYTES as u64)
+        .deserialize(payload)
+        .map_err(|e| IpcError::Decode(e.to_string()))
 }
 
 /// Writes a framed `PRLI` message to `writer` and flushes it.
@@ -360,5 +366,18 @@ mod tests {
             decode_frame_header(&too_big),
             Err(IpcError::FrameTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn payload_decoder_rejects_malicious_huge_length_prefix_without_oom() {
+        // Craft a tiny payload claiming a multi-gigabyte string inside IpcEnvelope<SupervisorToWorker>.
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(&1u64.to_le_bytes()); // seq
+        crafted.extend_from_slice(&2u64.to_le_bytes()); // sent_at_ms
+        crafted.extend_from_slice(&1u32.to_le_bytes()); // AssignJob variant index
+        crafted.extend_from_slice(&1u64.to_le_bytes()); // job_generation
+        crafted.extend_from_slice(&(u64::MAX / 2).to_le_bytes()); // huge job_id String length
+        let err = decode_frame_payload::<SupervisorToWorker>(&crafted).unwrap_err();
+        assert!(matches!(err, IpcError::Decode(_)));
     }
 }

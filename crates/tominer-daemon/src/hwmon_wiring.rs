@@ -305,7 +305,9 @@ impl ActiveOcManager {
         outcome: &SafetyTickOutcome,
         pool_handle: &PoolManagerHandle,
     ) -> Option<EmergencyShutdownTrigger> {
-        pool_handle.set_all_gpus_scheduled_off(outcome.all_gpus_scheduled_off);
+        if let Some(off) = outcome.schedule_pool_transition {
+            pool_handle.set_all_gpus_scheduled_off(off);
+        }
 
         if !self.dry_run {
             for cmd in &outcome.fan_commands {
@@ -384,7 +386,9 @@ pub fn apply_schedule_pool_state(
     outcome: &SafetyTickOutcome,
     pool_handle: &PoolManagerHandle,
 ) {
-    pool_handle.set_all_gpus_scheduled_off(outcome.all_gpus_scheduled_off);
+    if let Some(off) = outcome.schedule_pool_transition {
+        pool_handle.set_all_gpus_scheduled_off(off);
+    }
 }
 
 fn build_manual_oc_spec(cfg: &ResolvedConfig, idx: usize, pci: &PciBusId) -> GpuOcSpec {
@@ -573,7 +577,7 @@ mod tests {
             pools: vec!["stratum+tcp://127.0.0.1:3333".to_string()],
         };
         let rig = Arc::new(ArcSwap::from_pointee(RigRuntimeSnapshot::new(
-            "0.1.0",
+            "1.0.0",
             pool,
             gpu_snaps,
         )));

@@ -56,8 +56,24 @@ where
         "hipStreamEndCapture",
     );
 
-    record_res?;
-    end_res?;
+    if let Err(e) = record_res {
+        if !graph.is_null() {
+            // SAFETY: Destroy captured graph handle before returning `record_ops` error.
+            unsafe {
+                let _ = destroy_graph(graph);
+            }
+        }
+        return Err(e);
+    }
+    if let Err(e) = end_res {
+        if !graph.is_null() {
+            // SAFETY: Destroy any non-null graph handle returned alongside an error.
+            unsafe {
+                let _ = destroy_graph(graph);
+            }
+        }
+        return Err(e);
+    }
 
     let mut exec = ptr::null_mut();
     // SAFETY: `graph` is a valid captured `hipGraph_t`; error log pointers are optional NULL.

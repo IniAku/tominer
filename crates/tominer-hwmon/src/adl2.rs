@@ -334,15 +334,17 @@ mod imp {
             }
             .map_err(|e| Adl2Error::Unavailable(e.to_string()))?;
 
+            extern "C" {
+                fn calloc(num: usize, size: usize) -> *mut c_void;
+            }
+
             unsafe extern "C" fn adl_malloc(size: c_int) -> *mut c_void {
                 if size <= 0 {
                     return std::ptr::null_mut();
                 }
-                let Ok(layout) = std::alloc::Layout::from_size_align(size as usize, 8) else {
-                    return std::ptr::null_mut();
-                };
-                // SAFETY: `size > 0` checked above; callers free via ADL2 cleanup.
-                std::alloc::alloc_zeroed(layout).cast()
+                // SAFETY: `size > 0` checked above; CRT `calloc` pairs safely with `atiadlxx.dll`'s
+                // CRT `free()` without corrupting Rust's global allocator heap.
+                calloc(1, size as usize)
             }
 
             let create_fn: FnAdl2MainControlCreate = unsafe {

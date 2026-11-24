@@ -516,7 +516,7 @@ mod tests {
             quarantined_vram_mib: 0,
             active_lane: Some("rdna2_dot4_gfx1031".into()),
         };
-        let mut snap = RigRuntimeSnapshot::new("0.1.0", pool, vec![gpu]);
+        let mut snap = RigRuntimeSnapshot::new("1.0.0", pool, vec![gpu]);
         snap.set_gpu_telemetry(
             0,
             GpuExtendedTelemetry {

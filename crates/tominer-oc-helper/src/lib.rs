@@ -15,11 +15,18 @@ use tominer_hwmon::HELPER_LEASE_SECS;
 /// Default Unix domain socket path for `tominer-oc-helper`.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/tominer-oc-helper/oc.sock";
 
+/// Default Unix socket file permissions (`0o660`).
+pub const DEFAULT_SOCKET_MODE: u32 = 0o660;
+
 /// Configuration for [`server::OcHelperServer`].
 #[derive(Debug, Clone)]
 pub struct OcHelperConfig {
     /// Unix domain socket path to bind.
     pub socket_path: PathBuf,
+    /// Unix socket permissions applied after bind (masked to `0o777`, default `0o660`).
+    pub socket_mode: u32,
+    /// Optional Unix group ID (`chown`) applied to the bound socket file.
+    pub socket_gid: Option<u32>,
     /// Allowed peer effective UIDs. When both `allow_uids` and `allow_gids` are empty,
     /// defaults to `[current_euid()]`.
     pub allow_uids: Vec<u32>,
@@ -36,6 +43,8 @@ impl Default for OcHelperConfig {
     fn default() -> Self {
         Self {
             socket_path: PathBuf::from(DEFAULT_SOCKET_PATH),
+            socket_mode: DEFAULT_SOCKET_MODE,
+            socket_gid: None,
             allow_uids: Vec::new(),
             allow_gids: Vec::new(),
             lease_duration: Duration::from_secs(HELPER_LEASE_SECS),

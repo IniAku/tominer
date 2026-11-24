@@ -157,6 +157,7 @@ impl Compact128BufferLayout {
             .saturating_add(self.pairs_a_bytes)
             .saturating_add(self.pairs_b_bytes)
             .saturating_add(self.schedule_b_bytes)
+            .saturating_add(self.schedule_joint_bytes)
             .saturating_add(self.w0_bytes)
             .saturating_add(self.ov_bytes)
     }
@@ -572,13 +573,48 @@ pub fn prepare_gpu_job_with_options(
         .checked_mul(8)
         .ok_or_else(|| JobPrepError::InvalidGeometry("perm buffer size overflow".into()))?;
 
-    let k_job_buf = dev.alloc_device(32, 64)?;
-    let a_noise_seed_buf = dev.alloc_device(32, 64)?;
-    let b_noise_seed_buf = dev.alloc_device(32, 64)?;
-    let perm_a_buf = dev.alloc_device(perm_bytes.max(64), 64)?;
-    let perm_b_buf = dev.alloc_device(perm_bytes.max(64), 64)?;
-    let noise_a_buf = dev.alloc_device(noise_a_bytes.max(64), 256)?;
-    let noise_b_t_buf = dev.alloc_device(noise_b_bytes.max(64), 256)?;
+    struct DeviceBufGuard<'a> {
+        dev: &'a dyn GpuDevice,
+        buf: Option<DeviceBuf>,
+    }
+
+    impl<'a> DeviceBufGuard<'a> {
+        fn alloc(dev: &'a dyn GpuDevice, bytes: usize, align: usize) -> Result<Self, JobPrepError> {
+            Ok(Self {
+                dev,
+                buf: Some(dev.alloc_device(bytes, align)?),
+            })
+        }
+
+        fn buf(&self) -> DeviceBuf {
+            self.buf.expect("DeviceBufGuard buffer still owned")
+        }
+
+        fn into_inner(mut self) -> DeviceBuf {
+            self.buf.take().expect("DeviceBufGuard buffer still owned")
+        }
+    }
+
+    impl Drop for DeviceBufGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(buf) = self.buf.take() {
+                let _ = self.dev.free_device(buf);
+            }
+        }
+    }
+
+    let k_job_guard = DeviceBufGuard::alloc(dev, 32, 64)?;
+    let a_noise_seed_guard = DeviceBufGuard::alloc(dev, 32, 64)?;
+    let b_noise_seed_guard = DeviceBufGuard::alloc(dev, 32, 64)?;
+    let perm_a_guard = DeviceBufGuard::alloc(dev, perm_bytes.max(64), 64)?;
+    let perm_b_guard = DeviceBufGuard::alloc(dev, perm_bytes.max(64), 64)?;
+    let noise_a_guard = DeviceBufGuard::alloc(dev, noise_a_bytes.max(64), 256)?;
+    let noise_b_t_guard = DeviceBufGuard::alloc(dev, noise_b_bytes.max(64), 256)?;
+
+    let k_job_buf = k_job_guard.buf();
+    let b_noise_seed_buf = b_noise_seed_guard.buf();
+    let perm_b_buf = perm_b_guard.buf();
+    let noise_b_t_buf = noise_b_t_guard.buf();
 
     let build_cpu_const_trees = || -> Result<(ZeroMatrixMerkleTree, ZeroMatrixMerkleTree), JobPrepError> {
         if opts.verify_merkle_parity {
@@ -676,45 +712,44 @@ pub fn prepare_gpu_job_with_options(
 
         if base_fill == 0 {
             // Verify GPU `prl_jobprep_zero_cv` matches host `compute_zero_cv_cache`.
-            let zero_cvs_buf = dev.alloc_device(ZERO_SEED_CHUNKS * 32, 64)?;
-            let zero_root_buf = dev.alloc_device(32, 64)?;
-            let zero_check_res = (|| -> Result<(), JobPrepError> {
-                let fn_zero_cv = dev.get_function(jobprep_mod, "prl_jobprep_zero_cv")?;
-                let mut p_k = k_job_buf.ptr;
-                let mut p_cvs = zero_cvs_buf.ptr;
-                let mut p_root = zero_root_buf.ptr;
-                let mut args: [*mut c_void; 3] = [
-                    (&mut p_k as *mut u64).cast(),
-                    (&mut p_cvs as *mut u64).cast(),
-                    (&mut p_root as *mut u64).cast(),
-                ];
-                // SAFETY: `args` matches `prl_jobprep_zero_cv(const u32*, u32*, u32*)`.
-                unsafe {
-                    dev.launch_kernel(fn_zero_cv, LaunchDims::linear(1, 32), 0, stream, &mut args)?;
-                }
-                dev.stream_synchronize(stream)?;
-                let mut raw_root = [0u8; 32];
-                dev.memcpy_dtoh(&mut raw_root, zero_root_buf)?;
-                if raw_root != zero_cv_cache.subtree_root {
-                    return Err(JobPrepError::MerkleParity(format!(
-                        "prl_jobprep_zero_cv root {} != CPU {}",
-                        hex::encode(raw_root),
-                        hex::encode(zero_cv_cache.subtree_root)
-                    )));
-                }
-                Ok(())
-            })();
-            let _ = dev.free_device(zero_cvs_buf);
-            let _ = dev.free_device(zero_root_buf);
-            zero_check_res?;
+            let zero_cvs_guard = DeviceBufGuard::alloc(dev, ZERO_SEED_CHUNKS * 32, 64)?;
+            let zero_root_guard = DeviceBufGuard::alloc(dev, 32, 64)?;
+            let zero_cvs_buf = zero_cvs_guard.buf();
+            let zero_root_buf = zero_root_guard.buf();
+            let fn_zero_cv = dev.get_function(jobprep_mod, "prl_jobprep_zero_cv")?;
+            let mut p_k = k_job_buf.ptr;
+            let mut p_cvs = zero_cvs_buf.ptr;
+            let mut p_root = zero_root_buf.ptr;
+            let mut args: [*mut c_void; 3] = [
+                (&mut p_k as *mut u64).cast(),
+                (&mut p_cvs as *mut u64).cast(),
+                (&mut p_root as *mut u64).cast(),
+            ];
+            // SAFETY: `args` matches `prl_jobprep_zero_cv(const u32*, u32*, u32*)`.
+            unsafe {
+                dev.launch_kernel(fn_zero_cv, LaunchDims::linear(1, 32), 0, stream, &mut args)?;
+            }
+            dev.stream_synchronize(stream)?;
+            let mut raw_root = [0u8; 32];
+            dev.memcpy_dtoh(&mut raw_root, zero_root_buf)?;
+            if raw_root != zero_cv_cache.subtree_root {
+                return Err(JobPrepError::MerkleParity(format!(
+                    "prl_jobprep_zero_cv root {} != CPU {}",
+                    hex::encode(raw_root),
+                    hex::encode(zero_cv_cache.subtree_root)
+                )));
+            }
         }
 
         // Build chunk CVs and fold `A` + `B_T` on GPU (`prl_jobprep_const_leaf_cvs` or
         // `prl_jobprep_zero_leaf_cvs` + `prl_jobprep_merkle_level`).
         let max_leaves = a_leaves.max(b_leaves);
-        let zero_leaves_buf = dev.alloc_device(max_leaves * 32, 256)?;
-        let scratch_a_buf = dev.alloc_device(max_leaves.div_ceil(2).max(1) * 32, 256)?;
-        let scratch_b_buf = dev.alloc_device(max_leaves.div_ceil(4).max(1) * 32, 256)?;
+        let zero_leaves_guard = DeviceBufGuard::alloc(dev, max_leaves * 32, 256)?;
+        let scratch_a_guard = DeviceBufGuard::alloc(dev, max_leaves.div_ceil(2).max(1) * 32, 256)?;
+        let scratch_b_guard = DeviceBufGuard::alloc(dev, max_leaves.div_ceil(4).max(1) * 32, 256)?;
+        let zero_leaves_buf = zero_leaves_guard.buf();
+        let scratch_a_buf = scratch_a_guard.buf();
+        let scratch_b_buf = scratch_b_guard.buf();
 
         let trees_res = (|| -> Result<(ZeroMatrixMerkleTree, ZeroMatrixMerkleTree), JobPrepError> {
             let fn_merkle = dev.get_function(jobprep_mod, "prl_jobprep_merkle_level")?;
@@ -881,9 +916,9 @@ pub fn prepare_gpu_job_with_options(
             }
         })();
 
-        let _ = dev.free_device(zero_leaves_buf);
-        let _ = dev.free_device(scratch_a_buf);
-        let _ = dev.free_device(scratch_b_buf);
+        drop(scratch_b_guard);
+        drop(scratch_a_guard);
+        drop(zero_leaves_guard);
 
         let (a_tree, b_tree) = trees_res?;
         let root_a = a_tree.root();
@@ -916,47 +951,34 @@ pub fn prepare_gpu_job_with_options(
         Ok((a_tree, b_tree, b_noise_seed))
     })();
 
-    match init_res {
-        Ok((a_tree, b_tree, b_noise_seed)) => {
-            let root_a = a_tree.root();
-            let root_b = b_tree.root();
-            Ok(PreparedGpuJob {
-                header_hash,
-                job_key,
-                params,
-                config,
-                a_tree,
-                b_tree,
-                root_a,
-                root_b,
-                b_noise_seed,
-                zero_cv_cache,
-                nonce_leaf_idx,
-                cert_version: opts.cert_version,
-                compact128: opts.compact128,
-                basis_only: opts.basis_only,
-                base_fill,
-                noise_a_buf,
-                noise_b_t_buf,
-                a_noise_seed_buf,
-                k_job_buf,
-                perm_a_buf,
-                perm_b_buf,
-                b_noise_seed_buf,
-                freed: false,
-            })
-        }
-        Err(e) => {
-            let _ = dev.free_device(noise_a_buf);
-            let _ = dev.free_device(noise_b_t_buf);
-            let _ = dev.free_device(a_noise_seed_buf);
-            let _ = dev.free_device(k_job_buf);
-            let _ = dev.free_device(perm_a_buf);
-            let _ = dev.free_device(perm_b_buf);
-            let _ = dev.free_device(b_noise_seed_buf);
-            Err(e)
-        }
-    }
+    let (a_tree, b_tree, b_noise_seed) = init_res?;
+    let root_a = a_tree.root();
+    let root_b = b_tree.root();
+    Ok(PreparedGpuJob {
+        header_hash,
+        job_key,
+        params,
+        config,
+        a_tree,
+        b_tree,
+        root_a,
+        root_b,
+        b_noise_seed,
+        zero_cv_cache,
+        nonce_leaf_idx,
+        cert_version: opts.cert_version,
+        compact128: opts.compact128,
+        basis_only: opts.basis_only,
+        base_fill,
+        noise_a_buf: noise_a_guard.into_inner(),
+        noise_b_t_buf: noise_b_t_guard.into_inner(),
+        a_noise_seed_buf: a_noise_seed_guard.into_inner(),
+        k_job_buf: k_job_guard.into_inner(),
+        perm_a_buf: perm_a_guard.into_inner(),
+        perm_b_buf: perm_b_guard.into_inner(),
+        b_noise_seed_buf: b_noise_seed_guard.into_inner(),
+        freed: false,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

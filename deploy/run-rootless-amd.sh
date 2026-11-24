@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rootless Podman/Docker AMD `/dev/kfd` + `/dev/dri` smoke launcher (Doc 08 §5.2).
+# Rootless Podman/Docker AMD `/dev/kfd` + `/dev/dri` smoke launcher.
 set -euo pipefail
 
 RUNTIME="${CONTAINER_RUNTIME:-podman}"

@@ -9,8 +9,8 @@ use std::sync::Arc;
 use crate::cuda::loader::CudaApi;
 use crate::cuda::sys::{
     cu_check, CUcontext, CUdeviceptr, CUfunction, CUgraph, CUgraphConditionalHandle,
-    CUgraphConditionalNodeParams, CUgraphExec, CUgraphNode, CUgraphNodeParams,
-    CUgraphNodeParamsData, CUstream, CUDA_ERROR_NOT_SUPPORTED, CUDA_KERNEL_NODE_PARAMS,
+    CUgraphConditionalNodeParams, CUgraphExec, CUgraphNode, CUgraphNodeParams, CUstream,
+    CudaKernelNodeParamsV2, CUDA_ERROR_NOT_SUPPORTED, CUDA_KERNEL_NODE_PARAMS,
     CU_GRAPH_COND_ASSIGN_DEFAULT, CU_GRAPH_COND_TYPE_WHILE, CU_GRAPH_NODE_TYPE_CONDITIONAL,
     CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
 };
@@ -217,14 +217,12 @@ impl CudaExecutionGraph {
             Some(graph_create),
             Some(cond_create),
             Some(add_node_v2),
-            Some(add_kernel_node),
             Some(instantiate),
             Some(graph_destroy),
         ) = (
             self.api.cu_graph_create,
             self.api.cu_graph_conditional_handle_create,
             self.api.cu_graph_add_node_v2,
-            self.api.cu_graph_add_kernel_node,
             self.api.cu_graph_instantiate_with_flags,
             self.api.cu_graph_destroy,
         )
@@ -232,6 +230,12 @@ impl CudaExecutionGraph {
             self.mode = CudaGraphMode::MicroBatchFallback12_0;
             return Ok(false);
         };
+        if self.api.cu_graph_add_kernel_node_v2.is_none()
+            && self.api.cu_graph_add_kernel_node.is_none()
+        {
+            self.mode = CudaGraphMode::MicroBatchFallback12_0;
+            return Ok(false);
+        }
 
         // SAFETY: Bind owning CUDA context before graph creation.
         cu_check(
@@ -272,23 +276,21 @@ impl CudaExecutionGraph {
 
         let mut body: CUgraph = ptr::null_mut();
         let mut cond_node: CUgraphNode = ptr::null_mut();
+        // Zero-initialize all 256 bytes first so reserved union tail bytes are guaranteed zero.
         let mut cond_params = CUgraphNodeParams {
             node_type: CU_GRAPH_NODE_TYPE_CONDITIONAL,
-            reserved0: [0; 3],
-            data: CUgraphNodeParamsData {
-                conditional: CUgraphConditionalNodeParams {
-                    handle: cond_handle,
-                    cond_type: CU_GRAPH_COND_TYPE_WHILE,
-                    size: 1,
-                    ph_graph_out: &mut body,
-                    ctx: self.ctx,
-                },
-            },
-            reserved2: 0,
+            ..Default::default()
+        };
+        cond_params.data.conditional = CUgraphConditionalNodeParams {
+            handle: cond_handle,
+            cond_type: CU_GRAPH_COND_TYPE_WHILE,
+            size: 1,
+            ph_graph_out: &mut body,
+            ctx: self.ctx,
         };
 
-        // SAFETY: `cond_params` is initialized with `CU_GRAPH_NODE_TYPE_CONDITIONAL` and
-        // `CU_GRAPH_COND_TYPE_WHILE` per CUDA 12.4 Driver API.
+        // SAFETY: `cond_params` is fully zero-initialized 256-byte `CUgraphNodeParams` populated
+        // with `CU_GRAPH_NODE_TYPE_CONDITIONAL` and `CU_GRAPH_COND_TYPE_WHILE` per CUDA 12.4 ABI.
         if let Err(e) = cu_check(
             unsafe {
                 add_node_v2(
@@ -310,28 +312,50 @@ impl CudaExecutionGraph {
         }
 
         // Populate conditional `body` graph: 1. gemm_tile_node -> 2. cond_control_node
-        let gemm_node_params = CUDA_KERNEL_NODE_PARAMS {
-            func: gemm_fn,
-            grid_dim_x: gemm_dims.grid[0],
-            grid_dim_y: gemm_dims.grid[1],
-            grid_dim_z: gemm_dims.grid[2],
-            block_dim_x: gemm_dims.block[0],
-            block_dim_y: gemm_dims.block[1],
-            block_dim_z: gemm_dims.block[2],
-            shared_mem_bytes,
-            kernel_params: if gemm_params.is_empty() {
-                ptr::null_mut()
-            } else {
-                gemm_params.as_mut_ptr()
-            },
-            extra: ptr::null_mut(),
+        let gemm_params_ptr = if gemm_params.is_empty() {
+            ptr::null_mut()
+        } else {
+            gemm_params.as_mut_ptr()
         };
         let mut gemm_node: CUgraphNode = ptr::null_mut();
-        // SAFETY: Caller guarantees `gemm_fn` and `gemm_params` match the GEMM kernel ABI.
-        if let Err(e) = cu_check(
-            unsafe { add_kernel_node(&mut gemm_node, body, ptr::null(), 0, &gemm_node_params) },
-            "cuGraphAddKernelNode(gemm_tile)",
-        ) {
+        let gemm_rc = if let Some(add_kernel_node_v2) = self.api.cu_graph_add_kernel_node_v2 {
+            let gemm_node_params = CudaKernelNodeParamsV2 {
+                func: gemm_fn,
+                grid_dim_x: gemm_dims.grid[0],
+                grid_dim_y: gemm_dims.grid[1],
+                grid_dim_z: gemm_dims.grid[2],
+                block_dim_x: gemm_dims.block[0],
+                block_dim_y: gemm_dims.block[1],
+                block_dim_z: gemm_dims.block[2],
+                shared_mem_bytes,
+                kernel_params: gemm_params_ptr,
+                extra: ptr::null_mut(),
+                kern: ptr::null_mut(),
+                ctx: ptr::null_mut(),
+            };
+            // SAFETY: `gemm_node_params` matches 72-byte `CUDA_KERNEL_NODE_PARAMS_v2` ABI;
+            // caller guarantees `gemm_fn` and `gemm_params` match the GEMM kernel ABI.
+            unsafe { add_kernel_node_v2(&mut gemm_node, body, ptr::null(), 0, &gemm_node_params) }
+        } else if let Some(add_kernel_node) = self.api.cu_graph_add_kernel_node {
+            let gemm_node_params = CUDA_KERNEL_NODE_PARAMS {
+                func: gemm_fn,
+                grid_dim_x: gemm_dims.grid[0],
+                grid_dim_y: gemm_dims.grid[1],
+                grid_dim_z: gemm_dims.grid[2],
+                block_dim_x: gemm_dims.block[0],
+                block_dim_y: gemm_dims.block[1],
+                block_dim_z: gemm_dims.block[2],
+                shared_mem_bytes,
+                kernel_params: gemm_params_ptr,
+                extra: ptr::null_mut(),
+            };
+            // SAFETY: `gemm_node_params` matches 56-byte v1 `CUDA_KERNEL_NODE_PARAMS` ABI;
+            // caller guarantees `gemm_fn` and `gemm_params` match the GEMM kernel ABI.
+            unsafe { add_kernel_node(&mut gemm_node, body, ptr::null(), 0, &gemm_node_params) }
+        } else {
+            unreachable!("checked kernel node symbol availability above");
+        };
+        if let Err(e) = cu_check(gemm_rc, "cuGraphAddKernelNode(gemm_tile)") {
             // SAFETY: Destroy `root` (which owns `body`) on error.
             unsafe {
                 let _ = graph_destroy(root);
@@ -340,30 +364,53 @@ impl CudaExecutionGraph {
         }
 
         // 1-warp control kernel checking host-pinned `cancel_epoch` and calling cudaGraphSetConditional.
-        let ctrl_node_params = CUDA_KERNEL_NODE_PARAMS {
-            func: cond_ctrl_fn,
-            grid_dim_x: 1,
-            grid_dim_y: 1,
-            grid_dim_z: 1,
-            block_dim_x: 32,
-            block_dim_y: 1,
-            block_dim_z: 1,
-            shared_mem_bytes: 0,
-            kernel_params: if cond_ctrl_params.is_empty() {
-                ptr::null_mut()
-            } else {
-                cond_ctrl_params.as_mut_ptr()
-            },
-            extra: ptr::null_mut(),
+        let ctrl_params_ptr = if cond_ctrl_params.is_empty() {
+            ptr::null_mut()
+        } else {
+            cond_ctrl_params.as_mut_ptr()
         };
         let deps = [gemm_node];
         let mut ctrl_node: CUgraphNode = ptr::null_mut();
-        // SAFETY: Caller guarantees `cond_ctrl_fn` and `cond_ctrl_params` match the control ABI;
-        // `deps` chains `cond_control_node` strictly after `gemm_tile_node`.
-        if let Err(e) = cu_check(
-            unsafe { add_kernel_node(&mut ctrl_node, body, deps.as_ptr(), 1, &ctrl_node_params) },
-            "cuGraphAddKernelNode(cond_control)",
-        ) {
+        let ctrl_rc = if let Some(add_kernel_node_v2) = self.api.cu_graph_add_kernel_node_v2 {
+            let ctrl_node_params = CudaKernelNodeParamsV2 {
+                func: cond_ctrl_fn,
+                grid_dim_x: 1,
+                grid_dim_y: 1,
+                grid_dim_z: 1,
+                block_dim_x: 32,
+                block_dim_y: 1,
+                block_dim_z: 1,
+                shared_mem_bytes: 0,
+                kernel_params: ctrl_params_ptr,
+                extra: ptr::null_mut(),
+                kern: ptr::null_mut(),
+                ctx: ptr::null_mut(),
+            };
+            // SAFETY: `ctrl_node_params` matches 72-byte `CUDA_KERNEL_NODE_PARAMS_v2` ABI;
+            // `deps` chains `cond_control_node` strictly after `gemm_tile_node`.
+            unsafe {
+                add_kernel_node_v2(&mut ctrl_node, body, deps.as_ptr(), 1, &ctrl_node_params)
+            }
+        } else if let Some(add_kernel_node) = self.api.cu_graph_add_kernel_node {
+            let ctrl_node_params = CUDA_KERNEL_NODE_PARAMS {
+                func: cond_ctrl_fn,
+                grid_dim_x: 1,
+                grid_dim_y: 1,
+                grid_dim_z: 1,
+                block_dim_x: 32,
+                block_dim_y: 1,
+                block_dim_z: 1,
+                shared_mem_bytes: 0,
+                kernel_params: ctrl_params_ptr,
+                extra: ptr::null_mut(),
+            };
+            // SAFETY: `ctrl_node_params` matches 56-byte v1 `CUDA_KERNEL_NODE_PARAMS` ABI;
+            // `deps` chains `cond_control_node` strictly after `gemm_tile_node`.
+            unsafe { add_kernel_node(&mut ctrl_node, body, deps.as_ptr(), 1, &ctrl_node_params) }
+        } else {
+            unreachable!("checked kernel node symbol availability above");
+        };
+        if let Err(e) = cu_check(ctrl_rc, "cuGraphAddKernelNode(cond_control)") {
             // SAFETY: Destroy `root` on error.
             unsafe {
                 let _ = graph_destroy(root);
@@ -466,8 +513,24 @@ impl CudaExecutionGraph {
             "cuStreamEndCapture",
         );
 
-        record_res?;
-        end_res?;
+        if let Err(e) = record_res {
+            if !captured.is_null() {
+                // SAFETY: Destroy captured graph handle before returning `record_ops` error.
+                unsafe {
+                    let _ = destroy_graph(captured);
+                }
+            }
+            return Err(e);
+        }
+        if let Err(e) = end_res {
+            if !captured.is_null() {
+                // SAFETY: Release any non-null graph handle returned alongside an error.
+                unsafe {
+                    let _ = destroy_graph(captured);
+                }
+            }
+            return Err(e);
+        }
 
         let mut exec: CUgraphExec = ptr::null_mut();
         // SAFETY: `captured` is a valid `CUgraph` returned by `cuStreamEndCapture`.
@@ -510,6 +573,12 @@ impl CudaExecutionGraph {
     }
 
     fn destroy_graphs_if_present(&mut self) {
+        if self.graph_exec.is_some() || self.root_graph.is_some() {
+            // SAFETY: Bind owning CUDA context before destroying graph handles on this thread.
+            unsafe {
+                let _ = (self.api.cu_ctx_set_current)(self.ctx);
+            }
+        }
         if let Some(exec) = self.graph_exec.take() {
             if let Some(destroy_exec) = self.api.cu_graph_exec_destroy {
                 // SAFETY: `exec` is a valid `CUgraphExec` owned exclusively by `self`.
@@ -532,13 +601,22 @@ impl CudaExecutionGraph {
     }
 
     fn cleanup(&mut self) {
+        if self.graph_exec.is_some()
+            || self.root_graph.is_some()
+            || !self.control_host_ptr.is_null()
+        {
+            // SAFETY: Bind owning CUDA context before releasing graph or pinned host resources.
+            unsafe {
+                let _ = (self.api.cu_ctx_set_current)(self.ctx);
+            }
+        }
         self.destroy_graphs_if_present();
         if !self.control_host_ptr.is_null() {
             let raw = self.control_host_ptr.cast::<c_void>();
             self.control_host_ptr = ptr::null_mut();
             self.control_device_ptr = 0;
             // SAFETY: `raw` was allocated by `cuMemHostAlloc` in `Self::new` and is freed
-            // exactly once here.
+            // exactly once here with `self.ctx` bound.
             unsafe {
                 let _ = (self.api.cu_mem_free_host)(raw);
             }
@@ -712,8 +790,24 @@ impl CudaPingPongGraphPool {
             "cuStreamEndCapture(ping_pong)",
         );
 
-        record_res?;
-        end_res?;
+        if let Err(e) = record_res {
+            if !captured.is_null() {
+                // SAFETY: Destroy captured graph handle before returning `record_ops` error.
+                unsafe {
+                    let _ = destroy_graph(captured);
+                }
+            }
+            return Err(e);
+        }
+        if let Err(e) = end_res {
+            if !captured.is_null() {
+                // SAFETY: Release any non-null graph handle returned alongside an error.
+                unsafe {
+                    let _ = destroy_graph(captured);
+                }
+            }
+            return Err(e);
+        }
 
         let mut exec: CUgraphExec = ptr::null_mut();
         // SAFETY: `captured` is a valid `CUgraph` returned by `cuStreamEndCapture`.
@@ -789,9 +883,17 @@ impl CudaPingPongGraphPool {
     /// Destroys all captured `CUgraphExec` instances (e.g., on job geometry switch).
     pub fn invalidate_all(&mut self) {
         if let Some(destroy_exec) = self.api.cu_graph_exec_destroy {
+            let mut ctx_bound = false;
             for pair in &mut self.execs {
                 for slot in pair.iter_mut() {
                     if let Some(exec) = slot.take() {
+                        if !ctx_bound {
+                            // SAFETY: Bind owning CUDA context before destroying graph handles.
+                            unsafe {
+                                let _ = (self.api.cu_ctx_set_current)(self.ctx);
+                            }
+                            ctx_bound = true;
+                        }
                         // SAFETY: `exec` is owned exclusively by `self` and destroyed once here.
                         unsafe {
                             let _ = destroy_exec(exec);

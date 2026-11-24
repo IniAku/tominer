@@ -74,6 +74,21 @@ impl GpuOcSpec {
                 )));
             }
         }
+        if let Some(pwr) = self.power_limit {
+            match pwr {
+                PowerLimit::Watts(w) if !(1..=1000).contains(&w) => {
+                    return Err(OcError::Validation(format!(
+                        "power_limit {w}W out of range (1..=1000)"
+                    )));
+                }
+                PowerLimit::Percent(pct) if !(30..=150).contains(&pct) => {
+                    return Err(OcError::Validation(format!(
+                        "power_limit {pct}% out of range (30..=150)"
+                    )));
+                }
+                _ => {}
+            }
+        }
         if let Some(v) = self.fan_pct {
             if v > 100 {
                 return Err(OcError::Validation(format!(
@@ -778,6 +793,31 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_lcore.validate().is_err());
+
+        for bad_pwr in [
+            PowerLimit::Watts(0),
+            PowerLimit::Watts(1001),
+            PowerLimit::Percent(29),
+            PowerLimit::Percent(151),
+        ] {
+            let spec = GpuOcSpec {
+                power_limit: Some(bad_pwr),
+                ..Default::default()
+            };
+            assert!(spec.validate().is_err(), "expected {bad_pwr:?} to fail validation");
+        }
+        for ok_pwr in [
+            PowerLimit::Watts(1),
+            PowerLimit::Watts(1000),
+            PowerLimit::Percent(30),
+            PowerLimit::Percent(150),
+        ] {
+            let spec = GpuOcSpec {
+                power_limit: Some(ok_pwr),
+                ..Default::default()
+            };
+            assert!(spec.validate().is_ok(), "expected {ok_pwr:?} to pass validation");
+        }
     }
 
     #[test]

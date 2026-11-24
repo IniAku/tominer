@@ -504,7 +504,7 @@ fn run_bounded_vram_check(
 
         let run_res = (|| -> Result<u32, String> {
             let zero_flags = vec![0u8; slab_count * 4];
-            dev.memcpy_htod_async(flags_buf, &zero_flags, stream)
+            dev.memcpy_htod(flags_buf, &zero_flags)
                 .map_err(|e| format!("zero vram_check flags failed: {e}"))?;
 
             for pass in 0..4u32 {

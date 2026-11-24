@@ -54,7 +54,7 @@ pub enum ProtocolError {
     #[error("invalid pool URI '{input}': missing '://' scheme separator")]
     MissingScheme { input: String },
 
-    #[error("unsupported pool URI scheme '{scheme}': clean-room tominer supports stratum+tcp://, stratum+ssl://, stratum+tls://, stratum+ssl-insecure://")]
+    #[error("unsupported pool URI scheme '{scheme}': tominer supports stratum+tcp://, stratum+ssl://, stratum+tls://, stratum+ssl-insecure://")]
     UnsupportedScheme { scheme: String },
 
     #[error("invalid pool URI '{input}': {reason}")]

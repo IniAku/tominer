@@ -27,9 +27,8 @@ fn handshake_apply_fan_snapshot_and_validation_rejection() {
     let config = OcHelperConfig {
         socket_path: sock_path.clone(),
         allow_uids: vec![current_euid()],
-        allow_gids: Vec::new(),
         lease_duration: Duration::from_secs(5),
-        state_dir: None,
+        ..Default::default()
     };
     let server = OcHelperServer::bind(config, backend.clone()).unwrap();
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -113,9 +112,8 @@ fn unauthorized_uid_allowlist_drops_connection_immediately() {
     let config = OcHelperConfig {
         socket_path: sock_path.clone(),
         allow_uids: vec![impossible_uid],
-        allow_gids: Vec::new(),
         lease_duration: Duration::from_secs(5),
-        state_dir: None,
+        ..Default::default()
     };
     let server = OcHelperServer::bind(config, backend).unwrap();
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -152,9 +150,8 @@ fn dead_man_auto_rollback_on_abrupt_disconnect() {
     let config = OcHelperConfig {
         socket_path: sock_path.clone(),
         allow_uids: vec![current_euid()],
-        allow_gids: Vec::new(),
         lease_duration: Duration::from_secs(15),
-        state_dir: None,
+        ..Default::default()
     };
     let server = OcHelperServer::bind(config, backend.clone()).unwrap();
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -210,9 +207,8 @@ fn dead_man_lease_timeout_triggers_auto_rollback() {
     let config = OcHelperConfig {
         socket_path: sock_path.clone(),
         allow_uids: vec![current_euid()],
-        allow_gids: Vec::new(),
         lease_duration: Duration::from_millis(200),
-        state_dir: None,
+        ..Default::default()
     };
     let server = OcHelperServer::bind(config, backend.clone()).unwrap();
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -246,6 +242,141 @@ fn dead_man_lease_timeout_triggers_auto_rollback() {
     assert_eq!(*backend.rolled_back.lock().unwrap(), vec![pci0]);
 
     drop(client);
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
+#[test]
+fn enforces_handshake_pinning_repeat_handshake_rollback_and_state_dir_persistence() {
+    use std::os::unix::net::UnixStream;
+    use tominer_hwmon::{
+        read_helper_frame, write_helper_frame, OcHelperRequest, OcHelperResponse,
+        HELPER_IPC_PROTOCOL_VERSION, OC_BASELINE_FILENAME,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("oc-hardened.sock");
+    let state_dir = dir.path().join("state");
+
+    let pci0 = PciBusId::parse("09:00.0").unwrap();
+    let pci_unpinned = PciBusId::parse("0a:00.0").unwrap();
+    let pin0 = DevicePin {
+        pci_bus_id: pci0.clone(),
+        uuid: Some("AMD-PINNED".into()),
+    };
+    let pin_unpinned = DevicePin {
+        pci_bus_id: pci_unpinned.clone(),
+        uuid: Some("AMD-UNPINNED".into()),
+    };
+    let backend = Arc::new(MockOcBackend::with_devices([
+        pin0.clone(),
+        pin_unpinned.clone(),
+    ]));
+
+    let config = OcHelperConfig {
+        socket_path: sock_path.clone(),
+        socket_mode: 0o600,
+        allow_uids: vec![current_euid()],
+        lease_duration: Duration::from_secs(5),
+        state_dir: Some(state_dir.clone()),
+        ..Default::default()
+    };
+    let server = OcHelperServer::bind(config, backend.clone()).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_srv = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || {
+        server.run_until(&shutdown_srv);
+    });
+
+    // 1. Pre-handshake RollbackDevice, RollbackAll, QuerySnapshot must all fail with not_handshaked.
+    let mut raw_stream = UnixStream::connect(&sock_path).unwrap();
+    for pre_req in [
+        OcHelperRequest::QuerySnapshot {
+            pci_bus_id: pci0.clone(),
+        },
+        OcHelperRequest::RollbackDevice {
+            pci_bus_id: pci0.clone(),
+        },
+        OcHelperRequest::RollbackAll,
+    ] {
+        write_helper_frame(&mut raw_stream, &pre_req).unwrap();
+        let resp: OcHelperResponse = read_helper_frame(&mut raw_stream).unwrap();
+        assert!(
+            matches!(resp, OcHelperResponse::Error { ref code, .. } if code == "not_handshaked"),
+            "expected not_handshaked for {pre_req:?}, got {resp:?}"
+        );
+    }
+
+    // 2. Handshake pinning only pci0.
+    write_helper_frame(
+        &mut raw_stream,
+        &OcHelperRequest::Handshake {
+            protocol_version: HELPER_IPC_PROTOCOL_VERSION,
+            miner_pid: std::process::id(),
+            devices: vec![pin0.clone()],
+        },
+    )
+    .unwrap();
+    let ack: OcHelperResponse = read_helper_frame(&mut raw_stream).unwrap();
+    assert!(matches!(ack, OcHelperResponse::HandshakeAck { .. }));
+
+    // 3. ApplyOc targeting unpinned pci_unpinned must be rejected!
+    write_helper_frame(
+        &mut raw_stream,
+        &OcHelperRequest::ApplyOc {
+            pci_bus_id: pci_unpinned.clone(),
+            uuid: pin_unpinned.uuid.clone(),
+            spec: GpuOcSpec {
+                lcore_mhz: Some(2000),
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+    let resp: OcHelperResponse = read_helper_frame(&mut raw_stream).unwrap();
+    assert!(
+        matches!(resp, OcHelperResponse::Error { ref code, .. } if code == "device_not_found"),
+        "expected device_not_found for unpinned PCI, got {resp:?}"
+    );
+
+    // 4. ApplyOc targeting pinned pci0 succeeds and persists oc-baseline.json in state_dir.
+    write_helper_frame(
+        &mut raw_stream,
+        &OcHelperRequest::ApplyOc {
+            pci_bus_id: pci0.clone(),
+            uuid: pin0.uuid.clone(),
+            spec: GpuOcSpec {
+                lcore_mhz: Some(2000),
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+    let resp: OcHelperResponse = read_helper_frame(&mut raw_stream).unwrap();
+    assert!(matches!(resp, OcHelperResponse::OcApplied { .. }));
+    assert!(state_dir.join(OC_BASELINE_FILENAME).exists());
+
+    // 5. Repeat Handshake rolls back active OC before clearing pinned_devices.
+    assert!(backend.rolled_back.lock().unwrap().is_empty());
+    write_helper_frame(
+        &mut raw_stream,
+        &OcHelperRequest::Handshake {
+            protocol_version: HELPER_IPC_PROTOCOL_VERSION,
+            miner_pid: std::process::id(),
+            devices: vec![pin_unpinned],
+        },
+    )
+    .unwrap();
+    let ack2: OcHelperResponse = read_helper_frame(&mut raw_stream).unwrap();
+    assert!(matches!(ack2, OcHelperResponse::HandshakeAck { .. }));
+    assert_eq!(*backend.rolled_back.lock().unwrap(), vec![pci0]);
+
+    drop(raw_stream);
     shutdown.store(true, Ordering::Release);
     handle.join().unwrap();
 }

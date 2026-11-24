@@ -15,7 +15,7 @@ use tominer_core::config::{
 };
 use tominer_core::types::{GpuRuntimeSnapshot, PciBusId};
 
-use crate::routes::{json_error, ClientIp};
+use crate::routes::{json_error, too_many_requests, ClientIp};
 use crate::state::{
     ApiState, ControlError, OcApplyResponse, OcFanSetting, OcMutationPayload, OcStateResponse,
 };
@@ -39,7 +39,7 @@ pub async fn put_all_oc(
     ClientIp(client_ip): ClientIp,
     body: Bytes,
 ) -> Response {
-    handle_mutate_oc(state, client_ip, None, body, false)
+    handle_mutate_oc(state, client_ip, None, body, false).await
 }
 
 /// `PUT /control/oc/{gpu}` -> replaces live OC settings for a single GPU (by index or PCI).
@@ -49,7 +49,7 @@ pub async fn put_gpu_oc(
     Path(gpu): Path<String>,
     body: Bytes,
 ) -> Response {
-    handle_mutate_oc(state, client_ip, Some(gpu), body, false)
+    handle_mutate_oc(state, client_ip, Some(gpu), body, false).await
 }
 
 /// `PATCH /control/oc` -> partially updates live OC settings for all GPUs.
@@ -58,7 +58,7 @@ pub async fn patch_all_oc(
     ClientIp(client_ip): ClientIp,
     body: Bytes,
 ) -> Response {
-    handle_mutate_oc(state, client_ip, None, body, true)
+    handle_mutate_oc(state, client_ip, None, body, true).await
 }
 
 /// `PATCH /control/oc/{gpu}` -> partially updates live OC settings for a single GPU.
@@ -68,7 +68,7 @@ pub async fn patch_gpu_oc(
     Path(gpu): Path<String>,
     body: Bytes,
 ) -> Response {
-    handle_mutate_oc(state, client_ip, Some(gpu), body, true)
+    handle_mutate_oc(state, client_ip, Some(gpu), body, true).await
 }
 
 /// `DELETE /control/oc` -> resets live OC settings for all GPUs.
@@ -76,7 +76,7 @@ pub async fn delete_all_oc(
     State(state): State<Arc<ApiState>>,
     ClientIp(client_ip): ClientIp,
 ) -> Response {
-    handle_delete_oc(state, client_ip, None)
+    handle_delete_oc(state, client_ip, None).await
 }
 
 /// `DELETE /control/oc/{gpu}` -> resets live OC settings for a single GPU (by index or PCI).
@@ -85,7 +85,7 @@ pub async fn delete_gpu_oc(
     ClientIp(client_ip): ClientIp,
     Path(gpu): Path<String>,
 ) -> Response {
-    handle_delete_oc(state, client_ip, Some(gpu))
+    handle_delete_oc(state, client_ip, Some(gpu)).await
 }
 
 fn handle_get_oc(state: Arc<ApiState>, gpu_selector: Option<String>) -> Response {
@@ -113,7 +113,7 @@ fn handle_get_oc(state: Arc<ApiState>, gpu_selector: Option<String>) -> Response
     }
 }
 
-fn handle_mutate_oc(
+async fn handle_mutate_oc(
     state: Arc<ApiState>,
     client_ip: String,
     gpu_selector: Option<String>,
@@ -140,6 +140,12 @@ fn handle_mutate_oc(
         return json_error(StatusCode::BAD_REQUEST, msg);
     }
 
+    if let Err(retry_after) = state.oc_limiter.try_acquire() {
+        return too_many_requests(retry_after);
+    }
+
+    let _overlay_guard = state.overlay_lock.lock().await;
+
     let result = match state.control.apply_oc(target_id, payload.clone(), merge) {
         Ok(resp) => resp,
         Err(err) => return map_oc_error(err),
@@ -152,7 +158,7 @@ fn handle_mutate_oc(
     (StatusCode::OK, Json(result)).into_response()
 }
 
-fn handle_delete_oc(
+async fn handle_delete_oc(
     state: Arc<ApiState>,
     client_ip: String,
     gpu_selector: Option<String>,
@@ -165,6 +171,12 @@ fn handle_delete_oc(
         Ok(id) => id,
         Err((status, msg)) => return json_error(status, msg),
     };
+
+    if let Err(retry_after) = state.oc_limiter.try_acquire() {
+        return too_many_requests(retry_after);
+    }
+
+    let _overlay_guard = state.overlay_lock.lock().await;
 
     let result = match state.control.reset_oc(target_id) {
         Ok(resp) => resp,

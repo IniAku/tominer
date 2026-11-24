@@ -77,9 +77,10 @@ impl LoopbackTokenListener {
         &self.token_hex
     }
 
-    /// Accepts a single connection within `timeout` and authenticates its 256-bit token.
+    /// Accepts a single authenticated worker connection within `timeout`.
     ///
-    /// Returns `PermissionDenied` immediately if the peer fails authentication.
+    /// Unauthorized or malformed loopback probes are rejected and closed without aborting the
+    /// accept loop before `timeout` elapses (matching `accept_authenticated_async`).
     #[cfg(any(windows, test))]
     pub fn accept_authenticated_once(
         &self,
@@ -91,17 +92,45 @@ impl LoopbackTokenListener {
             match self.listener.accept() {
                 Ok((mut stream, peer)) => {
                     if !peer.ip().is_loopback() {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        if std::time::Instant::now() >= deadline {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "timed out waiting for worker IPC connection",
+                            ));
+                        }
+                        continue;
+                    }
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_nodelay(true);
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
                         return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "non-loopback IPC peer rejected",
+                            io::ErrorKind::TimedOut,
+                            "timed out waiting for worker IPC connection",
                         ));
                     }
-                    stream.set_nonblocking(false)?;
-                    let _ = stream.set_nodelay(true);
-                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                    verify_client_greeting_sync(&mut stream, &self.token_hex)?;
-                    let _ = stream.set_read_timeout(None);
-                    return Ok(stream);
+                    let io_timeout = remaining.min(std::time::Duration::from_secs(2));
+                    let _ = stream.set_read_timeout(Some(io_timeout));
+                    let _ = stream.set_write_timeout(Some(io_timeout));
+                    match verify_client_greeting_sync(&mut stream, &self.token_hex) {
+                        Ok(()) => {
+                            let _ = stream.set_read_timeout(None);
+                            let _ = stream.set_write_timeout(None);
+                            return Ok(stream);
+                        }
+                        Err(_) => {
+                            let _ = stream.shutdown(std::net::Shutdown::Both);
+                            if std::time::Instant::now() >= deadline {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "timed out waiting for worker IPC connection",
+                                ));
+                            }
+                            continue;
+                        }
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     if std::time::Instant::now() >= deadline {
@@ -286,14 +315,14 @@ fn verify_client_greeting_sync(stream: &mut std::net::TcpStream, expected_hex: &
 
 #[cfg(any(windows, test))]
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    use subtle::ConstantTimeEq;
+    match (
+        <&[u8; AUTH_HEX_LEN]>::try_from(a),
+        <&[u8; AUTH_HEX_LEN]>::try_from(b),
+    ) {
+        (Ok(lhs), Ok(rhs)) => bool::from(lhs.ct_eq(rhs)),
+        _ => false,
     }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 #[cfg(any(windows, test))]
@@ -398,28 +427,35 @@ mod tests {
     }
 
     #[test]
-    fn loopback_tcp_rejects_invalid_token() {
+    fn loopback_tcp_rejects_invalid_token_and_continues_accepting_valid_worker() {
         let listener = LoopbackTokenListener::bind().unwrap();
         let addr = listener.addr();
+        let valid_token = listener.token().to_string();
         let bad_token = "0".repeat(64);
-        assert_ne!(bad_token, listener.token());
+        assert_ne!(bad_token, valid_token);
 
-        let srv = std::thread::spawn(move || listener.accept_authenticated_once(Duration::from_secs(3)));
+        let srv =
+            std::thread::spawn(move || listener.accept_authenticated_once(Duration::from_secs(3)));
 
+        // Rogue probe must be rejected without aborting the listener.
         let client_err = connect_worker_with(&addr.to_string(), &bad_token).unwrap_err();
         assert_eq!(client_err.kind(), io::ErrorKind::PermissionDenied);
 
-        let srv_err = srv.join().unwrap().unwrap_err();
-        assert_eq!(srv_err.kind(), io::ErrorKind::PermissionDenied);
+        // Legitimate worker connecting afterward must still succeed.
+        let valid_client = connect_worker_with(&addr.to_string(), &valid_token);
+        assert!(valid_client.is_ok());
+        assert!(srv.join().unwrap().is_ok());
     }
 
     #[test]
-    fn loopback_tcp_rejects_bad_magic_and_non_loopback_addr() {
+    fn loopback_tcp_rejects_bad_magic_and_times_out_if_no_valid_worker() {
         let listener = LoopbackTokenListener::bind().unwrap();
         let addr = listener.addr();
         let valid_token = listener.token().to_string();
 
-        let srv = std::thread::spawn(move || listener.accept_authenticated_once(Duration::from_secs(3)));
+        let srv = std::thread::spawn(move || {
+            listener.accept_authenticated_once(Duration::from_millis(250))
+        });
         let mut rogue = std::net::TcpStream::connect(addr).unwrap();
         let mut bad_greeting = [0u8; 4 + AUTH_HEX_LEN];
         bad_greeting[..4].copy_from_slice(b"NOPE");
@@ -430,7 +466,7 @@ mod tests {
         assert_eq!(ack[0], AUTH_ACK_ERR);
         assert_eq!(
             srv.join().unwrap().unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
+            io::ErrorKind::TimedOut
         );
 
         let non_loopback = connect_worker_with("192.0.2.1:4068", &valid_token).unwrap_err();

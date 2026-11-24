@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rootless Podman/Docker NVIDIA CDI smoke launcher (Doc 08 §5.2).
+# Rootless Podman/Docker NVIDIA CDI smoke launcher.
 set -euo pipefail
 
 RUNTIME="${CONTAINER_RUNTIME:-podman}"

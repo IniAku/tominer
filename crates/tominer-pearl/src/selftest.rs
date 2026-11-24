@@ -233,7 +233,7 @@ impl SliceExecutor {
             for (i, &w) in bound_le.iter().enumerate() {
                 bound_bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
             }
-            dev.memcpy_htod_async(self.bound_le_buf, &bound_bytes, stream)?;
+            dev.memcpy_htod(self.bound_le_buf, &bound_bytes)?;
             self.cached_bound_key = Some(bound_key);
         }
 
@@ -879,9 +879,9 @@ fn selftest_header() -> [u8; 76] {
 /// Converts a 32-byte little-endian U256 digest into 4 big-endian `u64` limbs (`[0]` = MSW) for sorting.
 fn u256_sort_key_from_le_bytes(le_bytes: &[u8; 32]) -> [u64; 4] {
     let mut out = [0u64; 4];
-    for i in 0..4 {
+    for (i, slot) in out.iter_mut().enumerate() {
         let off = (3 - i) * 8;
-        out[i] = u64::from_le_bytes(le_bytes[off..off + 8].try_into().unwrap());
+        *slot = u64::from_le_bytes(le_bytes[off..off + 8].try_into().unwrap());
     }
     out
 }

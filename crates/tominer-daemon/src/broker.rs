@@ -1672,6 +1672,24 @@ fn spawn_slot(
         freeze_counts.insert(slot.pci.clone(), slot.freeze_count);
     }
 
+    #[cfg(windows)]
+    let (win_listener, extra_env) = {
+        let listener = ipc_transport::LoopbackTokenListener::bind()?;
+        let envs = vec![
+            (
+                ipc_transport::ENV_INTERNAL_IPC_ADDR.to_string(),
+                listener.addr().to_string(),
+            ),
+            (
+                ipc_transport::ENV_INTERNAL_IPC_TOKEN.to_string(),
+                listener.token().to_string(),
+            ),
+        ];
+        (listener, envs)
+    };
+    #[cfg(not(windows))]
+    let extra_env: Vec<(String, String)> = Vec::new();
+
     let spec = WorkerSpawnSpec {
         worker_id: spawn_seq,
         assigned_pci: Some(slot.pci.clone()),
@@ -1684,28 +1702,10 @@ fn spawn_slot(
         vram_quarantine_required: slot.vram_quarantine_required,
         reconfig_count: reconfig_timestamps.len() as u32,
         reconfig_last_ago_secs: reconfig_timestamps.last().map(|t| t.elapsed().as_secs()),
+        extra_env,
     };
 
-    #[cfg(windows)]
-    let win_listener = {
-        let listener = ipc_transport::LoopbackTokenListener::bind()?;
-        std::env::set_var(
-            ipc_transport::ENV_INTERNAL_IPC_ADDR,
-            listener.addr().to_string(),
-        );
-        std::env::set_var(ipc_transport::ENV_INTERNAL_IPC_TOKEN, listener.token());
-        listener
-    };
-
-    let spawn_res = spawn_worker_process(&spec);
-
-    #[cfg(windows)]
-    {
-        std::env::remove_var(ipc_transport::ENV_INTERNAL_IPC_ADDR);
-        std::env::remove_var(ipc_transport::ENV_INTERNAL_IPC_TOKEN);
-    }
-
-    let spawned = spawn_res?;
+    let spawned = spawn_worker_process(&spec)?;
     slot.worker_gen = worker_gen;
     slot.child = Some(spawned.child);
     #[cfg(windows)]

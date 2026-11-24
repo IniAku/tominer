@@ -145,15 +145,9 @@ pub const CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE: CUtensorMapFloatOOBfill = 0;
 
 /// 128-byte, 64-byte-aligned opaque NVIDIA TMA descriptor (`CUtensorMap`).
 #[repr(C, align(64))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CUtensorMap {
     pub opaque: [u64; 16],
-}
-
-impl Default for CUtensorMap {
-    fn default() -> Self {
-        Self { opaque: [0u64; 16] }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -244,7 +238,7 @@ pub const CU_GRAPH_COND_TYPE_WHILE: CUgraphConditionalNodeType = 1;
 pub const CU_GRAPH_NODE_TYPE_KERNEL: CUgraphNodeType = 0;
 pub const CU_GRAPH_NODE_TYPE_CONDITIONAL: CUgraphNodeType = 13;
 
-/// `CUDA_KERNEL_NODE_PARAMS` for `cuGraphAddKernelNode` / `cuGraphAddNode_v2`.
+/// `CUDA_KERNEL_NODE_PARAMS` (v1, 56 bytes) for `cuGraphAddKernelNode`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct CUDA_KERNEL_NODE_PARAMS {
@@ -277,6 +271,45 @@ impl Default for CUDA_KERNEL_NODE_PARAMS {
     }
 }
 
+/// `CUDA_KERNEL_NODE_PARAMS_v2` (72 bytes) for `cuGraphAddKernelNode_v2` / `cuGraphAddNode_v2`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CudaKernelNodeParamsV2 {
+    pub func: CUfunction,
+    pub grid_dim_x: c_uint,
+    pub grid_dim_y: c_uint,
+    pub grid_dim_z: c_uint,
+    pub block_dim_x: c_uint,
+    pub block_dim_y: c_uint,
+    pub block_dim_z: c_uint,
+    pub shared_mem_bytes: c_uint,
+    pub kernel_params: *mut *mut c_void,
+    pub extra: *mut *mut c_void,
+    pub kern: *mut c_void,
+    pub ctx: CUcontext,
+}
+
+const _: () = assert!(std::mem::size_of::<CudaKernelNodeParamsV2>() == 72);
+
+impl Default for CudaKernelNodeParamsV2 {
+    fn default() -> Self {
+        Self {
+            func: std::ptr::null_mut(),
+            grid_dim_x: 1,
+            grid_dim_y: 1,
+            grid_dim_z: 1,
+            block_dim_x: 1,
+            block_dim_y: 1,
+            block_dim_z: 1,
+            shared_mem_bytes: 0,
+            kernel_params: std::ptr::null_mut(),
+            extra: std::ptr::null_mut(),
+            kern: std::ptr::null_mut(),
+            ctx: std::ptr::null_mut(),
+        }
+    }
+}
+
 /// Conditional node parameter payload inside `CUgraphNodeParams` (CUDA 12.4+).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -292,29 +325,29 @@ pub struct CUgraphConditionalNodeParams {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub union CUgraphNodeParamsData {
-    pub kernel: CUDA_KERNEL_NODE_PARAMS,
+    pub kernel: CudaKernelNodeParamsV2,
     pub conditional: CUgraphConditionalNodeParams,
-    pub reserved: [u64; 16],
+    pub reserved: [i64; 29],
 }
 
-/// `CUgraphNodeParams` passed to `cuGraphAddNode_v2` (CUDA 12.4+).
+/// `CUgraphNodeParams` passed to `cuGraphAddNode_v2` (CUDA 12.4+, 256 bytes).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct CUgraphNodeParams {
     pub node_type: CUgraphNodeType,
     pub reserved0: [c_int; 3],
     pub data: CUgraphNodeParamsData,
-    pub reserved2: u64,
+    pub reserved2: i64,
 }
+
+const _: () = assert!(std::mem::size_of::<CUgraphNodeParams>() == 256);
 
 impl Default for CUgraphNodeParams {
     fn default() -> Self {
         Self {
             node_type: CU_GRAPH_NODE_TYPE_KERNEL,
             reserved0: [0; 3],
-            data: CUgraphNodeParamsData {
-                reserved: [0u64; 16],
-            },
+            data: CUgraphNodeParamsData { reserved: [0i64; 29] },
             reserved2: 0,
         }
     }
@@ -509,6 +542,13 @@ pub type FnCuGraphAddKernelNode = unsafe extern "C" fn(
     dependencies: *const CUgraphNode,
     num_dependencies: usize,
     node_params: *const CUDA_KERNEL_NODE_PARAMS,
+) -> CUresult;
+pub type FnCuGraphAddKernelNodeV2 = unsafe extern "C" fn(
+    ph_graph_node: *mut CUgraphNode,
+    hgraph: CUgraph,
+    dependencies: *const CUgraphNode,
+    num_dependencies: usize,
+    node_params: *const CudaKernelNodeParamsV2,
 ) -> CUresult;
 pub type FnCuGraphConditionalHandleCreate = unsafe extern "C" fn(
     phandle_out: *mut CUgraphConditionalHandle,

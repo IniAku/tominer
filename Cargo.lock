@@ -1540,7 +1540,7 @@ dependencies = [
 
 [[package]]
 name = "tominer-api"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "arc-swap",
  "axum",
@@ -1550,6 +1550,7 @@ dependencies = [
  "hyper-util",
  "serde",
  "serde_json",
+ "sha2",
  "subtle",
  "tempfile",
  "thiserror",
@@ -1561,7 +1562,7 @@ dependencies = [
 
 [[package]]
 name = "tominer-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bincode",
  "hex",
@@ -1579,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "tominer-daemon"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "arc-swap",
  "bincode",
@@ -1593,6 +1594,7 @@ dependencies = [
  "rcgen",
  "serde",
  "serde_json",
+ "subtle",
  "tempfile",
  "thiserror",
  "time",
@@ -1610,7 +1612,7 @@ dependencies = [
 
 [[package]]
 name = "tominer-hal"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "hex",
  "libc",
@@ -1626,11 +1628,12 @@ dependencies = [
 
 [[package]]
 name = "tominer-hwmon"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "arc-swap",
  "libc",
  "libloading",
+ "rand",
  "serde",
  "serde_json",
  "tempfile",
@@ -1643,7 +1646,7 @@ dependencies = [
 
 [[package]]
 name = "tominer-oc-helper"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "libc",
@@ -1658,7 +1661,7 @@ dependencies = [
 
 [[package]]
 name = "tominer-pearl"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -1681,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "tominer-stratum"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -2048,7 +2051,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "hex",

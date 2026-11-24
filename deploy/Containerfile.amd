@@ -1,4 +1,4 @@
-# Minimal rootless AMD ROCm/HIP container for `tominer` (Milestone M4).
+# Minimal rootless AMD ROCm/HIP container for `tominer`.
 # Uses direct `dlopen("libamdhip64.so")` + `/dev/kfd` + `/dev/dri` passthrough.
 # Zero OpenCL ICDs, zero Mesa Rusticl, zero `--privileged`.
 

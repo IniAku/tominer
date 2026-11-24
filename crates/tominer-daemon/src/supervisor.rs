@@ -295,6 +295,8 @@ pub struct WorkerSpawnSpec {
     pub vram_quarantine_required: bool,
     pub reconfig_count: u32,
     pub reconfig_last_ago_secs: Option<u64>,
+    /// Per-child environment variables injected via `Command::env` (never mutating parent env).
+    pub extra_env: Vec<(String, String)>,
 }
 
 /// Handle to a live supervised worker child process and its `PRLI` IPC stream.
@@ -436,6 +438,10 @@ pub fn spawn_worker_process(spec: &WorkerSpawnSpec) -> io::Result<SpawnedWorker>
         cmd.env(ENV_INTERNAL_ISOLATE_GPU, pci);
     } else {
         cmd.env_remove(ENV_INTERNAL_ISOLATE_GPU);
+    }
+
+    for (k, v) in &spec.extra_env {
+        cmd.env(k, v);
     }
 
     // SAFETY: Inside `pre_exec` (post-fork, pre-exec), ONLY async-signal-safe libc functions
@@ -679,6 +685,10 @@ pub fn spawn_worker_process(spec: &WorkerSpawnSpec) -> io::Result<SpawnedWorker>
         Some(listener)
     };
 
+    for (k, v) in &spec.extra_env {
+        cmd.env(k, v);
+    }
+
     let mut child = cmd.spawn()?;
     if let Err(err) = job.assign_child(&child) {
         let _ = child.kill();
@@ -810,6 +820,7 @@ pub fn run_shared_supervisor(
             vram_quarantine_required,
             reconfig_count,
             reconfig_last_ago_secs,
+            extra_env: Vec::new(),
         };
 
         let mut worker = match spawn_worker_process(&spec) {

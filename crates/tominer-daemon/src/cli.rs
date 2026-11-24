@@ -17,12 +17,12 @@ pub const DEFAULT_WATCHDOG_TIMEOUT_SECS: u64 = 120;
 /// Default worker ramp-up stagger delay in seconds when `--enable-workers-ramp-up` is set.
 pub const DEFAULT_RAMP_UP_DELAY_SECS: u64 = 2;
 
-/// Clean-room PearlHash (PRL) GPU miner.
+/// High-performance, 0% dev-fee PearlHash (PRL) GPU miner.
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "tominer",
     version,
-    about = "Clean-room PearlHash (PRL) GPU miner for NVIDIA (CUDA) and AMD (HIP)",
+    about = "High-performance, 0% dev-fee PearlHash (PRL) GPU miner for NVIDIA (CUDA) and AMD (HIP)",
     subcommand_negates_reqs = true,
     args_conflicts_with_subcommands = true
 )]

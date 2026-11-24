@@ -7,14 +7,22 @@ use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
 use http::{header, HeaderMap, StatusCode};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::state::ApiState;
 
-/// Verifies `X-API-Key` or `Authorization: Bearer <secret>` in constant time.
+fn ct_eq_sha256(provided: &str, expected: &str) -> bool {
+    let provided_digest = Sha256::digest(provided.as_bytes());
+    let expected_digest = Sha256::digest(expected.as_bytes());
+    bool::from(provided_digest.ct_eq(&expected_digest))
+}
+
+/// Verifies `X-API-Key` or `Authorization: Bearer <secret>` in constant time over fixed-length
+/// SHA-256 digests so key length is never leaked via timing.
 pub fn is_authorized(headers: &HeaderMap, expected_secret: &str) -> bool {
     if let Some(provided) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
-        if bool::from(provided.as_bytes().ct_eq(expected_secret.as_bytes())) {
+        if ct_eq_sha256(provided, expected_secret) {
             return true;
         }
     }
@@ -25,7 +33,7 @@ pub fn is_authorized(headers: &HeaderMap, expected_secret: &str) -> bool {
     {
         if auth_val.len() >= 7 && auth_val[..7].eq_ignore_ascii_case("bearer ") {
             let token = &auth_val[7..];
-            if bool::from(token.as_bytes().ct_eq(expected_secret.as_bytes())) {
+            if ct_eq_sha256(token, expected_secret) {
                 return true;
             }
         }

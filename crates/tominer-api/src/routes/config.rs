@@ -61,6 +61,15 @@ struct ReloadResponse {
     exit_code: i32,
 }
 
+fn redact_overlay_secrets(mut overlay: ConfigOverlay) -> ConfigOverlay {
+    if let Some(ref mut cfg) = overlay.config {
+        if cfg.password.as_deref().is_some_and(|p| !p.is_empty()) {
+            cfg.password = Some("***".to_string());
+        }
+    }
+    overlay
+}
+
 /// `GET /config` -> returns effective config, redacted proxy, provenance, and loaded overlay.
 /// Requires at least one `--api-control` level enabled, else returns `404`.
 pub async fn get_config(State(state): State<Arc<ApiState>>) -> Response {
@@ -69,7 +78,7 @@ pub async fn get_config(State(state): State<Arc<ApiState>>) -> Response {
     }
 
     let overlay = match load_overlay(&state.state_dir) {
-        Ok(ov) => ov,
+        Ok(ov) => ov.map(redact_overlay_secrets),
         Err(err) => {
             tracing::warn!(error = %err, "failed to read config.overlay.json for GET /config");
             None
@@ -163,6 +172,7 @@ pub async fn put_config(
         return too_many_requests(retry_after);
     }
 
+    let _overlay_guard = state.overlay_lock.lock().await;
     let existing_oc = match load_overlay(&state.state_dir) {
         Ok(Some(existing)) => existing.oc,
         Ok(None) => None,
@@ -187,6 +197,7 @@ pub async fn put_config(
         );
     }
 
+    drop(_overlay_guard);
     limiter.record();
     drop(limiter);
 
@@ -240,6 +251,7 @@ pub async fn delete_config_overlay(
         return too_many_requests(retry_after);
     }
 
+    let _overlay_guard = state.overlay_lock.lock().await;
     match part {
         None => match delete_overlay(&state.state_dir) {
             Ok(true) => {}
@@ -307,6 +319,7 @@ pub async fn delete_config_overlay(
         }
     }
 
+    drop(_overlay_guard);
     limiter.record();
     drop(limiter);
 

@@ -1194,6 +1194,7 @@ void prl_gemm_rdna3_wmma_strided_8x16(
         uint32_t jp[12][256];      // [0x0000..0x3000) 12 KiB
         uint4    a_stage[2][256];  // [0x3000..0x5000)  8 KiB (`2` stages x `128 rows x 32 K`)
     } s_mem;
+    __shared__ uint32_t s_cancelled;
 
     uint32_t tid     = threadIdx.x; // 0..255
     uint32_t wave_id = __builtin_amdgcn_readfirstlane(tid >> 5); // uniform 0..7 in SGPR!
@@ -1336,14 +1337,17 @@ void prl_gemm_rdna3_wmma_strided_8x16(
             }
 
             s_mem.a_stage[nst][a_idx] = next_a;
+            if (c == 3u && check_cancel && ((s & 7u) == 7u)) {
+                if (tid == 0u) {
+                    uint32_t cur_epoch = __atomic_load_n(cancel_epoch_ptr, __ATOMIC_RELAXED);
+                    s_cancelled = (cur_epoch != expected_epoch) ? 1u : 0u;
+                }
+            }
             prl_gfx11_lds_barrier();
         }
 
         if (check_cancel && ((s & 7u) == 7u)) {
-            uint32_t cur_epoch = __builtin_amdgcn_readfirstlane(
-                __atomic_load_n(cancel_epoch_ptr, __ATOMIC_RELAXED)
-            );
-            if (cur_epoch != expected_epoch) {
+            if (__builtin_amdgcn_readfirstlane(s_cancelled) != 0u) {
                 cancelled = 1u;
                 s = last_slice; // single-exit termination on loop back-edge
             }
@@ -2108,10 +2112,24 @@ void prl_gemm_rdna4_wmma_w64_strided_8x16(
         prl_gfx12_split_barrier_wait();
 
         if (check_cancel && ((s & 7u) == 7u)) {
-            uint32_t cur_epoch = __builtin_amdgcn_readfirstlane(
-                __atomic_load_n(cancel_epoch_ptr, __ATOMIC_RELAXED)
-            );
-            if (cur_epoch != expected_epoch) {
+            // Static LDS is already exact 65,536 B (64 KiB hardware max): reuse 1 dead word
+            // of `a_stage[1]` to broadcast the cancel flag uniformly across all 8 waves.
+            // 1) Wait until every wave has finished reading `a_stage[1]` in `compute_4m(1, 4, b_nxt)`.
+            prl_gfx12_split_barrier_signal();
+            prl_gfx12_split_barrier_wait();
+            if (tid == 0u) {
+                uint32_t cur_epoch = __atomic_load_n(cancel_epoch_ptr, __ATOMIC_RELAXED);
+                s_mem.a_stage[1][0][0].x = (cur_epoch != expected_epoch) ? 1u : 0u;
+            }
+            // 2) Publish the cancel flag to all 8 waves.
+            prl_gfx12_split_barrier_signal();
+            prl_gfx12_split_barrier_wait();
+            uint32_t c_flag = __builtin_amdgcn_readfirstlane(s_mem.a_stage[1][0][0].x);
+            asm volatile("" : "+s"(c_flag));
+            // 3) Drain all reads of `a_stage[1][0][0].x` before any wave overwrites `a_stage[1]`.
+            prl_gfx12_split_barrier_signal();
+            prl_gfx12_split_barrier_wait();
+            if (c_flag != 0u) {
                 cancelled = 1u;
                 s = last_slice; // single-exit termination on loop back-edge
             }

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
@@ -21,6 +21,9 @@ use super::NetError;
 const DNS_TYPE_A: u16 = 1;
 const DNS_TYPE_AAAA: u16 = 28;
 const DNS_CLASS_IN: u16 = 1;
+
+/// Maximum DoH HTTP response body size (`64 KiB`) to bound memory on malicious responses.
+const MAX_DOH_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Parsed HTTPS DoH resolver endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -435,11 +438,14 @@ async fn send_http1_request(
         .map_err(|e| NetError::DohError(format!("DoH HTTP request failed: {e}")))?;
 
     let status = resp.status();
-    let collected = resp
-        .into_body()
+    let collected = Limited::new(resp.into_body(), MAX_DOH_RESPONSE_BYTES)
         .collect()
         .await
-        .map_err(|e| NetError::DohError(format!("DoH response body read failed: {e}")))?
+        .map_err(|e| {
+            NetError::DohError(format!(
+                "DoH response body read failed or exceeded {MAX_DOH_RESPONSE_BYTES} B limit: {e}"
+            ))
+        })?
         .to_bytes();
 
     conn_task.abort();

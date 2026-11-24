@@ -1,4 +1,4 @@
-# Minimal rootless NVIDIA CDI container for `tominer` (Milestone M4).
+# Minimal rootless NVIDIA CDI container for `tominer`.
 # Relies on NVIDIA Container Toolkit CDI (`--device nvidia.com/gpu=all`) to inject
 # `libcuda.so.1` and `libnvidia-ml.so.1` at runtime via `dlopen`. Zero CUDA Toolkit required.
 

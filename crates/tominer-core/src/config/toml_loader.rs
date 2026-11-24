@@ -213,28 +213,33 @@ fn system_config_path() -> Option<PathBuf> {
     }
 }
 
+/// Escapes a string as a valid quoted TOML basic string literal (preventing quote/newline injection).
+fn toml_quote_string(value: &str) -> String {
+    toml::Value::String(value.to_string()).to_string()
+}
+
 /// Renders an annotated, valid default `config.toml` for `tominer init-config`.
 pub fn render_default_config_toml(
     url: Option<&str>,
     user: Option<&str>,
     worker: Option<&str>,
 ) -> String {
-    let primary_url = url.unwrap_or("stratum+ssl://prl.kryptex.network:8048");
-    let wallet = user.unwrap_or("prl1qexamplewalletaddress");
-    let worker_name = worker.unwrap_or("rig-01");
+    let primary_url = toml_quote_string(url.unwrap_or("stratum+ssl://prl.kryptex.network:8048"));
+    let wallet = toml_quote_string(user.unwrap_or("prl1qexamplewalletaddress"));
+    let worker_name = toml_quote_string(worker.unwrap_or("rig-01"));
 
     format!(
-        r#"# tominer configuration (Schema v1) — Clean-room PearlHash (PRL) GPU miner
+        r#"# tominer configuration (Schema v1) — PearlHash (PRL) GPU miner
 schema_version = 1
 
 [pool]
 # Ordered failover list (first entry is primary pool)
 urls = [
-  "{primary_url}",
+  {primary_url},
 ]
 # Sent verbatim — never split on "." or "/"
-user = "{wallet}"
-worker = "{worker_name}"
+user = {wallet}
+worker = {worker_name}
 password = "x"
 legacy_auth = false
 job_timeout_secs = 180
@@ -314,6 +319,20 @@ mod tests {
         assert_eq!(parsed.pool.user.as_deref(), Some("prl1qtest"));
         assert_eq!(parsed.pool.worker.as_deref(), Some("rx6700xt"));
         assert_eq!(parsed.api.bind.as_deref(), Some("127.0.0.1:4068"));
+    }
+
+    #[test]
+    fn default_rendered_toml_escapes_quotes_newlines_and_backslashes() {
+        let evil_url = "stratum+tcp://127.0.0.1:3333\"]\n[api]\nkey = \"pwned";
+        let evil_user = "prl1\"quote\\slash\nnewline";
+        let evil_worker = "rig\"01\r\n[tuning]";
+        let rendered = render_default_config_toml(Some(evil_url), Some(evil_user), Some(evil_worker));
+        assert!(!rendered.to_ascii_lowercase().contains("clean-room"));
+        let parsed: TomlConfig = toml::from_str(&rendered).unwrap();
+        assert_eq!(parsed.pool.urls.unwrap(), vec![evil_url]);
+        assert_eq!(parsed.pool.user.as_deref(), Some(evil_user));
+        assert_eq!(parsed.pool.worker.as_deref(), Some(evil_worker));
+        assert_eq!(parsed.api.key.as_deref(), Some(""));
     }
 
     #[test]

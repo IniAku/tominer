@@ -132,6 +132,7 @@ pub struct GpuWatchdogHandle {
 pub struct GpuComputeRuntime {
     shutdown: Arc<AtomicBool>,
     abort_fanout: Arc<AbortFanout>,
+    abort_watcher: Option<tokio::task::JoinHandle<()>>,
     threads: Vec<JoinHandle<()>>,
     proof_worker: Arc<std::sync::RwLock<Option<ProofWorker>>>,
     active_pcis: Vec<PciBusId>,
@@ -153,6 +154,9 @@ impl GpuComputeRuntime {
     pub fn shutdown(mut self) {
         self.shutdown.store(true, Ordering::Release);
         self.abort_fanout.signal_all();
+        if let Some(watcher) = self.abort_watcher.take() {
+            watcher.abort();
+        }
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
@@ -160,6 +164,55 @@ impl GpuComputeRuntime {
             pw.shutdown();
         }
     }
+}
+
+/// Spawns a lightweight async watcher on `job_rx` that calls `abort_fanout.signal_all()`
+/// whenever a new Stratum job arrives with `clean_jobs == true` or the active job is cleared
+/// (`None`), matching `--isolate-gpus` (`worker.rs`) so cooperative GPU cancellation is active
+/// in shared multi-GPU mode.
+fn spawn_job_abort_watcher(
+    mut job_rx: watch::Receiver<Option<ActiveJob>>,
+    abort_fanout: Arc<AbortFanout>,
+    current_job_gen: Arc<AtomicU64>,
+    shutdown: Arc<AtomicBool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let rt = tokio::runtime::Handle::try_current().ok()?;
+    Some(rt.spawn(async move {
+        // Mark the current watch value as seen so we only signal on subsequent job transitions.
+        let _ = job_rx.borrow_and_update();
+        while !shutdown.load(Ordering::Acquire) {
+            if job_rx.changed().await.is_err() {
+                break;
+            }
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            let (should_signal, new_gen) = {
+                let latest = job_rx.borrow_and_update();
+                match latest.as_ref() {
+                    Some(job) => (job.clean_jobs, Some(job.job_generation)),
+                    None => (true, None),
+                }
+            };
+            if let Some(jgen) = new_gen {
+                current_job_gen.store(jgen, Ordering::Release);
+            }
+            if should_signal {
+                abort_fanout.signal_all();
+            }
+        }
+    }))
+}
+
+/// Expands a `NoncePartition::next_range` starting value into `count` consecutive nonces while
+/// preserving the upper 16-bit prefix (`pci_slot | epoch | session_salt`) across 48-bit wraparound.
+#[inline]
+pub(crate) fn expand_nonce_range(start: u64, count: u32) -> Vec<u64> {
+    let n = count.max(1);
+    let prefix = start & !0xFFFF_FFFF_FFFF;
+    (0..u64::from(n))
+        .map(|i| prefix | (start.wrapping_add(i) & 0xFFFF_FFFF_FFFF))
+        .collect()
 }
 
 struct FleetHealthTracker {
@@ -412,10 +465,20 @@ where
     // Update stage to GpuSelftest before running mandatory startup self-tests.
     update_rig_stage(&snapshot, RuntimeStage::GpuSelftest);
 
+    let active_pcis: Vec<PciBusId> = targets
+        .iter()
+        .map(|t| t.identity.pci_bdf.to_pci_bus_id())
+        .collect();
+    let pci_list: Vec<String> = targets
+        .iter()
+        .map(|t| t.identity.pci_bdf.to_string())
+        .collect();
+
     let current_job_gen = Arc::new(AtomicU64::new(0));
     let pool_for_proof = pool_handle.clone();
     let snap_for_proof = Arc::clone(&snapshot);
     let trigger_for_proof = trigger_exit.clone();
+    let pcis_for_proof = active_pcis.clone();
     let mut consecutive_pow_ref_errors = vec![0u32; targets.len()];
 
     let proof_worker = match ProofWorker::spawn(
@@ -429,8 +492,10 @@ where
         Arc::clone(&current_job_gen),
         move |ev| match ev {
             ProofWorkerEvent::Verified(mut share) => {
-                for c in &mut consecutive_pow_ref_errors {
-                    *c = 0;
+                if let Some(idx) = pcis_for_proof.iter().position(|p| *p == share.pci_bus_id) {
+                    if let Some(cnt) = consecutive_pow_ref_errors.get_mut(idx) {
+                        *cnt = 0;
+                    }
                 }
                 // B3: Stamp rig-wide aggregate hashrate at submission time (fallback to single GPU hs).
                 let rig_hs = snap_for_proof.load().hashrate;
@@ -457,7 +522,11 @@ where
                     }
                     next
                 });
-                if let Some(cnt) = consecutive_pow_ref_errors.get_mut(gpu_index as usize) {
+                let err_idx = pcis_for_proof
+                    .iter()
+                    .position(|p| *p == pci_bus_id)
+                    .unwrap_or(gpu_index as usize);
+                if let Some(cnt) = consecutive_pow_ref_errors.get_mut(err_idx) {
                     *cnt = cnt.saturating_add(1);
                     if *cnt >= 8 {
                         error!(gpu = gpu_index, "consecutive CPU pow_ref errors exceeded threshold; exiting 72");
@@ -478,17 +547,15 @@ where
     let proof_worker_shared = Arc::new(std::sync::RwLock::new(Some(proof_worker)));
     let abort_fanout = Arc::new(AbortFanout::new());
     let shutdown = Arc::new(AtomicBool::new(false));
+    let abort_watcher = spawn_job_abort_watcher(
+        pool_handle.job_receiver(),
+        Arc::clone(&abort_fanout),
+        Arc::clone(&current_job_gen),
+        Arc::clone(&shutdown),
+    );
     let session_salt = NoncePartition::resolve_session_salt();
     let shared_challenge_rx = Arc::new(Mutex::new(challenge_rx));
 
-    let active_pcis: Vec<PciBusId> = targets
-        .iter()
-        .map(|t| t.identity.pci_bdf.to_pci_bus_id())
-        .collect();
-    let pci_list: Vec<String> = targets
-        .iter()
-        .map(|t| t.identity.pci_bdf.to_string())
-        .collect();
     let fleet = Arc::new(Mutex::new(FleetHealthTracker::new(pci_list)));
 
     let mut threads = Vec::with_capacity(targets.len());
@@ -497,16 +564,16 @@ where
     let iter_profile_enabled = cfg.iter_profile;
 
     for (gpu_idx, target) in targets.into_iter().enumerate() {
-        let snapshot = Arc::clone(&snapshot);
-        let pause_table = Arc::clone(&pause_table);
-        let abort_fanout = Arc::clone(&abort_fanout);
-        let shutdown = Arc::clone(&shutdown);
-        let fleet = Arc::clone(&fleet);
+        let snapshot_for_thread = Arc::clone(&snapshot);
+        let pause_table_for_thread = Arc::clone(&pause_table);
+        let abort_fanout_for_thread = Arc::clone(&abort_fanout);
+        let shutdown_for_thread = Arc::clone(&shutdown);
+        let fleet_for_thread = Arc::clone(&fleet);
         let proof_worker_ref = Arc::clone(&proof_worker_shared);
         let job_rx = pool_handle.job_receiver();
-        let current_job_gen = Arc::clone(&current_job_gen);
-        let challenge_rx = Arc::clone(&shared_challenge_rx);
-        let trigger_exit = trigger_exit.clone();
+        let current_job_gen_for_thread = Arc::clone(&current_job_gen);
+        let challenge_rx_for_thread = Arc::clone(&shared_challenge_rx);
+        let trigger_exit_for_thread = trigger_exit.clone();
         let ramp_delay = ramp_up_delay_for_gpu(
             cfg.enable_workers_ramp_up,
             gpu_idx,
@@ -536,29 +603,48 @@ where
                     session_salt,
                     vram_budget_mib,
                     iter_profile_enabled,
-                    snapshot,
-                    pause_table,
-                    abort_fanout,
-                    shutdown,
-                    fleet,
+                    snapshot_for_thread,
+                    pause_table_for_thread,
+                    abort_fanout_for_thread,
+                    shutdown_for_thread,
+                    fleet_for_thread,
                     proof_worker_ref,
                     job_rx,
-                    current_job_gen,
-                    challenge_rx,
+                    current_job_gen_for_thread,
+                    challenge_rx_for_thread,
                     wd_for_thread,
-                    trigger_exit,
+                    trigger_exit_for_thread,
                 );
             });
 
         match handle {
             Ok(h) => threads.push(h),
-            Err(err) => error!(gpu = gpu_idx, error = %err, "failed to spawn GPU worker thread"),
+            Err(err) => {
+                error!(gpu = gpu_idx, error = %err, "failed to spawn GPU worker thread");
+                let reason = format!("failed to spawn GPU worker thread: {err}");
+                if let Some(pci) = active_pcis.get(gpu_idx) {
+                    update_gpu_snapshot(&snapshot, Some(pci), gpu_idx as u32, |g| {
+                        g.status = GpuLifecycleState::Retired;
+                        g.error = Some(reason.clone());
+                        g.hashrate = 0.0;
+                    });
+                }
+                let terminal = fleet
+                    .lock()
+                    .ok()
+                    .and_then(|mut f| f.retire_gpu(gpu_idx, &reason));
+                if let Some(code) = terminal {
+                    error!("all GPUs retired; triggering terminal exit {code}");
+                    trigger_exit(code);
+                }
+            }
         }
     }
 
     Some(GpuComputeRuntime {
         shutdown,
         abort_fanout,
+        abort_watcher,
         threads,
         proof_worker: proof_worker_shared,
         active_pcis,
@@ -876,7 +962,7 @@ fn run_single_gpu_loop<F>(
             |count| {
                 let n = count.max(1);
                 let start = nonce_part.next_range(u64::from(n));
-                (0..n as u64).map(|i| start.wrapping_add(i)).collect()
+                expand_nonce_range(start, n)
             },
         );
 
@@ -1123,7 +1209,7 @@ mod tests {
         };
 
         let snap = Arc::new(ArcSwap::from_pointee(RigRuntimeSnapshot::new(
-            "0.1.0",
+            "1.0.0",
             pool,
             vec![
                 make_gpu(0, "0000:01:00.0", Some(200.0)),
@@ -1214,7 +1300,7 @@ mod tests {
             active_lane: None,
         };
         let snapshot = Arc::new(ArcSwap::from_pointee(RigRuntimeSnapshot::new(
-            "0.1.0",
+            "1.0.0",
             pool,
             vec![gpu],
         )));
@@ -1302,5 +1388,81 @@ mod tests {
         let pci_other = PciBusId::parse("0000:01:00.0").unwrap();
         assert!(gpu_selected_by_config(&cfg, 0, &pci_match));
         assert!(!gpu_selected_by_config(&cfg, 1, &pci_other));
+    }
+
+    #[test]
+    fn expand_nonce_range_preserves_upper_16_bit_prefix_across_48_bit_wrap() {
+        let prefix = (0x2A_u64 << 58) | (0x03_u64 << 56) | (0xBC_u64 << 48);
+        let start = prefix | 0x0000_FFFF_FFFF_FFFE;
+        let nonces = expand_nonce_range(start, 4);
+        assert_eq!(
+            nonces,
+            vec![
+                prefix | 0x0000_FFFF_FFFF_FFFE,
+                prefix | 0x0000_FFFF_FFFF_FFFF,
+                prefix,
+                prefix | 1,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn job_abort_watcher_signals_on_clean_jobs_and_job_clear() {
+        let abort_fanout = Arc::new(AbortFanout::new());
+        let cancel_slot = Box::new(AtomicU32::new(0));
+        // SAFETY: `cancel_slot` remains pinned in heap memory until `unregister_gpu` below.
+        unsafe {
+            abort_fanout.register_pinned_ptr(0, (&*cancel_slot) as *const AtomicU32);
+        }
+
+        let current_job_gen = Arc::new(AtomicU64::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (job_tx, job_rx) = watch::channel::<Option<ActiveJob>>(None);
+
+        let watcher = spawn_job_abort_watcher(
+            job_rx,
+            Arc::clone(&abort_fanout),
+            Arc::clone(&current_job_gen),
+            Arc::clone(&shutdown),
+        )
+        .expect("watcher should spawn inside tokio runtime");
+
+        tokio::task::yield_now().await;
+        assert_eq!(cancel_slot.load(Ordering::Acquire), 0);
+
+        // Non-clean job should update generation without triggering AbortFanout.
+        let mut job1 = ActiveJob {
+            job_generation: 1,
+            job_id: "j1".into(),
+            header_76b: [0x11; 76],
+            target_be: [0xFF; 32],
+            clean_jobs: false,
+            cert_version: 3,
+            height: Some(1),
+            diff: Some(1.0),
+            params: PearlMiningParams::default_arch(),
+        };
+        job_tx.send(Some(job1.clone())).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(current_job_gen.load(Ordering::Acquire), 1);
+        assert_eq!(cancel_slot.load(Ordering::Acquire), 0);
+
+        // Clean job should bump cancel_epoch via AbortFanout.
+        job1.job_generation = 2;
+        job1.clean_jobs = true;
+        job_tx.send(Some(job1)).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(current_job_gen.load(Ordering::Acquire), 2);
+        assert_eq!(cancel_slot.load(Ordering::Acquire), 1);
+
+        // Job clear (`None`) should also bump cancel_epoch via AbortFanout.
+        job_tx.send(None).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(cancel_slot.load(Ordering::Acquire), 2);
+
+        shutdown.store(true, Ordering::Release);
+        watcher.abort();
+        let _ = watcher.await;
+        abort_fanout.unregister_gpu(0);
     }
 }

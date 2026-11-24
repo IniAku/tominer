@@ -116,6 +116,19 @@ impl OcController {
                         "OC write skipped for {} (insufficient privileges — run with tominer-oc-helper or elevated permissions)",
                         expected_pin.pci_bus_id
                     );
+                } else {
+                    if let Some(stored) = self.baselines.get_mut(&expected_pin.pci_bus_id) {
+                        if let Some(ref mut nvml_base) = stored.nvml {
+                            nvml_base.mark_applied_domains(
+                                spec.lcore_mhz.is_some_and(|v| v != 0),
+                                spec.lmem_mhz.is_some_and(|v| v != 0),
+                                spec.core_offset_mhz.is_some_and(|v| v != 0),
+                                spec.mem_offset_mhz.is_some_and(|v| v != 0),
+                                spec.fan_pct.is_some(),
+                            );
+                        }
+                    }
+                    self.persist_baselines();
                 }
                 Ok(res)
             }
@@ -124,7 +137,17 @@ impl OcController {
                     "OC apply failed for {} — rolling back baseline: {err}",
                     expected_pin.pci_bus_id
                 );
-                if let Err(rb_err) = self.backend.rollback_device(&baseline) {
+                let mut rollback_target = baseline;
+                if let Some(ref mut nvml_base) = rollback_target.nvml {
+                    nvml_base.mark_applied_domains(
+                        spec.lcore_mhz.is_some_and(|v| v != 0),
+                        spec.lmem_mhz.is_some_and(|v| v != 0),
+                        spec.core_offset_mhz.is_some_and(|v| v != 0),
+                        spec.mem_offset_mhz.is_some_and(|v| v != 0),
+                        spec.fan_pct.is_some(),
+                    );
+                }
+                if let Err(rb_err) = self.backend.rollback_device(&rollback_target) {
                     tracing::error!(
                         "OC rollback failed for {}: {rb_err}",
                         expected_pin.pci_bus_id
@@ -154,7 +177,14 @@ impl OcController {
             self.persist_baselines();
         }
         self.rolled_back = false;
-        self.backend.set_fan_duty(expected_pin, duty_pct)
+        self.backend.set_fan_duty(expected_pin, duty_pct)?;
+        if let Some(stored) = self.baselines.get_mut(&expected_pin.pci_bus_id) {
+            if let Some(ref mut nvml_base) = stored.nvml {
+                nvml_base.mark_applied_domains(false, false, false, false, true);
+            }
+        }
+        self.persist_baselines();
+        Ok(())
     }
 
     /// Checks all managed GPUs for external OC/memory-policy drift; returns PCIs that rolled back.
@@ -234,6 +264,11 @@ impl OcController {
         self.baselines.len()
     }
 
+    /// Returns the captured baseline snapshot (including updated applied-domain flags) for `pci`.
+    pub fn baseline(&self, pci: &PciBusId) -> Option<&GpuBaselineSnapshot> {
+        self.baselines.get(pci)
+    }
+
     /// Recovers and rolls back baselines from `<state_dir>/oc-baseline.json` (used by `--gpu-reset-oc`).
     pub fn recover_from_state_dir(
         backend: &dyn OcBackend,
@@ -297,18 +332,22 @@ impl OcController {
         let Ok(bytes) = serde_json::to_vec_pretty(&lockfile) else {
             return;
         };
-        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        let rand_suffix: u64 = rand::random();
+        let tmp = path.with_extension(format!(
+            "json.tmp.{}.{rand_suffix:016x}",
+            std::process::id()
+        ));
         let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
         if let Ok(mut f) = opts.open(&tmp) {
-            if f.write_all(&bytes).is_ok() && f.sync_all().is_ok() {
-                let _ = fs::rename(&tmp, path);
-            } else {
+            let write_ok = f.write_all(&bytes).is_ok() && f.sync_all().is_ok();
+            drop(f);
+            if !write_ok || fs::rename(&tmp, path).is_err() {
                 let _ = fs::remove_file(&tmp);
             }
         }
@@ -418,5 +457,117 @@ mod tests {
             ctrl.apply_pinned(&pin, &spec).unwrap();
         }
         assert_eq!(rollbacks.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn nvml_applied_domains_are_tracked_persisted_and_passed_to_rollback() {
+        use std::sync::Mutex;
+
+        struct RecordingNvmlBackend {
+            rolled_back: Mutex<Vec<GpuBaselineSnapshot>>,
+        }
+
+        impl OcBackend for RecordingNvmlBackend {
+            fn query_device_pin(&self, pci: &PciBusId) -> Result<DevicePin, OcError> {
+                Ok(DevicePin {
+                    pci_bus_id: pci.clone(),
+                    uuid: Some("GPU-NVML-TEST".into()),
+                })
+            }
+
+            fn capture_baseline(&self, pin: &DevicePin) -> Result<GpuBaselineSnapshot, OcError> {
+                Ok(GpuBaselineSnapshot {
+                    pin: pin.clone(),
+                    vendor: DeviceVendor::Nvidia,
+                    amd: None,
+                    nvml: Some(NvmlBaseline {
+                        pci_bus_id: pin.pci_bus_id.clone(),
+                        power_limit_mw: Some(300_000),
+                        gpu_locked_clocks_applied: false,
+                        mem_locked_clocks_applied: false,
+                        gpc_offset_applied: false,
+                        mem_offset_applied: false,
+                        fan_manual_applied: false,
+                        num_fans: 2,
+                    }),
+                    adl2: None,
+                    nvapi: None,
+                })
+            }
+
+            fn apply_oc(
+                &self,
+                _pin: &DevicePin,
+                _baseline: &GpuBaselineSnapshot,
+                _spec: &GpuOcSpec,
+            ) -> Result<OcApplyResult, OcError> {
+                Ok(OcApplyResult {
+                    status: OcApplyStatus::Applied,
+                    ..Default::default()
+                })
+            }
+
+            fn set_fan_duty(&self, _pin: &DevicePin, _duty_pct: u8) -> Result<(), OcError> {
+                Ok(())
+            }
+
+            fn rollback_device(&self, baseline: &GpuBaselineSnapshot) -> Result<(), OcError> {
+                self.rolled_back.lock().unwrap().push(baseline.clone());
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(RecordingNvmlBackend {
+            rolled_back: Mutex::new(Vec::new()),
+        });
+        let pin = DevicePin {
+            pci_bus_id: PciBusId::parse("0000:01:00.0").unwrap(),
+            uuid: Some("GPU-NVML-TEST".into()),
+        };
+
+        let mut ctrl = OcController::with_state_dir(
+            Arc::clone(&backend) as Arc<dyn OcBackend>,
+            dir.path(),
+        );
+        let spec = GpuOcSpec {
+            lcore_mhz: Some(2100),
+            lmem_mhz: Some(405),
+            core_offset_mhz: Some(120),
+            mem_offset_mhz: Some(-500),
+            ..Default::default()
+        };
+        ctrl.apply_pinned(&pin, &spec).unwrap();
+        ctrl.set_fan_duty_pinned(&pin, 65).unwrap();
+
+        // Persisted oc-baseline.json must reflect all applied domains (0600 on Unix).
+        let persisted_path = dir.path().join(OC_BASELINE_FILENAME);
+        assert!(persisted_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&persisted_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Crash recovery from oc-baseline.json must see all applied flags set to true!
+        let recovered = OcController::recover_from_state_dir(backend.as_ref(), dir.path()).unwrap();
+        assert_eq!(recovered, 1);
+
+        // Live rollback_all must also pass the updated flags.
+        let res = ctrl.rollback_all();
+        assert_eq!(res.len(), 1);
+
+        let recorded = backend.rolled_back.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        for snap in recorded.iter() {
+            let nvml = snap.nvml.as_ref().expect("nvml baseline present");
+            assert!(nvml.gpu_locked_clocks_applied);
+            assert!(nvml.mem_locked_clocks_applied);
+            assert!(nvml.gpc_offset_applied);
+            assert!(nvml.mem_offset_applied);
+            assert!(nvml.fan_manual_applied);
+            assert_eq!(nvml.power_limit_mw, Some(300_000));
+        }
     }
 }

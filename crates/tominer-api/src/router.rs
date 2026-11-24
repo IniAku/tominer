@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use axum::extract::DefaultBodyLimit;
 use axum::middleware;
 use axum::routing::{delete, get, post};
 use axum::Router;
@@ -9,6 +10,9 @@ use axum::Router;
 use crate::auth;
 use crate::routes;
 use crate::state::ApiState;
+
+/// Hard cap on inbound HTTP API request body size (`64 KiB`).
+pub const MAX_API_BODY_BYTES: usize = 64 * 1024;
 
 /// Constructs the complete [`Router`] for `tominer-api`.
 ///
@@ -54,5 +58,8 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
             auth::require_api_key,
         ));
 
-    public_routes.merge(protected_routes).with_state(state)
+    public_routes
+        .merge(protected_routes)
+        .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
+        .with_state(state)
 }

@@ -480,7 +480,7 @@ fn tuner_exit_72_crash_recovery_and_toml_generation() {
         min_vddc_offset_mv: -150,
     };
 
-    let mut sm = TuneStateMachine::new(cfg, meta, "0.1.0").unwrap();
+    let mut sm = TuneStateMachine::new(cfg, meta, "1.0.0").unwrap();
     sm.complete_preflight(true).unwrap();
     let _ = sm.next_action();
     sm.record_measurement(StepMeasurement {
