@@ -193,6 +193,26 @@ __device__ __forceinline__ uint4 lds_u32x4_imm(uint32_t smem_addr) {
 #endif
 }
 
+// Pinned 128-bit shared-space `ld.shared.v4.u32` (`asm volatile`) preventing LLVM from hoisting
+// the load above a preceding `sts_u32x4_imm` or dead-reg boundary (preserves exact live-range peak).
+template <uint32_t IMM_OFF>
+__device__ __forceinline__ uint4 lds_u32x4_pinned_imm(uint32_t smem_addr) {
+#if defined(__CUDA_ARCH__)
+    uint32_t x, y, z, w;
+    if constexpr (IMM_OFF == 0u) {
+        asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(x), "=r"(y), "=r"(z), "=r"(w) : "r"(smem_addr));
+    } else {
+        asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4 + %5];"
+                     : "=r"(x), "=r"(y), "=r"(z), "=r"(w) : "r"(smem_addr), "n"(IMM_OFF));
+    }
+    return pack_u4(x, y, z, w);
+#else
+    (void)smem_addr;
+    return pack_u4(0u, 0u, 0u, 0u);
+#endif
+}
+
 // 128-bit shared-space `st.shared.v4.u32` (`STS.128`) with free hardware immediate offset.
 template <uint32_t IMM_OFF>
 __device__ __forceinline__ void sts_u32x4_imm(
@@ -258,31 +278,48 @@ __device__ __forceinline__ void ldsm_16x32_imm(
 #endif
 }
 
+// Reads `%tid.x` via a pinned inline asm so LLVM never keeps `tid` in a GPR across the inner GEMM loop.
+__device__ __forceinline__ uint32_t read_tid_pinned() {
+#if defined(__CUDA_ARCH__)
+    uint32_t t;
+    asm volatile("mov.u32 %0, %%tid.x;" : "=r"(t));
+    return t;
+#else
+    return threadIdx.x;
+#endif
+}
+
+// Completes one 2-register half of `(63 + U[p] - U[q])` in exact `mma.m16n8k32.row.col.s8` layout:
+//   - On `sm_120a`: 2x `IADD3` + 0 `PRMT`
+//   - On `sm_80/86/89`: 2x `IADD3` + 2x `PRMT` (`0x6420` / `0x7531`)
+// Splitting `finish_diff_16x32` into two halves cuts peak temp regs by 2 on `compute_80` and allows
+// interleaving IMMAs right between the two halves.
+__device__ __forceinline__ void finish_diff_half(
+    uint32_t& r_even, uint32_t& r_odd,
+    uint32_t p_lo, uint32_t p_hi,
+    uint32_t q_lo, uint32_t q_hi
+) {
+    uint32_t d0 = swar_add63_sub_i8x4(p_lo, q_lo);
+    uint32_t d1 = swar_add63_sub_i8x4(p_hi, q_hi);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    r_even = d0;
+    r_odd  = d1;
+#else
+    r_even = tominer::mma::byte_perm_imm<0x6420u>(d0, d1);
+    r_odd  = tominer::mma::byte_perm_imm<0x7531u>(d0, d1);
+#endif
+}
+
 // Completes `(63 + U[p] - U[q])` in exact `mma.m16n8k32.row.col.s8` fragment layout:
 //   - For `A` (16x32):        `{a0, a1, a2, a3} = {r0, r1, r2, r3}`
 //   - For `B` (two 8x32):     `bn_even = {r0, r2}`, `bn_odd = {r1, r3}`
-// On `sm_120a`: 4x `IADD3` + 0 `PRMT`.
-// On `sm_80/86/89`: 4x `IADD3` + 4x `PRMT` (`0x6420` / `0x7531`).
 __device__ __forceinline__ void finish_diff_16x32(
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
     uint32_t p0, uint32_t p1, uint32_t p2, uint32_t p3,
     uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3
 ) {
-    uint32_t d0 = swar_add63_sub_i8x4(p0, q0);
-    uint32_t d1 = swar_add63_sub_i8x4(p1, q1);
-    uint32_t d2 = swar_add63_sub_i8x4(p2, q2);
-    uint32_t d3 = swar_add63_sub_i8x4(p3, q3);
-#if TOMINER_COMPACT128_USE_LDSM_B8
-    r0 = d0;
-    r1 = d1;
-    r2 = d2;
-    r3 = d3;
-#else
-    r0 = tominer::mma::byte_perm_imm<0x6420u>(d0, d1);
-    r1 = tominer::mma::byte_perm_imm<0x7531u>(d0, d1);
-    r2 = tominer::mma::byte_perm_imm<0x6420u>(d2, d3);
-    r3 = tominer::mma::byte_perm_imm<0x7531u>(d2, d3);
-#endif
+    finish_diff_half(r0, r1, p0, p1, q0, q1);
+    finish_diff_half(r2, r3, p2, p3, q2, q3);
 }
 
 // Packs 16 basis bytes (`lo[0..7]` for `elem g`, `hi[0..7]` for `elem g+8`) into one `uint4`
@@ -329,41 +366,64 @@ __device__ __forceinline__ uint4 pack_strip16_u4(const uint8_t lo[8], const uint
 #endif
 }
 
+// Interleaved 6-step `lop3.b32` (2 ops per step, 12 ops total) fold of ONE `am` slot
+// (`acc[0..5][SLOT][0..3]` = 24 words) so at most 2 INT32 ALU instructions execute between
+// consecutive IMMAs (eliminating 12-op `LOP3` issue stalls on half-rate INT32 `sm_86`/`sm_89`).
+template <uint32_t SLOT, bool IS_INIT, uint32_t STEP>
+__device__ __forceinline__ void fold_24_lop3_step(
+    const int32_t acc[6][8][4], uint32_t& f0, uint32_t& f1, uint32_t& out
+) {
+    using tominer::mma::lop3_xor3;
+    if constexpr (STEP == 0u) {
+        if constexpr (IS_INIT) {
+            f0 = static_cast<uint32_t>(acc[0][SLOT][0]) ^ static_cast<uint32_t>(acc[0][SLOT][1]);
+        } else {
+            f0 = lop3_xor3(out, static_cast<uint32_t>(acc[0][SLOT][0]), static_cast<uint32_t>(acc[0][SLOT][1]));
+        }
+        f1 = lop3_xor3(static_cast<uint32_t>(acc[0][SLOT][2]), static_cast<uint32_t>(acc[0][SLOT][3]), static_cast<uint32_t>(acc[1][SLOT][0]));
+    } else if constexpr (STEP == 1u) {
+        f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[1][SLOT][1]), static_cast<uint32_t>(acc[1][SLOT][2]));
+        f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[1][SLOT][3]), static_cast<uint32_t>(acc[2][SLOT][0]));
+    } else if constexpr (STEP == 2u) {
+        f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[2][SLOT][1]), static_cast<uint32_t>(acc[2][SLOT][2]));
+        f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[2][SLOT][3]), static_cast<uint32_t>(acc[3][SLOT][0]));
+    } else if constexpr (STEP == 3u) {
+        f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[3][SLOT][1]), static_cast<uint32_t>(acc[3][SLOT][2]));
+        f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[3][SLOT][3]), static_cast<uint32_t>(acc[4][SLOT][0]));
+    } else if constexpr (STEP == 4u) {
+        f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[4][SLOT][1]), static_cast<uint32_t>(acc[4][SLOT][2]));
+        f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[4][SLOT][3]), static_cast<uint32_t>(acc[5][SLOT][0]));
+    } else {
+        f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[5][SLOT][1]), static_cast<uint32_t>(acc[5][SLOT][2]));
+        out = lop3_xor3(f0, f1, static_cast<uint32_t>(acc[5][SLOT][3]));
+    }
+}
+
 // Slim 2-temp 12-op `lop3.b32` (A ^ B ^ C) fold of ONE `am` slot (`acc[0..5][s][0..3]` = 24 words)
 // into a running `init` word (25 -> 1 in exactly 12 `lop3.b32` instructions, zero register pressure).
 template <uint32_t SLOT>
 __device__ __forceinline__ uint32_t fold_24_lop3_acc(const int32_t acc[6][8][4], uint32_t init) {
-    using tominer::mma::lop3_xor3;
-    uint32_t f0 = lop3_xor3(init, static_cast<uint32_t>(acc[0][SLOT][0]), static_cast<uint32_t>(acc[0][SLOT][1]));
-    uint32_t f1 = lop3_xor3(static_cast<uint32_t>(acc[0][SLOT][2]), static_cast<uint32_t>(acc[0][SLOT][3]), static_cast<uint32_t>(acc[1][SLOT][0]));
-    f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[1][SLOT][1]), static_cast<uint32_t>(acc[1][SLOT][2]));
-    f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[1][SLOT][3]), static_cast<uint32_t>(acc[2][SLOT][0]));
-    f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[2][SLOT][1]), static_cast<uint32_t>(acc[2][SLOT][2]));
-    f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[2][SLOT][3]), static_cast<uint32_t>(acc[3][SLOT][0]));
-    f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[3][SLOT][1]), static_cast<uint32_t>(acc[3][SLOT][2]));
-    f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[3][SLOT][3]), static_cast<uint32_t>(acc[4][SLOT][0]));
-    f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[4][SLOT][1]), static_cast<uint32_t>(acc[4][SLOT][2]));
-    f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[4][SLOT][3]), static_cast<uint32_t>(acc[5][SLOT][0]));
-    f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[5][SLOT][1]), static_cast<uint32_t>(acc[5][SLOT][2]));
-    return lop3_xor3(f0, f1, static_cast<uint32_t>(acc[5][SLOT][3]));
+    uint32_t f0 = 0u, f1 = 0u, out = init;
+    fold_24_lop3_step<SLOT, false, 0u>(acc, f0, f1, out);
+    fold_24_lop3_step<SLOT, false, 1u>(acc, f0, f1, out);
+    fold_24_lop3_step<SLOT, false, 2u>(acc, f0, f1, out);
+    fold_24_lop3_step<SLOT, false, 3u>(acc, f0, f1, out);
+    fold_24_lop3_step<SLOT, false, 4u>(acc, f0, f1, out);
+    fold_24_lop3_step<SLOT, false, 5u>(acc, f0, f1, out);
+    return out;
 }
 
 // Slim 2-temp 12-op `lop3.b32` initial fold of ONE `am` slot (`acc[0..5][s][0..3]` = 24 words).
 template <uint32_t SLOT>
 __device__ __forceinline__ uint32_t fold_24_lop3_init(const int32_t acc[6][8][4]) {
-    using tominer::mma::lop3_xor3;
-    uint32_t f0 = static_cast<uint32_t>(acc[0][SLOT][0]) ^ static_cast<uint32_t>(acc[0][SLOT][1]);
-    uint32_t f1 = lop3_xor3(static_cast<uint32_t>(acc[0][SLOT][2]), static_cast<uint32_t>(acc[0][SLOT][3]), static_cast<uint32_t>(acc[1][SLOT][0]));
-    f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[1][SLOT][1]), static_cast<uint32_t>(acc[1][SLOT][2]));
-    f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[1][SLOT][3]), static_cast<uint32_t>(acc[2][SLOT][0]));
-    f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[2][SLOT][1]), static_cast<uint32_t>(acc[2][SLOT][2]));
-    f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[2][SLOT][3]), static_cast<uint32_t>(acc[3][SLOT][0]));
-    f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[3][SLOT][1]), static_cast<uint32_t>(acc[3][SLOT][2]));
-    f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[3][SLOT][3]), static_cast<uint32_t>(acc[4][SLOT][0]));
-    f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[4][SLOT][1]), static_cast<uint32_t>(acc[4][SLOT][2]));
-    f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[4][SLOT][3]), static_cast<uint32_t>(acc[5][SLOT][0]));
-    f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[5][SLOT][1]), static_cast<uint32_t>(acc[5][SLOT][2]));
-    return lop3_xor3(f0, f1, static_cast<uint32_t>(acc[5][SLOT][3]));
+    uint32_t f0 = 0u, f1 = 0u, out = 0u;
+    fold_24_lop3_step<SLOT, true, 0u>(acc, f0, f1, out);
+    fold_24_lop3_step<SLOT, true, 1u>(acc, f0, f1, out);
+    fold_24_lop3_step<SLOT, true, 2u>(acc, f0, f1, out);
+    fold_24_lop3_step<SLOT, true, 3u>(acc, f0, f1, out);
+    fold_24_lop3_step<SLOT, true, 4u>(acc, f0, f1, out);
+    fold_24_lop3_step<SLOT, true, 5u>(acc, f0, f1, out);
+    return out;
 }
 
 }  // namespace compact128
