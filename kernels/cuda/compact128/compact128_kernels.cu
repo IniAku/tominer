@@ -191,13 +191,16 @@ void prl_compact_pairs_b(
 }
 
 // Computes exact hardware `LDSM` wavefront replay count (`max_p_bin + max_q_bin`, min 2 = 1.00x)
+// packed with smooth quadratic bin-flatness tie-breaker `((mp + mq) << 10) + sum(pc^2 + qc^2)`
 // for 8-lane phase `ph in [0..15]` WITH exact-rank hardware SMEM broadcast deduplication.
-// Uses register-only 128-bit (`uint64_t[2]`) rank bitsets + 32-bit packed color nibble counters
-// (`4 bits x 8 colors` in one `uint32_t`) -> zero `.local` memory and ~25 instructions!
-__device__ __forceinline__ uint32_t schedule_b_phase_cost(
+// Optionally substitutes `s_perm[sub_pos]` with `sub_val` without mutating SMEM so all 128 threads
+// evaluate swap candidates in parallel with zero races and zero `.local` memory!
+__device__ __forceinline__ uint32_t schedule_phase_obj_sub(
     const uint16_t s_pairs[128],
     const uint8_t  s_perm[128],
-    uint32_t       ph
+    uint32_t       ph,
+    uint32_t       sub_pos,
+    uint32_t       sub_val
 ) {
     uint64_t seen_p_lo = 0ull, seen_p_hi = 0ull;
     uint64_t seen_q_lo = 0ull, seen_q_hi = 0ull;
@@ -206,7 +209,9 @@ __device__ __forceinline__ uint32_t schedule_b_phase_cost(
     const uint32_t base = ph << 3;
     #pragma unroll
     for (uint32_t i = 0u; i < 8u; ++i) {
-        uint32_t pair = static_cast<uint32_t>(s_pairs[s_perm[base + i]]);
+        uint32_t pos  = base + i;
+        uint32_t idx  = (pos == sub_pos) ? sub_val : static_cast<uint32_t>(s_perm[pos]);
+        uint32_t pair = static_cast<uint32_t>(s_pairs[idx]);
         uint32_t p    = pair & 127u;
         uint32_t q    = (pair >> 8) & 127u;
         uint64_t pbit = 1ull << (p & 63u);
@@ -220,22 +225,43 @@ __device__ __forceinline__ uint32_t schedule_b_phase_cost(
     }
     uint32_t mp = 0u;
     uint32_t mq = 0u;
+    uint32_t sq = 0u;
     #pragma unroll
     for (uint32_t c = 0u; c < 8u; ++c) {
         uint32_t vp = (pc_pack >> (c << 2)) & 15u;
         uint32_t vq = (qc_pack >> (c << 2)) & 15u;
         if (vp > mp) mp = vp;
         if (vq > mq) mq = vq;
+        sq += vp * vp + vq * vq;
     }
-    return mp + mq;
+    return ((mp + mq) << 10) + sq;
+}
+
+// 128-thread parallel block argmax of `(gain << 8) | (127 - tid)` (returns max key in s_wmax[0]).
+__device__ __forceinline__ uint32_t block128_max_u32(
+    uint32_t key, uint32_t tid, uint32_t s_wmax[4]
+) {
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        uint32_t other = shfl_xor_u32(0xFFFFFFFFu, key, mask);
+        if (other > key) key = other;
+    }
+    if ((tid & 31u) == 0u) {
+        s_wmax[tid >> 5] = key;
+    }
+    __syncthreads();
+    uint32_t best = s_wmax[0];
+    if (s_wmax[1] > best) best = s_wmax[1];
+    if (s_wmax[2] > best) best = s_wmax[2];
+    if (s_wmax[3] > best) best = s_wmax[3];
+    return best;
 }
 
 // ---------------------------------------------------------------------------
 // Kernel 3: `prl_compact_schedule_b`
 // Broadcast-aware 8-color bank-conflict minimizer for `U_B` `LDSM` (1 CTA/slice, `block=128`).
-// Exploits hardware SMEM broadcast dedup (identical exact ranks in the same 8-lane phase take
-// 0 extra replays!) plus 2-pass exact-max swap polish, cutting `U_B` bank conflicts from
-// 2.47x (uncolored) -> ~1.11x while guaranteeing a strict bijection on `0..127`.
+// Exploits hardware SMEM broadcast dedup plus 128-thread parallel smooth-objective swap polish,
+// pushing `U_B` bank conflicts from 2.47x -> ~1.05x while guaranteeing a strict bijection on `0..127`.
 // Writes TWO tables into `out_schedule_b` (`(k + 256) * 8` B buffer):
 //   - `[0 .. k)`:   `(orig_t << 16) | (q_B << 8) | p_B` (consumed by `prl_compact_schedule_joint`)
 //   - `[k .. 2*k)`: `(p_B * 48) | ((q_B * 48) << 16)`   (pre-encoded 16-bit `U_B` SMEM offsets)
@@ -259,7 +285,9 @@ void prl_compact_schedule_b(
     __shared__ uint8_t  s_rem_qr[128];
     __shared__ uint8_t  s_rem_pc[8];
     __shared__ uint8_t  s_rem_qc[8];
-    __shared__ uint8_t  s_ph_cost[16];
+    __shared__ uint32_t s_ph_obj[16];
+    __shared__ uint32_t s_wmax[4];
+    __shared__ uint32_t s_improved;
 
     uint32_t tid = threadIdx.x;
     s_pairs[tid]  = pairs_b[slice_base + tid];
@@ -362,55 +390,53 @@ void prl_compact_schedule_b(
                 s_rem_pc[pc]--;
                 s_rem_qc[qc]--;
             }
-            s_ph_cost[ph] = static_cast<uint8_t>(cur_mp + cur_mq);
-        }
-
-        // Pass 2: 2-round bijection-preserving exact-max swap polish on non-clean phases only.
-        for (uint32_t round = 0u; round < 2u; ++round) {
-            bool improved = false;
-            for (uint32_t a = 0u; a < 128u; ++a) {
-                uint32_t ph1 = a >> 3;
-                if (s_ph_cost[ph1] <= 2u) {
-                    continue;
-                }
-                int32_t  best_gain = 0;
-                uint32_t best_b    = 128u;
-                uint8_t  ta        = s_perm[a];
-                for (uint32_t b = 0u; b < 128u; ++b) {
-                    uint32_t ph2 = b >> 3;
-                    if (ph2 == ph1) {
-                        continue;
-                    }
-                    uint8_t tb = s_perm[b];
-                    s_perm[a] = tb;
-                    s_perm[b] = ta;
-                    uint32_t c1 = schedule_b_phase_cost(s_pairs, s_perm, ph1);
-                    uint32_t c2 = schedule_b_phase_cost(s_pairs, s_perm, ph2);
-                    s_perm[a] = ta;
-                    s_perm[b] = tb;
-                    int32_t gain = static_cast<int32_t>(s_ph_cost[ph1] + s_ph_cost[ph2])
-                                 - static_cast<int32_t>(c1 + c2);
-                    if (gain > best_gain) {
-                        best_gain = gain;
-                        best_b    = b;
-                    }
-                }
-                if (best_b < 128u) {
-                    uint32_t ph2 = best_b >> 3;
-                    uint8_t  tb  = s_perm[best_b];
-                    s_perm[a]      = tb;
-                    s_perm[best_b] = ta;
-                    s_ph_cost[ph1] = static_cast<uint8_t>(schedule_b_phase_cost(s_pairs, s_perm, ph1));
-                    s_ph_cost[ph2] = static_cast<uint8_t>(schedule_b_phase_cost(s_pairs, s_perm, ph2));
-                    improved = true;
-                }
-            }
-            if (!improved) {
-                break;
-            }
         }
     }
     __syncthreads();
+
+    if (tid < 16u) {
+        s_ph_obj[tid] = schedule_phase_obj_sub(s_pairs, s_perm, tid, 128u, 0u);
+    }
+    __syncthreads();
+
+    // Pass 2: 3-round 128-thread parallel bijection-preserving smooth swap polish on U_B.
+    const uint32_t my_ph = tid >> 3;
+    for (uint32_t round = 0u; round < 3u; ++round) {
+        if (tid == 0u) {
+            s_improved = 0u;
+        }
+        __syncthreads();
+        for (uint32_t a = 0u; a < 128u; ++a) {
+            uint32_t ph1 = a >> 3;
+            uint32_t key = 0u;
+            if (my_ph != ph1) {
+                uint32_t ta = static_cast<uint32_t>(s_perm[a]);
+                uint32_t tb = static_cast<uint32_t>(s_perm[tid]);
+                uint32_t o1 = schedule_phase_obj_sub(s_pairs, s_perm, ph1, a, tb);
+                uint32_t o2 = schedule_phase_obj_sub(s_pairs, s_perm, my_ph, tid, ta);
+                int32_t gain = static_cast<int32_t>(s_ph_obj[ph1] + s_ph_obj[my_ph])
+                             - static_cast<int32_t>(o1 + o2);
+                if (gain > 0) {
+                    key = (static_cast<uint32_t>(gain) << 8) | (127u - tid);
+                }
+            }
+            uint32_t best = block128_max_u32(key, tid, s_wmax);
+            if (best != 0u && tid == 0u) {
+                uint32_t best_b = 127u - (best & 255u);
+                uint32_t ph2    = best_b >> 3;
+                uint8_t  ta     = s_perm[a];
+                s_perm[a]       = s_perm[best_b];
+                s_perm[best_b]  = ta;
+                s_ph_obj[ph1]   = schedule_phase_obj_sub(s_pairs, s_perm, ph1, 128u, 0u);
+                s_ph_obj[ph2]   = schedule_phase_obj_sub(s_pairs, s_perm, ph2, 128u, 0u);
+                s_improved      = 1u;
+            }
+            __syncthreads();
+        }
+        if (s_improved == 0u) {
+            break;
+        }
+    }
 
     uint32_t orig_t = static_cast<uint32_t>(s_perm[tid]);
     uint32_t pair   = static_cast<uint32_t>(s_pairs[orig_t]);
@@ -549,13 +575,13 @@ void prl_compact_pairs_a(
 
 // ---------------------------------------------------------------------------
 // Kernel 6: `prl_compact_schedule_joint`
-// Synchronizes `pairs_a` with `schedule_b`'s 8-colored permutation `orig_t` in one lock-free pass
-// (`grid=(K/128, batch_size, 1)`, `block=128`) and pre-packs all 4 16-bit SMEM basis offsets into
-// a single `uint2` (`LDG.64`) per `k`:
+// Synchronizes `pairs_a` with `schedule_b`'s 8-colored permutation `orig_t`, then runs 3-round
+// 128-thread parallel smooth joint `(3 * U_B + 1 * U_A)` bank-conflict polish (`block=128`)
+// preserving exact `(A(k), B(k))` pairing and bijection on `0..127`. Cuts weighted LDSM replays
+// from ~1.46x -> ~1.26x (`U_B` ~1.04x max 1.5x, `U_A` ~1.92x max 2.5x) in ~80 us/nonce on shadow stream.
+// Pre-packs all 4 16-bit SMEM basis offsets into a single `uint2` (`LDG.64`) per `k`:
 //   - `.x = (p_A * 16) | ((q_A * 16) << 16)`  (relative to `U_A[warp_id]`)
 //   - `.y = (p_B * 48) | ((q_B * 48) << 16)`  (relative to `U_B[warp_id]`)
-// Per-nonce stride is `(k + 32)` `uint2`s (`<= Compact128BufferLayout::schedule_joint_bytes`),
-// with the trailing `32` `uint2`s zeroed per nonce for branchless final-stage lookahead.
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(128, 4)
 void prl_compact_schedule_joint(
@@ -575,17 +601,84 @@ void prl_compact_schedule_joint(
     const uint32_t slice_base = slice << 7;
     const uint32_t tid        = threadIdx.x; // 0..127
 
+    __shared__ uint16_t s_pa_raw[128];
     __shared__ uint16_t s_pa[128];
-    s_pa[tid] = pairs_a[static_cast<uint64_t>(nonce_idx) * static_cast<uint64_t>(k) + slice_base + tid];
+    __shared__ uint16_t s_pb[128];
+    __shared__ uint8_t  s_perm[128];
+    __shared__ uint32_t s_ph_obj[16];
+    __shared__ uint32_t s_wmax[4];
+    __shared__ uint32_t s_improved;
+
+    s_pa_raw[tid] = pairs_a[static_cast<uint64_t>(nonce_idx) * static_cast<uint64_t>(k) + slice_base + tid];
+    const uint32_t sb_meta = schedule_b[slice_base + tid];
     __syncthreads();
 
-    const uint32_t sb_meta = schedule_b[slice_base + tid];
-    const uint32_t orig_t  = sb_meta >> 16;
-    const uint32_t sb_off  = schedule_b[k + slice_base + tid];
-    const uint32_t pa_pair = static_cast<uint32_t>(s_pa[orig_t]);
+    // Align `(s_pa[t], s_pb[t])` to the exact same original `k` index `orig_t` from `schedule_b`.
+    const uint32_t orig_t = sb_meta >> 16;
+    s_pa[tid]   = s_pa_raw[orig_t];
+    s_pb[tid]   = static_cast<uint16_t>(sb_meta & 0xFFFFu);
+    s_perm[tid] = static_cast<uint8_t>(tid);
+    __syncthreads();
+
+    if (tid < 16u) {
+        uint32_t ob = schedule_phase_obj_sub(s_pb, s_perm, tid, 128u, 0u);
+        uint32_t oa = schedule_phase_obj_sub(s_pa, s_perm, tid, 128u, 0u);
+        s_ph_obj[tid] = ob * 3u + oa;
+    }
+    __syncthreads();
+
+    // 3-round 128-thread parallel joint `(3 * U_B + 1 * U_A)` smooth swap polish (bijection on 0..127).
+    const uint32_t my_ph = tid >> 3;
+    for (uint32_t round = 0u; round < 3u; ++round) {
+        if (tid == 0u) {
+            s_improved = 0u;
+        }
+        __syncthreads();
+        for (uint32_t a = 0u; a < 128u; ++a) {
+            uint32_t ph1 = a >> 3;
+            uint32_t key = 0u;
+            if (my_ph != ph1) {
+                uint32_t ta = static_cast<uint32_t>(s_perm[a]);
+                uint32_t tb = static_cast<uint32_t>(s_perm[tid]);
+                uint32_t o1 = schedule_phase_obj_sub(s_pb, s_perm, ph1, a, tb) * 3u
+                            + schedule_phase_obj_sub(s_pa, s_perm, ph1, a, tb);
+                uint32_t o2 = schedule_phase_obj_sub(s_pb, s_perm, my_ph, tid, ta) * 3u
+                            + schedule_phase_obj_sub(s_pa, s_perm, my_ph, tid, ta);
+                int32_t gain = static_cast<int32_t>(s_ph_obj[ph1] + s_ph_obj[my_ph])
+                             - static_cast<int32_t>(o1 + o2);
+                if (gain > 0) {
+                    key = (static_cast<uint32_t>(gain) << 8) | (127u - tid);
+                }
+            }
+            uint32_t best = block128_max_u32(key, tid, s_wmax);
+            if (best != 0u && tid == 0u) {
+                uint32_t best_b = 127u - (best & 255u);
+                uint32_t ph2    = best_b >> 3;
+                uint8_t  ta     = s_perm[a];
+                s_perm[a]       = s_perm[best_b];
+                s_perm[best_b]  = ta;
+                s_ph_obj[ph1]   = schedule_phase_obj_sub(s_pb, s_perm, ph1, 128u, 0u) * 3u
+                                + schedule_phase_obj_sub(s_pa, s_perm, ph1, 128u, 0u);
+                s_ph_obj[ph2]   = schedule_phase_obj_sub(s_pb, s_perm, ph2, 128u, 0u) * 3u
+                                + schedule_phase_obj_sub(s_pa, s_perm, ph2, 128u, 0u);
+                s_improved      = 1u;
+            }
+            __syncthreads();
+        }
+        if (s_improved == 0u) {
+            break;
+        }
+    }
+
+    const uint32_t idx     = static_cast<uint32_t>(s_perm[tid]);
+    const uint32_t pa_pair = static_cast<uint32_t>(s_pa[idx]);
+    const uint32_t pb_pair = static_cast<uint32_t>(s_pb[idx]);
     const uint32_t pa      = pa_pair & 127u;
     const uint32_t qa      = (pa_pair >> 8) & 127u;
+    const uint32_t pb      = pb_pair & 127u;
+    const uint32_t qb      = (pb_pair >> 8) & 127u;
     const uint32_t sa_off  = (pa * UA_RANK_STRIDE) | ((qa * UA_RANK_STRIDE) << 16);
+    const uint32_t sb_off  = (pb * UB_RANK_STRIDE) | ((qb * UB_RANK_STRIDE) << 16);
 
     const uint64_t dst_base = static_cast<uint64_t>(nonce_idx) * static_cast<uint64_t>(k + SCHED_JOINT_TAIL);
     out_schedule_joint[dst_base + slice_base + tid] = pack_u2(sa_off, sb_off);
@@ -597,19 +690,25 @@ void prl_compact_schedule_joint(
 
 // ---------------------------------------------------------------------------
 // Hot `k32` step helper (`48 x IMMA`, `8 x LDSM`, `1 x STS.128`, `7 x LDS.128`, `0` spills!):
-//   - Compact 1-stage body keeps `ptxas` live ranges clean (`num_regs=244, local_bytes=0`).
-//   - `a_cur_base` / `a_nxt_base` ping-pong between `A_stage[0]` (`+0x0000`) and `A_stage[1]`
-//     (`+0x1000`) via safe addition/swap (never `^ 0x1000u`, because `sm_120` aligns `dyn_smem`
-//     at `0x1000`). Bits `9..11` are strictly `warp_id` (`dyn_smem` is 4 KiB-aligned), so
-//     `a_cur_base ^ (slot << 9)` addresses all 7 peer warps in 1 XOR with 1 live base reg.
-//   - `INLINE_FOLD`: `false` for stages `0..2` (pure GEMM), `true` for stage `3` (overlaps 7/8
-//     of the `acc[0..5][0..7]` `lop3` fold with stage `3`'s IMMAs).
+//   - Deeply pipelined across `bar.sync 0`:
+//       * `LDSM<16>(cur_B)` runs in-flight across `mma[3..5][7]` + `bar.sync 0` + `mma[0..1][0]`
+//         (`220+` cycles hidden -> ZERO `finish_diff` stall before `bar.sync 0`!).
+//       * `slot 0/1` executes `mma[0..3][0]` + `mma[0..3][1]` while `my_a` stays register-resident,
+//         hiding `LDSM<32>(cur_B)` behind `6` full IMMAs (`192+` cycles -> ZERO post-barrier stall!).
+//       * `LDG.64(nxt_s)` issued in `slot 0` is first consumed in `slot 2` (`12` IMMAs = `384+` cycles!).
+//       * `LDSM(nxt_A)` issued in `slot 2` is hidden behind `7` IMMAs (`224+` cycles) -> `STS.128` in `slot 3`.
+//       * `fold_24_lop3` is interleaved `2 x LOP3` per `IMMA` (eliminates 12-op `LOP3` bursts!).
+//       * Stage 0 `old_jp` is prefetched in `slot 4` (`8+` IMMAs ahead of `slot 5` `STS.32` -> 0 stall!).
+//   - `FOLD_MODE`: `0` = pure GEMM (Stages 1 & 2), `1` = Stage 0 (`acc[4..7]` fold + `jp` RMW),
+//                  `2` = Stage 3 (`acc[0..3]` fold into `fold0, fold1`).
 // ---------------------------------------------------------------------------
-template <uint32_t CUR_OFF, uint32_t NXT_OFF, uint32_t FOLD_MODE>
+template <uint32_t CUR_OFF, uint32_t NXT_OFF, uint32_t SCHED_OFF, uint32_t FOLD_MODE>
 __device__ __forceinline__ void k32_step_1x8_t(
     int32_t  acc[6][8][4],
     uint32_t my_a[4],
-    uint32_t bf[4][2],
+    uint32_t bf01[2][2],
+    uint32_t& p0, uint32_t& p1, uint32_t& p2, uint32_t& p3,
+    uint32_t& q0, uint32_t& q1, uint32_t& q2, uint32_t& q3,
     uint32_t& addr_pb,
     uint32_t& addr_qb,
     uint32_t& fold0,
@@ -622,124 +721,172 @@ __device__ __forceinline__ void k32_step_1x8_t(
     uint64_t sched_gcur,
     uint32_t sl
 ) {
+    uint32_t a_cur = a_cur_base;
 #if defined(__CUDA_ARCH__)
-    asm volatile("" : "+r"(a_cur_base) :: "memory");
+    asm volatile("" : "+r"(a_cur) :: "memory");
 #endif
-    uint32_t bf4[2], bf5[2];
-    uint32_t p0, p1, p2, p3;
-    uint32_t q0, q1, q2, q3;
+    uint32_t bf2[2], bf3[2], bf4[2], bf5[2];
+    uint32_t tf0 = 0u, tf1 = 0u;
+    uint32_t jp_addr = 0u, old_jp = 0u;
 
     // ── slot = 0: FIRE `IMMA[0..1][0]` IMMEDIATELY on cycle 0 after BAR.SYNC! ──
-    mma_m16n8k32_s8_inplace(acc[0][0][0], acc[0][0][1], acc[0][0][2], acc[0][0][3], my_a[0], my_a[1], my_a[2], my_a[3], bf[0][0], bf[0][1]);
-    uint2 nxt_s = ldg_u32x2_pinned_off<0u>(sched_gcur);
+    mma_m16n8k32_s8_inplace(acc[0][0][0], acc[0][0][1], acc[0][0][2], acc[0][0][3], my_a[0], my_a[1], my_a[2], my_a[3], bf01[0][0], bf01[0][1]);
+    uint2 nxt_s = ldg_u32x2_pinned_off<SCHED_OFF>(sched_gcur);
+    uint4 af_cur = lds_u32x4_imm<CUR_OFF>(a_cur ^ 0x200u);
+    mma_m16n8k32_s8_inplace(acc[1][0][0], acc[1][0][1], acc[1][0][2], acc[1][0][3], my_a[0], my_a[1], my_a[2], my_a[3], bf01[1][0], bf01[1][1]);
+    // `p, q` from previous step's `slot 7` `LDSM<16>` have had `2 IMMAs + bar.sync + 2 IMMAs` -> 100% ready!
+    finish_diff_half(bf2[0], bf3[0], p0, p1, q0, q1);
+    finish_diff_half(bf2[1], bf3[1], p2, p3, q2, q3);
+    // Issue `LDSM<32>(cur_B)` into `p, q` (addr_pb, addr_qb die here; hidden behind 6 full IMMAs!).
     ldsm_16x32_imm<32u>(p0, p1, p2, p3, addr_pb);
     ldsm_16x32_imm<32u>(q0, q1, q2, q3, addr_qb);
-    mma_m16n8k32_s8_inplace(acc[1][0][0], acc[1][0][1], acc[1][0][2], acc[1][0][3], my_a[0], my_a[1], my_a[2], my_a[3], bf[1][0], bf[1][1]);
-    uint4 af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur_base ^ 0x200u);
-    mma_m16n8k32_s8_inplace(acc[2][0][0], acc[2][0][1], acc[2][0][2], acc[2][0][3], my_a[0], my_a[1], my_a[2], my_a[3], bf[2][0], bf[2][1]);
-    mma_m16n8k32_s8_inplace(acc[3][0][0], acc[3][0][1], acc[3][0][2], acc[3][0][3], my_a[0], my_a[1], my_a[2], my_a[3], bf[3][0], bf[3][1]);
-    finish_diff_16x32(bf4[0], bf5[0], bf4[1], bf5[1], p0, p1, p2, p3, q0, q1, q2, q3);
+    mma_m16n8k32_s8_inplace(acc[2][0][0], acc[2][0][1], acc[2][0][2], acc[2][0][3], my_a[0], my_a[1], my_a[2], my_a[3], bf2[0], bf2[1]);
+    mma_m16n8k32_s8_inplace(acc[3][0][0], acc[3][0][1], acc[3][0][2], acc[3][0][3], my_a[0], my_a[1], my_a[2], my_a[3], bf3[0], bf3[1]);
+
+    // ── slot = 1: pure GEMM (0 LOP3!) hiding `LDSM<32>` behind 6 full IMMAs (`192+` cycles!) ──
+    mma_m16n8k32_s8_inplace(acc[0][1][0], acc[0][1][1], acc[0][1][2], acc[0][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[0][0], bf01[0][1]);
+    mma_m16n8k32_s8_inplace(acc[1][1][0], acc[1][1][1], acc[1][1][2], acc[1][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[1][0], bf01[1][1]);
+    mma_m16n8k32_s8_inplace(acc[2][1][0], acc[2][1][1], acc[2][1][2], acc[2][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf2[0], bf2[1]);
+    mma_m16n8k32_s8_inplace(acc[3][1][0], acc[3][1][1], acc[3][1][2], acc[3][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf3[0], bf3[1]);
+    finish_diff_half(bf4[0], bf5[0], p0, p1, q0, q1);
+    finish_diff_half(bf4[1], bf5[1], p2, p3, q2, q3);
     mma_m16n8k32_s8_inplace(acc[4][0][0], acc[4][0][1], acc[4][0][2], acc[4][0][3], my_a[0], my_a[1], my_a[2], my_a[3], bf4[0], bf4[1]);
     mma_m16n8k32_s8_inplace(acc[5][0][0], acc[5][0][1], acc[5][0][2], acc[5][0][3], my_a[0], my_a[1], my_a[2], my_a[3], bf5[0], bf5[1]);
+    // `my_a` is NOW DEAD -> load `af_nxt` (slot 2) into freed regs, hidden behind `mma[4..5][1]`!
+    uint4 af_nxt = lds_u32x4_pinned_imm<CUR_OFF>(a_cur ^ 0x400u);
+    mma_m16n8k32_s8_inplace(acc[4][1][0], acc[4][1][1], acc[4][1][2], acc[4][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
+    mma_m16n8k32_s8_inplace(acc[5][1][0], acc[5][1][1], acc[5][1][2], acc[5][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
 
-    // ── slot = 1: `LDS(slot 2)` + fold<0/4> + `LDSM(nxt_A)` ──
-    uint4 af_cur = af_nxt;
-    af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur_base ^ 0x400u);
-    mma_m16n8k32_s8_inplace(acc[0][1][0], acc[0][1][1], acc[0][1][2], acc[0][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[0][0], bf[0][1]);
-    mma_m16n8k32_s8_inplace(acc[1][1][0], acc[1][1][1], acc[1][1][2], acc[1][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[1][0], bf[1][1]);
-    if constexpr (FOLD_MODE == 2u) { fold0 = fold_24_lop3_init<0u>(acc); }
-    else if constexpr (FOLD_MODE == 1u) { fold0 = fold_24_lop3_acc<4u>(acc, fold0); }
-    mma_m16n8k32_s8_inplace(acc[2][1][0], acc[2][1][1], acc[2][1][2], acc[2][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[2][0], bf[2][1]);
-    mma_m16n8k32_s8_inplace(acc[3][1][0], acc[3][1][1], acc[3][1][2], acc[3][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[3][0], bf[3][1]);
+    // ── slot = 2: `nxt_s` had `12` full IMMAs (`384+` cyc -> L2-proof!) -> issue `LDSM(nxt_A)` + fold<0/4> ──
+    af_cur = af_nxt;
+    af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur ^ 0x600u);
+    mma_m16n8k32_s8_inplace(acc[0][2][0], acc[0][2][1], acc[0][2][2], acc[0][2][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[0][0], bf01[0][1]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<0u, true, 0u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<4u, false, 0u>(acc, tf0, tf1, fold0); }
+    mma_m16n8k32_s8_inplace(acc[1][2][0], acc[1][2][1], acc[1][2][2], acc[1][2][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[1][0], bf01[1][1]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<0u, true, 1u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<4u, false, 1u>(acc, tf0, tf1, fold0); }
     {
         uint32_t nxt_pa = ua_w_base + (nxt_s.x & 0xFFFFu);
         uint32_t nxt_qa = ua_w_base + (nxt_s.x >> 16);
         ldsm_16x32_imm<0u>(p0, p1, p2, p3, nxt_pa);
         ldsm_16x32_imm<0u>(q0, q1, q2, q3, nxt_qa);
     }
-    mma_m16n8k32_s8_inplace(acc[4][1][0], acc[4][1][1], acc[4][1][2], acc[4][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
-    mma_m16n8k32_s8_inplace(acc[5][1][0], acc[5][1][1], acc[5][1][2], acc[5][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
-
-    // ── slot = 2: pure IMMAs hiding `LDSM(nxt_A)` + fold<1/5> ──
-    af_cur = af_nxt;
-    af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur_base ^ 0x600u);
-    mma_m16n8k32_s8_inplace(acc[0][2][0], acc[0][2][1], acc[0][2][2], acc[0][2][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[0][0], bf[0][1]);
-    mma_m16n8k32_s8_inplace(acc[1][2][0], acc[1][2][1], acc[1][2][2], acc[1][2][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[1][0], bf[1][1]);
-    if constexpr (FOLD_MODE == 2u) { fold1 = fold_24_lop3_init<1u>(acc); }
-    else if constexpr (FOLD_MODE == 1u) { fold1 = fold_24_lop3_acc<5u>(acc, fold1); }
-    mma_m16n8k32_s8_inplace(acc[2][2][0], acc[2][2][1], acc[2][2][2], acc[2][2][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[2][0], bf[2][1]);
-    mma_m16n8k32_s8_inplace(acc[3][2][0], acc[3][2][1], acc[3][2][2], acc[3][2][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[3][0], bf[3][1]);
+    mma_m16n8k32_s8_inplace(acc[2][2][0], acc[2][2][1], acc[2][2][2], acc[2][2][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf2[0], bf2[1]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<0u, true, 2u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<4u, false, 2u>(acc, tf0, tf1, fold0); }
+    mma_m16n8k32_s8_inplace(acc[3][2][0], acc[3][2][1], acc[3][2][2], acc[3][2][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf3[0], bf3[1]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<0u, true, 3u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<4u, false, 3u>(acc, tf0, tf1, fold0); }
     mma_m16n8k32_s8_inplace(acc[4][2][0], acc[4][2][1], acc[4][2][2], acc[4][2][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<0u, true, 4u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<4u, false, 4u>(acc, tf0, tf1, fold0); }
     mma_m16n8k32_s8_inplace(acc[5][2][0], acc[5][2][1], acc[5][2][2], acc[5][2][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<0u, true, 5u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<4u, false, 5u>(acc, tf0, tf1, fold0); }
 
-    // ── slot = 3: finish(my_a) + STS(nxt_A) ONLY (zero LOP3 collision!) ──
+    // ── slot = 3: `LDSM(nxt_A)` hidden behind 7 full IMMAs -> `finish_diff(my_a)` + `STS(nxt_A)` + fold<1/5> ──
     af_cur = af_nxt;
-    af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur_base ^ 0x800u);
-    mma_m16n8k32_s8_inplace(acc[0][3][0], acc[0][3][1], acc[0][3][2], acc[0][3][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[0][0], bf[0][1]);
-    finish_diff_16x32(my_a[0], my_a[1], my_a[2], my_a[3], p0, p1, p2, p3, q0, q1, q2, q3);
-    mma_m16n8k32_s8_inplace(acc[1][3][0], acc[1][3][1], acc[1][3][2], acc[1][3][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[1][0], bf[1][1]);
-    sts_u32x4_imm<NXT_OFF>(a_nxt_base, my_a[0], my_a[1], my_a[2], my_a[3]);
-    mma_m16n8k32_s8_inplace(acc[2][3][0], acc[2][3][1], acc[2][3][2], acc[2][3][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[2][0], bf[2][1]);
-    mma_m16n8k32_s8_inplace(acc[3][3][0], acc[3][3][1], acc[3][3][2], acc[3][3][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[3][0], bf[3][1]);
+    af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur ^ 0x800u);
+    mma_m16n8k32_s8_inplace(acc[0][3][0], acc[0][3][1], acc[0][3][2], acc[0][3][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[0][0], bf01[0][1]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<1u, true, 0u>(acc, tf0, tf1, fold1); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<5u, false, 0u>(acc, tf0, tf1, fold1); }
+    mma_m16n8k32_s8_inplace(acc[1][3][0], acc[1][3][1], acc[1][3][2], acc[1][3][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[1][0], bf01[1][1]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<1u, true, 1u>(acc, tf0, tf1, fold1); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<5u, false, 1u>(acc, tf0, tf1, fold1); }
+    mma_m16n8k32_s8_inplace(acc[2][3][0], acc[2][3][1], acc[2][3][2], acc[2][3][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf2[0], bf2[1]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<1u, true, 2u>(acc, tf0, tf1, fold1); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<5u, false, 2u>(acc, tf0, tf1, fold1); }
+    finish_diff_half(my_a[0], my_a[1], p0, p1, q0, q1);
+    mma_m16n8k32_s8_inplace(acc[3][3][0], acc[3][3][1], acc[3][3][2], acc[3][3][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf3[0], bf3[1]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<1u, true, 3u>(acc, tf0, tf1, fold1); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<5u, false, 3u>(acc, tf0, tf1, fold1); }
+    finish_diff_half(my_a[2], my_a[3], p2, p3, q2, q3);
     mma_m16n8k32_s8_inplace(acc[4][3][0], acc[4][3][1], acc[4][3][2], acc[4][3][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
+    sts_u32x4_imm<NXT_OFF>(a_nxt_base, my_a[0], my_a[1], my_a[2], my_a[3]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<1u, true, 4u>(acc, tf0, tf1, fold1); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<5u, false, 4u>(acc, tf0, tf1, fold1); }
     mma_m16n8k32_s8_inplace(acc[5][3][0], acc[5][3][1], acc[5][3][2], acc[5][3][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<1u, true, 5u>(acc, tf0, tf1, fold1); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<5u, false, 5u>(acc, tf0, tf1, fold1); }
 
-    // ── slot = 4: fold<2/6> ONLY (zero LDSM/STS!) ──
+    // ── slot = 4: interleaved fold<2/6> + Stage 0 `old_jp` prefetch (`p, q` are dead -> 0 peak reg cost!) ──
     af_cur = af_nxt;
-    af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur_base ^ 0xA00u);
-    mma_m16n8k32_s8_inplace(acc[0][4][0], acc[0][4][1], acc[0][4][2], acc[0][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[0][0], bf[0][1]);
-    mma_m16n8k32_s8_inplace(acc[1][4][0], acc[1][4][1], acc[1][4][2], acc[1][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[1][0], bf[1][1]);
-    if constexpr (FOLD_MODE == 2u) { fold0 = fold_24_lop3_acc<2u>(acc, fold0); }
-    else if constexpr (FOLD_MODE == 1u) { fold0 = fold_24_lop3_acc<6u>(acc, fold0); }
-    mma_m16n8k32_s8_inplace(acc[2][4][0], acc[2][4][1], acc[2][4][2], acc[2][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[2][0], bf[2][1]);
-    mma_m16n8k32_s8_inplace(acc[3][4][0], acc[3][4][1], acc[3][4][2], acc[3][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[3][0], bf[3][1]);
-    mma_m16n8k32_s8_inplace(acc[4][4][0], acc[4][4][1], acc[4][4][2], acc[4][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
-    mma_m16n8k32_s8_inplace(acc[5][4][0], acc[5][4][1], acc[5][4][2], acc[5][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
-
-    // ── slot = 5: fold<3/7> + Stage 0 `jp[(sl-1)&15]` RMW (BEFORE slot 6 LDSM(nxt_B) -> fold0/1 DIE HERE!) ──
-    af_cur = af_nxt;
-    af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur_base ^ 0xC00u);
-    mma_m16n8k32_s8_inplace(acc[0][5][0], acc[0][5][1], acc[0][5][2], acc[0][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[0][0], bf[0][1]);
-    if constexpr (FOLD_MODE == 2u) { fold1 = fold_24_lop3_acc<3u>(acc, fold1); }
-    else if constexpr (FOLD_MODE == 1u) { fold1 = fold_24_lop3_acc<7u>(acc, fold1); }
-    mma_m16n8k32_s8_inplace(acc[1][5][0], acc[1][5][1], acc[1][5][2], acc[1][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[1][0], bf[1][1]);
-    mma_m16n8k32_s8_inplace(acc[2][5][0], acc[2][5][1], acc[2][5][2], acc[2][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[2][0], bf[2][1]);
+    af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur ^ 0xA00u);
+    mma_m16n8k32_s8_inplace(acc[0][4][0], acc[0][4][1], acc[0][4][2], acc[0][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[0][0], bf01[0][1]);
     if constexpr (FOLD_MODE == 1u) {
-        uint32_t xored   = fold0 ^ fold1;
-        uint32_t jp_addr = jp_tid_base + (((sl - 1u) & 15u) << 10);
-        uint32_t old_jp  = lds_u32_imm<0u>(jp_addr);
-        sts_u32_imm<0u>(jp_addr, rotl32(old_jp, 13u) ^ xored);
+        jp_addr = jp_tid_base + (((sl - 1u) & 15u) << 10);
+        old_jp  = lds_u32_imm<0u>(jp_addr);
     }
-    mma_m16n8k32_s8_inplace(acc[3][5][0], acc[3][5][1], acc[3][5][2], acc[3][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[3][0], bf[3][1]);
-    mma_m16n8k32_s8_inplace(acc[4][5][0], acc[4][5][1], acc[4][5][2], acc[4][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
-    mma_m16n8k32_s8_inplace(acc[5][5][0], acc[5][5][1], acc[5][5][2], acc[5][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<2u, false, 0u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<6u, false, 0u>(acc, tf0, tf1, fold0); }
+    mma_m16n8k32_s8_inplace(acc[1][4][0], acc[1][4][1], acc[1][4][2], acc[1][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[1][0], bf01[1][1]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<2u, false, 1u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<6u, false, 1u>(acc, tf0, tf1, fold0); }
+    mma_m16n8k32_s8_inplace(acc[2][4][0], acc[2][4][1], acc[2][4][2], acc[2][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf2[0], bf2[1]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<2u, false, 2u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<6u, false, 2u>(acc, tf0, tf1, fold0); }
+    mma_m16n8k32_s8_inplace(acc[3][4][0], acc[3][4][1], acc[3][4][2], acc[3][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf3[0], bf3[1]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<2u, false, 3u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<6u, false, 3u>(acc, tf0, tf1, fold0); }
+    mma_m16n8k32_s8_inplace(acc[4][4][0], acc[4][4][1], acc[4][4][2], acc[4][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<2u, false, 4u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<6u, false, 4u>(acc, tf0, tf1, fold0); }
+    mma_m16n8k32_s8_inplace(acc[5][4][0], acc[5][4][1], acc[5][4][2], acc[5][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<2u, false, 5u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<6u, false, 5u>(acc, tf0, tf1, fold0); }
 
-    // ── slot = 6: `LDSM(nxt_B, 0)` hidden behind 6 IMMAs (`48` cycles) — fold0/1 ALREADY DEAD! ──
+    // ── slot = 5: interleaved fold<3/7> + Stage 0 zero-stall `jp` STS (old_jp had 12 full IMMAs!) ──
     af_cur = af_nxt;
-    af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur_base ^ 0xE00u);
-    mma_m16n8k32_s8_inplace(acc[0][6][0], acc[0][6][1], acc[0][6][2], acc[0][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[0][0], bf[0][1]);
+    af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur ^ 0xC00u);
+    mma_m16n8k32_s8_inplace(acc[0][5][0], acc[0][5][1], acc[0][5][2], acc[0][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[0][0], bf01[0][1]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<3u, false, 0u>(acc, tf0, tf1, fold1); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<7u, false, 0u>(acc, tf0, tf1, fold1); }
+    mma_m16n8k32_s8_inplace(acc[1][5][0], acc[1][5][1], acc[1][5][2], acc[1][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[1][0], bf01[1][1]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<3u, false, 1u>(acc, tf0, tf1, fold1); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<7u, false, 1u>(acc, tf0, tf1, fold1); }
+    mma_m16n8k32_s8_inplace(acc[2][5][0], acc[2][5][1], acc[2][5][2], acc[2][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf2[0], bf2[1]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<3u, false, 2u>(acc, tf0, tf1, fold1); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<7u, false, 2u>(acc, tf0, tf1, fold1); }
+    mma_m16n8k32_s8_inplace(acc[3][5][0], acc[3][5][1], acc[3][5][2], acc[3][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf3[0], bf3[1]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<3u, false, 3u>(acc, tf0, tf1, fold1); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<7u, false, 3u>(acc, tf0, tf1, fold1); }
+    mma_m16n8k32_s8_inplace(acc[4][5][0], acc[4][5][1], acc[4][5][2], acc[4][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<3u, false, 4u>(acc, tf0, tf1, fold1); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<7u, false, 4u>(acc, tf0, tf1, fold1); }
+    mma_m16n8k32_s8_inplace(acc[5][5][0], acc[5][5][1], acc[5][5][2], acc[5][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<3u, false, 5u>(acc, tf0, tf1, fold1); }
+    else if constexpr (FOLD_MODE == 1u) {
+        fold_24_lop3_step<7u, false, 5u>(acc, tf0, tf1, fold1);
+        sts_u32_imm<0u>(jp_addr, lop3_xor3(rotl32(old_jp, 13u), fold0, fold1));
+    }
+
+    // ── slot = 6: finish all 6 IMMAs so `af_6` DIES BEFORE `LDSM(nxt_B, 0)` (-4 peak GPRs!) ──
+    af_cur = af_nxt;
+    af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur ^ 0xE00u);
+    mma_m16n8k32_s8_inplace(acc[0][6][0], acc[0][6][1], acc[0][6][2], acc[0][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[0][0], bf01[0][1]);
+    mma_m16n8k32_s8_inplace(acc[1][6][0], acc[1][6][1], acc[1][6][2], acc[1][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[1][0], bf01[1][1]);
+    mma_m16n8k32_s8_inplace(acc[2][6][0], acc[2][6][1], acc[2][6][2], acc[2][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf2[0], bf2[1]);
+    mma_m16n8k32_s8_inplace(acc[3][6][0], acc[3][6][1], acc[3][6][2], acc[3][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf3[0], bf3[1]);
+    mma_m16n8k32_s8_inplace(acc[4][6][0], acc[4][6][1], acc[4][6][2], acc[4][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
+    mma_m16n8k32_s8_inplace(acc[5][6][0], acc[5][6][1], acc[5][6][2], acc[5][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
+
+    // ── slot = 7: `af_6` dead -> `LDSM(nxt_B, 0)` hidden behind 4 IMMAs (`bf4,5,0,1`), then `LDSM(16)` IN-FLIGHT across `mma[2..3][7]` + `bar.sync 0`! ──
     addr_pb = ub_w_base + (nxt_s.y & 0xFFFFu);
     addr_qb = ub_w_base + (nxt_s.y >> 16);
     ldsm_16x32_imm<0u>(p0, p1, p2, p3, addr_pb);
     ldsm_16x32_imm<0u>(q0, q1, q2, q3, addr_qb);
-    mma_m16n8k32_s8_inplace(acc[1][6][0], acc[1][6][1], acc[1][6][2], acc[1][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[1][0], bf[1][1]);
-    mma_m16n8k32_s8_inplace(acc[2][6][0], acc[2][6][1], acc[2][6][2], acc[2][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[2][0], bf[2][1]);
-    mma_m16n8k32_s8_inplace(acc[3][6][0], acc[3][6][1], acc[3][6][2], acc[3][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[3][0], bf[3][1]);
-    mma_m16n8k32_s8_inplace(acc[4][6][0], acc[4][6][1], acc[4][6][2], acc[4][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
-    mma_m16n8k32_s8_inplace(acc[5][6][0], acc[5][6][1], acc[5][6][2], acc[5][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
-
-    // ── slot = 7: finish(bf[0..1]) + LDSM(16) + finish(bf[2..3]) hidden BEFORE mma[5][7]! ──
     af_cur = af_nxt;
-    mma_m16n8k32_s8_inplace(acc[0][7][0], acc[0][7][1], acc[0][7][2], acc[0][7][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[0][0], bf[0][1]);
-    mma_m16n8k32_s8_inplace(acc[1][7][0], acc[1][7][1], acc[1][7][2], acc[1][7][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[1][0], bf[1][1]);
-    finish_diff_16x32(bf[0][0], bf[1][0], bf[0][1], bf[1][1], p0, p1, p2, p3, q0, q1, q2, q3);
+    mma_m16n8k32_s8_inplace(acc[4][7][0], acc[4][7][1], acc[4][7][2], acc[4][7][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
+    mma_m16n8k32_s8_inplace(acc[5][7][0], acc[5][7][1], acc[5][7][2], acc[5][7][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
+    mma_m16n8k32_s8_inplace(acc[0][7][0], acc[0][7][1], acc[0][7][2], acc[0][7][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[0][0], bf01[0][1]);
+    mma_m16n8k32_s8_inplace(acc[1][7][0], acc[1][7][1], acc[1][7][2], acc[1][7][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[1][0], bf01[1][1]);
+    finish_diff_half(bf01[0][0], bf01[1][0], p0, p1, q0, q1);
+    finish_diff_half(bf01[0][1], bf01[1][1], p2, p3, q2, q3);
     ldsm_16x32_imm<16u>(p0, p1, p2, p3, addr_pb);
     ldsm_16x32_imm<16u>(q0, q1, q2, q3, addr_qb);
-    mma_m16n8k32_s8_inplace(acc[2][7][0], acc[2][7][1], acc[2][7][2], acc[2][7][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[2][0], bf[2][1]);
-    mma_m16n8k32_s8_inplace(acc[3][7][0], acc[3][7][1], acc[3][7][2], acc[3][7][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf[3][0], bf[3][1]);
-    mma_m16n8k32_s8_inplace(acc[4][7][0], acc[4][7][1], acc[4][7][2], acc[4][7][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
-    finish_diff_16x32(bf[2][0], bf[3][0], bf[2][1], bf[3][1], p0, p1, p2, p3, q0, q1, q2, q3);
-    mma_m16n8k32_s8_inplace(acc[5][7][0], acc[5][7][1], acc[5][7][2], acc[5][7][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
+    mma_m16n8k32_s8_inplace(acc[2][7][0], acc[2][7][1], acc[2][7][2], acc[2][7][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf2[0], bf2[1]);
+    mma_m16n8k32_s8_inplace(acc[3][7][0], acc[3][7][1], acc[3][7][2], acc[3][7][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf3[0], bf3[1]);
 }
 
 // Kernel 7: `prl_compact_gemm_jackpot`
@@ -779,38 +926,49 @@ void prl_compact_gemm_jackpot(
         return;
     }
 
-    const uint32_t tid      = threadIdx.x;
-    const uint32_t warp_id  = tid >> 5;   // 0..7
-    const uint32_t lane     = tid & 31u;  // 0..31
-
     // Align logical SMEM base up to a 4 KiB (`0x1000`) boundary so bits `9..11` of `a_my_base`
     // strictly equal `warp_id` on every GPU architecture (on Blackwell `sm_120`, the driver
     // reserves `0x0400` B before `dyn_smem`, so raw `cvta.to.shared(dyn_smem)` is only 1 KiB-aligned).
     // Worst-case upward shift is `4080 B <= SMEM_ALIGN_PAD_BYTES (4096 B)`.
-    const uint32_t smem_base = (smem_ptr_to_u32(dyn_smem) + 0xFFFu) & ~0xFFFu;
-    if (tid < 8u) {
-        sts_u32_imm<SMEM_META_OFF + 32u>(smem_base + (tid << 2), bound_le_words[tid]);
+    uint32_t init_tid = read_tid_pinned();
+    const uint32_t init_smem = (smem_ptr_to_u32(dyn_smem) + 0xFFFu) & ~0xFFFu;
+    if (init_tid < 8u) {
+        sts_u32_imm<SMEM_META_OFF + 32u>(init_smem + (init_tid << 2), bound_le_words[init_tid]);
     }
+    if (init_tid == 0u) {
+        // Track previously loaded `n_blk` at `+80` so consecutive tiles sharing `n_blk` skip 48 KiB U_B reload.
+        sts_u32_imm<SMEM_META_OFF + 80u>(init_smem, 0xFFFFFFFFu);
+    }
+    __syncthreads();
+
+    // Precompute ONLY the 4 inner-loop SMEM bases (zero live-through `tid`/`smem_base` across inner loop!).
+    const uint32_t init_warp   = init_tid >> 5;
+    const uint32_t init_lane   = init_tid & 31u;
+    const uint32_t a_my_base   = init_smem + SMEM_ASTAGE0_OFF + (init_warp << 9) + (init_lane << 4);
+    const uint32_t ua_w_base   = init_smem + SMEM_UA_OFF + init_warp * UA_WARP_STRIDE;
+    const uint32_t ub_w_base   = init_smem + SMEM_UB_OFF + init_warp * UB_WARP_STRIDE;
+    const uint32_t jp_tid_base = init_smem + SMEM_JP_OFF + (init_tid << 2);
 
     const uint32_t per_nonce_work = m_blk_count * n_blk_count;
     const uint32_t total_work     = batch_size * per_nonce_work;
     const uint32_t num_slices     = k >> 7;
     const uint32_t total_m_blks   = search_m >> 7;
 
-    // Precompute compact warp/lane SMEM bases ONCE (`dyn_smem` is 4 KiB-aligned ->
-    // `a_my_base ^ (slot << 9)` addresses all 7 peer warps in 1 XOR with 1 live base reg!).
-    const uint32_t a_my_base   = smem_base + SMEM_ASTAGE0_OFF + (warp_id << 9) + (lane << 4);
-    const uint32_t ua_w_base   = smem_base + SMEM_UA_OFF + warp_id * UA_WARP_STRIDE;
-    const uint32_t ub_w_base   = smem_base + SMEM_UB_OFF + warp_id * UB_WARP_STRIDE;
-    const uint32_t jp_tid_base = smem_base + SMEM_JP_OFF + (tid << 2);
-
     const uint64_t sched_joint_gaddr  = gmem_ptr_to_u64(pairs_a_raw);
     const uint64_t nonce_sched_stride = static_cast<uint64_t>(k + SCHED_JOINT_TAIL);
 
     for (uint32_t work_idx = blockIdx.x; work_idx < total_work; work_idx += gridDim.x) {
+        // Recover `cur_tid` and `cur_smem` locally from `a_my_base` so neither stays live across the inner loop!
+        uint32_t cur_tid  = read_tid_pinned();
+        uint32_t cur_base = a_my_base;
+#if defined(__CUDA_ARCH__)
+        asm volatile("" : "+r"(cur_base));
+#endif
+        uint32_t cur_smem = (cur_base & ~0xFFFu) - SMEM_ASTAGE0_OFF;
+
         if (cancel_epoch_ptr != nullptr) {
             uint32_t cancel_local = 0u;
-            if (tid == 0u) {
+            if (cur_tid == 0u) {
                 cancel_local = (ld_global_cv_u32(cancel_epoch_ptr) != expected_epoch) ? 1u : 0u;
             }
             if (syncthreads_or_u32(cancel_local) != 0u) {
@@ -824,28 +982,25 @@ void prl_compact_gemm_jackpot(
         uint32_t m_local   = rem - n_local * m_blk_count;
         uint32_t m_blk     = m_blk_start + m_local;
         uint32_t n_blk     = n_blk_start + n_local;
+        uint32_t prev_n_blk = lds_u32_imm<SMEM_META_OFF + 80u>(cur_smem);
 
         // Stash `(nonce_idx, m_blk, n_blk, work_idx)` in SMEM metadata (`+0x40..+0x4F`) so
         // epilogue indices stay 0-register-cost across the entire 4-stage inner GEMM loop!
-        if (tid < 8u) {
-            sts_u32_imm<SMEM_META_OFF>(smem_base + (tid << 2), a_noise_seeds_words[(nonce_idx << 3) + tid]);
+        if (cur_tid < 8u) {
+            sts_u32_imm<SMEM_META_OFF>(cur_smem + (cur_tid << 2), a_noise_seeds_words[(nonce_idx << 3) + cur_tid]);
         }
-        if (tid == 0u) {
-            sts_u32_imm<SMEM_META_OFF + 64u>(smem_base, nonce_idx);
-            sts_u32_imm<SMEM_META_OFF + 68u>(smem_base, m_blk);
-            sts_u32_imm<SMEM_META_OFF + 72u>(smem_base, n_blk);
-            sts_u32_imm<SMEM_META_OFF + 76u>(smem_base, work_idx);
+        if (cur_tid == 0u) {
+            sts_u32_imm<SMEM_META_OFF + 64u>(cur_smem, nonce_idx);
+            sts_u32_imm<SMEM_META_OFF + 68u>(cur_smem, m_blk);
+            sts_u32_imm<SMEM_META_OFF + 72u>(cur_smem, n_blk);
+            sts_u32_imm<SMEM_META_OFF + 76u>(cur_smem, work_idx);
+            sts_u32_imm<SMEM_META_OFF + 80u>(cur_smem, n_blk);
         }
 
-        // Async 1-to-1 linear load of `U_A` (`16 KiB` = 4 uint4/th) + `U_B` (`48 KiB` = 12 uint4/th).
-        // Pin `cp_tid` locally so LLVM never hoists `u_a + tid*16` / `u_b + tid*16` / `smem_base + tid*16`
-        // as 64-bit per-thread live registers across the 256-slice inner GEMM loop!
+        // Async 1-to-1 linear load of `U_A` (`16 KiB` = 4 uint4/th) + `U_B` (`48 KiB` = 12 uint4/th when `n_blk` changed).
         {
-            uint32_t cp_tid = threadIdx.x;
-#if defined(__CUDA_ARCH__)
-            asm volatile("" : "+r"(cp_tid));
-#endif
-            uint32_t cp_dst_base = smem_base + (cp_tid << 4);
+            uint32_t cp_tid = cur_tid;
+            uint32_t cp_dst_base = cur_smem + (cp_tid << 4);
             uint64_t mb_lin = static_cast<uint64_t>(nonce_idx) * static_cast<uint64_t>(total_m_blks)
                 + static_cast<uint64_t>(m_blk);
             const uint4* g_ua = reinterpret_cast<const uint4*>(u_a) + (mb_lin << 10) + cp_tid;
@@ -854,20 +1009,22 @@ void prl_compact_gemm_jackpot(
             cp_async_cg_16b_u32_imm<SMEM_UA_OFF + 0x2000u>(cp_dst_base, g_ua + 512u);
             cp_async_cg_16b_u32_imm<SMEM_UA_OFF + 0x3000u>(cp_dst_base, g_ua + 768u);
 
-            const uint4* g_ub = reinterpret_cast<const uint4*>(u_b)
-                + static_cast<uint64_t>(n_blk) * 3072ull + cp_tid;
-            cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0x0000u>(cp_dst_base, g_ub + 0u);
-            cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0x1000u>(cp_dst_base, g_ub + 256u);
-            cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0x2000u>(cp_dst_base, g_ub + 512u);
-            cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0x3000u>(cp_dst_base, g_ub + 768u);
-            cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0x4000u>(cp_dst_base, g_ub + 1024u);
-            cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0x5000u>(cp_dst_base, g_ub + 1280u);
-            cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0x6000u>(cp_dst_base, g_ub + 1536u);
-            cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0x7000u>(cp_dst_base, g_ub + 1792u);
-            cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0x8000u>(cp_dst_base, g_ub + 2048u);
-            cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0x9000u>(cp_dst_base, g_ub + 2304u);
-            cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0xA000u>(cp_dst_base, g_ub + 2560u);
-            cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0xB000u>(cp_dst_base, g_ub + 2816u);
+            if (n_blk != prev_n_blk) {
+                const uint4* g_ub = reinterpret_cast<const uint4*>(u_b)
+                    + static_cast<uint64_t>(n_blk) * 3072ull + cp_tid;
+                cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0x0000u>(cp_dst_base, g_ub + 0u);
+                cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0x1000u>(cp_dst_base, g_ub + 256u);
+                cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0x2000u>(cp_dst_base, g_ub + 512u);
+                cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0x3000u>(cp_dst_base, g_ub + 768u);
+                cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0x4000u>(cp_dst_base, g_ub + 1024u);
+                cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0x5000u>(cp_dst_base, g_ub + 1280u);
+                cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0x6000u>(cp_dst_base, g_ub + 1536u);
+                cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0x7000u>(cp_dst_base, g_ub + 1792u);
+                cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0x8000u>(cp_dst_base, g_ub + 2048u);
+                cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0x9000u>(cp_dst_base, g_ub + 2304u);
+                cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0xA000u>(cp_dst_base, g_ub + 2560u);
+                cp_async_cg_16b_u32_imm<SMEM_UB_OFF + 0xB000u>(cp_dst_base, g_ub + 2816u);
+            }
             cp_async_commit();
         }
 
@@ -904,16 +1061,18 @@ void prl_compact_gemm_jackpot(
         cp_async_wait_group<0>();
         __syncthreads();
 
+        uint32_t cur_lane = cur_tid & 31u;
         uint64_t sched_gcur = sched_joint_gaddr
-            + ((static_cast<uint64_t>(nonce_idx) * nonce_sched_stride + static_cast<uint64_t>(lane)) << 3);
+            + ((static_cast<uint64_t>(nonce_idx) * nonce_sched_stride + static_cast<uint64_t>(cur_lane)) << 3);
         uint32_t my_a[4];
-        uint32_t bf[4][2];
+        uint32_t bf01[2][2];
+        uint32_t p0, p1, p2, p3;
+        uint32_t q0, q1, q2, q3;
         uint32_t addr_pb, addr_qb;
         {
             uint2 s0 = ldg_u32x2_pinned_off<0u>(sched_gcur);
             uint32_t pa_addr = ua_w_base + (s0.x & 0xFFFFu);
             uint32_t qa_addr = ua_w_base + (s0.x >> 16);
-            uint32_t p0, p1, p2, p3, q0, q1, q2, q3;
             ldsm_16x32_imm<0u>(p0, p1, p2, p3, pa_addr);
             ldsm_16x32_imm<0u>(q0, q1, q2, q3, qa_addr);
             finish_diff_16x32(my_a[0], my_a[1], my_a[2], my_a[3], p0, p1, p2, p3, q0, q1, q2, q3);
@@ -923,10 +1082,10 @@ void prl_compact_gemm_jackpot(
             addr_qb = ub_w_base + (s0.y >> 16);
             ldsm_16x32_imm<0u>(p0, p1, p2, p3, addr_pb);
             ldsm_16x32_imm<0u>(q0, q1, q2, q3, addr_qb);
-            finish_diff_16x32(bf[0][0], bf[1][0], bf[0][1], bf[1][1], p0, p1, p2, p3, q0, q1, q2, q3);
+            finish_diff_16x32(bf01[0][0], bf01[1][0], bf01[0][1], bf01[1][1], p0, p1, p2, p3, q0, q1, q2, q3);
+            // Launch `LDSM<16>` IN-FLIGHT across the prologue barrier (matches steady-state loop invariant!).
             ldsm_16x32_imm<16u>(p0, p1, p2, p3, addr_pb);
             ldsm_16x32_imm<16u>(q0, q1, q2, q3, addr_qb);
-            finish_diff_16x32(bf[2][0], bf[3][0], bf[2][1], bf[3][1], p0, p1, p2, p3, q0, q1, q2, q3);
         }
         sched_gcur += 256ull;
         __syncthreads();
@@ -935,59 +1094,63 @@ void prl_compact_gemm_jackpot(
         uint32_t fold1 = 0u;
         #pragma unroll 1
         for (uint32_t sl = 0u; sl < num_slices; ++sl) {
-            // Stage 0: A_stage[0] -> [1], compile-time immediates (0 extra base reg!)
-            k32_step_1x8_t<0x0000u, 0x1000u, 1u>(
-                acc, my_a, bf, addr_pb, addr_qb, fold0, fold1,
+            // Stage 0: A_stage[0] -> [1], compile-time immediates + interleaved acc[4..7] fold + jp RMW
+            k32_step_1x8_t<0x0000u, 0x1000u, 0u, 1u>(
+                acc, my_a, bf01, p0, p1, p2, p3, q0, q1, q2, q3, addr_pb, addr_qb, fold0, fold1,
                 a_my_base, a_my_base, ua_w_base, ub_w_base, jp_tid_base, sched_gcur, sl
             );
-            sched_gcur += 256ull;
             __syncthreads();
 
-            // Stages 1 & 2: pure GEMM (`#pragma unroll 1` 2-iter loop -> 0 spills!)
+            // Stages 1 & 2: pure GEMM (`#pragma unroll 1` 2-iter loop keeps ptxas live ranges compact -> 0 spills!)
             uint32_t cur_a = a_my_base + 0x1000u;
             uint32_t nxt_a = a_my_base;
+            uint64_t g_mid = sched_gcur + 256ull;
             #pragma unroll 1
             for (uint32_t st = 0u; st < 2u; ++st) {
-                k32_step_1x8_t<0x0000u, 0x0000u, 0u>(
-                    acc, my_a, bf, addr_pb, addr_qb, fold0, fold1,
-                    cur_a, nxt_a, ua_w_base, ub_w_base, jp_tid_base, sched_gcur, sl
+                k32_step_1x8_t<0x0000u, 0x0000u, 0u, 0u>(
+                    acc, my_a, bf01, p0, p1, p2, p3, q0, q1, q2, q3, addr_pb, addr_qb, fold0, fold1,
+                    cur_a, nxt_a, ua_w_base, ub_w_base, jp_tid_base, g_mid, sl
                 );
                 uint32_t tmp_a = cur_a; cur_a = nxt_a; nxt_a = tmp_a;
-                sched_gcur += 256ull;
+                g_mid += 256ull;
                 __syncthreads();
             }
 
-            // Stage 3: A_stage[1] -> [0], compile-time immediates (0 extra base reg!)
-            k32_step_1x8_t<0x1000u, 0x0000u, 2u>(
-                acc, my_a, bf, addr_pb, addr_qb, fold0, fold1,
+            // Stage 3: A_stage[1] -> [0], compile-time immediates + interleaved acc[0..3] fold
+            k32_step_1x8_t<0x1000u, 0x0000u, 768u, 2u>(
+                acc, my_a, bf01, p0, p1, p2, p3, q0, q1, q2, q3, addr_pb, addr_qb, fold0, fold1,
                 a_my_base, a_my_base, ua_w_base, ub_w_base, jp_tid_base, sched_gcur, sl
             );
-            sched_gcur += 256ull;
+            sched_gcur += 1024ull;
             __syncthreads();
         }
 
         // Flush final slice's acc[4..7] fold + jp[(num_slices - 1) & 15]
         {
             uint32_t jp_ep = jp_tid_base;
+            uint32_t sl_ep = num_slices;
 #if defined(__CUDA_ARCH__)
-            asm volatile("" : "+r"(jp_ep));
+            asm volatile("" : "+r"(jp_ep), "+r"(sl_ep));
 #endif
             fold0 = fold_24_lop3_acc<4u>(acc, fold0);
             fold1 = fold_24_lop3_acc<5u>(acc, fold1);
             fold0 = fold_24_lop3_acc<6u>(acc, fold0);
             fold1 = fold_24_lop3_acc<7u>(acc, fold1);
-            uint32_t last_jp_addr = jp_ep + (((num_slices - 1u) & 15u) << 10);
+            uint32_t last_jp_addr = jp_ep + (((sl_ep - 1u) & 15u) << 10);
             uint32_t old_jp = lds_u32_imm<0u>(last_jp_addr);
-            sts_u32_imm<0u>(last_jp_addr, rotl32(old_jp, 13u) ^ (fold0 ^ fold1));
+            sts_u32_imm<0u>(last_jp_addr, lop3_xor3(rotl32(old_jp, 13u), fold0, fold1));
         }
-        // Reload epilogue coordinates from SMEM metadata (0 registers kept across inner loop!).
-        uint32_t ep_nonce_idx = lds_u32_imm<SMEM_META_OFF + 64u>(smem_base);
-        uint32_t ep_m_blk     = lds_u32_imm<SMEM_META_OFF + 68u>(smem_base);
-        uint32_t ep_n_blk     = lds_u32_imm<SMEM_META_OFF + 72u>(smem_base);
-        uint32_t ep_tid       = threadIdx.x;
+
+        // Recover epilogue SMEM base from `a_my_base` (0 live-through regs across inner loop!).
+        uint32_t ep_a_base = a_my_base;
 #if defined(__CUDA_ARCH__)
-        asm volatile("" : "+r"(ep_tid));
+        asm volatile("" : "+r"(ep_a_base));
 #endif
+        uint32_t ep_smem      = (ep_a_base & ~0xFFFu) - SMEM_ASTAGE0_OFF;
+        uint32_t ep_nonce_idx = lds_u32_imm<SMEM_META_OFF + 64u>(ep_smem);
+        uint32_t ep_m_blk     = lds_u32_imm<SMEM_META_OFF + 68u>(ep_smem);
+        uint32_t ep_n_blk     = lds_u32_imm<SMEM_META_OFF + 72u>(ep_smem);
+        uint32_t ep_tid       = read_tid_pinned();
         uint32_t ep_warp      = ep_tid >> 5;
         uint32_t ep_lane      = ep_tid & 31u;
         uint32_t ep_group     = ep_lane >> 2;
@@ -995,10 +1158,13 @@ void prl_compact_gemm_jackpot(
         uint32_t tile_row = ep_m_blk * CTA_M + ((ep_group >> 2) << 4) + ((ep_group & 3u) << 1);
         uint32_t tile_col = ep_n_blk * CTA_N + (ep_warp << 3) + (ep_tig << 1);
         if (tile_row + 105u < search_m && tile_col + 321u < n) {
-            uint32_t* s_seed_a =
-                reinterpret_cast<uint32_t*>(smem_u32_to_ptr(smem_base + SMEM_META_OFF));
-            uint32_t* s_bound_le =
-                reinterpret_cast<uint32_t*>(smem_u32_to_ptr(smem_base + SMEM_META_OFF + 32u));
+            uint32_t seed_a[8];
+            uint32_t bound_le[8];
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                seed_a[i]   = lds_u32_imm<SMEM_META_OFF>(ep_smem + (i << 2));
+                bound_le[i] = lds_u32_imm<SMEM_META_OFF + 32u>(ep_smem + (i << 2));
+            }
             uint32_t jp0  = lds_u32_imm< 0u << 10>(jp_tid_base);
             uint32_t jp1  = lds_u32_imm< 1u << 10>(jp_tid_base);
             uint32_t jp2  = lds_u32_imm< 2u << 10>(jp_tid_base);
@@ -1018,16 +1184,22 @@ void prl_compact_gemm_jackpot(
 
             uint32_t hash_words[8];
             blake3_keyed_64b_const_iv(
-                s_seed_a,
+                seed_a,
                 jp0, jp1, jp2, jp3, jp4, jp5, jp6, jp7,
                 jp8, jp9, jp10, jp11, jp12, jp13, jp14, jp15,
                 hash_words
             );
-            if (meets_bound_le(hash_words, s_bound_le)) {
-                uint32_t slot = atomicAdd(hit_count_ptr, 1u);
+            if (meets_bound_le(hash_words, bound_le)) {
+                const uint64_t* ep_nonces = nonces;
+                HitRecord* ep_ring = hit_ring;
+                uint32_t* ep_hcnt = hit_count_ptr;
+#if defined(__CUDA_ARCH__)
+                asm volatile("" : "+l"(ep_nonces), "+l"(ep_ring), "+l"(ep_hcnt));
+#endif
+                uint32_t slot = atomicAdd(ep_hcnt, 1u);
                 if (slot < hit_ring_cap) {
-                    HitRecord& rec = hit_ring[slot];
-                    rec.nonce    = nonces[ep_nonce_idx];
+                    HitRecord& rec = ep_ring[slot];
+                    rec.nonce    = ep_nonces[ep_nonce_idx];
                     rec.tile_row = tile_row;
                     rec.tile_col = tile_col;
                     #pragma unroll
@@ -1047,7 +1219,7 @@ void prl_compact_gemm_jackpot(
                 }
             }
         }
-        work_idx = lds_u32_imm<SMEM_META_OFF + 76u>(smem_base);
+        work_idx = lds_u32_imm<SMEM_META_OFF + 76u>(ep_smem);
         __syncthreads();
     }
 }
