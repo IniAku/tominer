@@ -81,6 +81,12 @@ impl OcController {
         self.no_reset_on_exit
     }
 
+    /// Sends a keepalive heartbeat to the underlying [`OcBackend`] (e.g. `tominer-oc-helper`)
+    /// so dead-man rollback leases remain active during quiet mining or tuning intervals.
+    pub fn heartbeat(&self) -> Result<(), OcError> {
+        self.backend.heartbeat()
+    }
+
     /// Validates `spec`, verifies PCI/UUID identity pinning, captures baseline if absent,
     /// and applies OC through the configured [`OcBackend`].
     ///
@@ -111,24 +117,34 @@ impl OcController {
 
         match self.backend.apply_oc(expected_pin, &baseline, spec) {
             Ok(res) => {
-                if matches!(res.status, OcApplyStatus::SkippedUnprivileged) {
-                    tracing::warn!(
-                        "OC write skipped for {} (insufficient privileges — run with tominer-oc-helper or elevated permissions)",
-                        expected_pin.pci_bus_id
-                    );
-                } else {
-                    if let Some(stored) = self.baselines.get_mut(&expected_pin.pci_bus_id) {
-                        if let Some(ref mut nvml_base) = stored.nvml {
-                            nvml_base.mark_applied_domains(
-                                spec.lcore_mhz.is_some_and(|v| v != 0),
-                                spec.lmem_mhz.is_some_and(|v| v != 0),
-                                spec.core_offset_mhz.is_some_and(|v| v != 0),
-                                spec.mem_offset_mhz.is_some_and(|v| v != 0),
-                                spec.fan_pct.is_some(),
-                            );
-                        }
+                match res.status {
+                    OcApplyStatus::SkippedUnprivileged => {
+                        tracing::warn!(
+                            "OC write skipped for {} (insufficient privileges — run with tominer-oc-helper or elevated permissions)",
+                            expected_pin.pci_bus_id
+                        );
                     }
-                    self.persist_baselines();
+                    OcApplyStatus::SkippedUnsupported => {
+                        tracing::warn!(
+                            "OC write skipped for {} (unsupported on this platform/driver)",
+                            expected_pin.pci_bus_id
+                        );
+                    }
+                    OcApplyStatus::NoOp => {}
+                    OcApplyStatus::Applied => {
+                        if let Some(stored) = self.baselines.get_mut(&expected_pin.pci_bus_id) {
+                            if let Some(ref mut nvml_base) = stored.nvml {
+                                nvml_base.mark_applied_domains(
+                                    spec.lcore_mhz.is_some_and(|v| v != 0),
+                                    spec.lmem_mhz.is_some_and(|v| v != 0),
+                                    spec.core_offset_mhz.is_some_and(|v| v != 0),
+                                    spec.mem_offset_mhz.is_some_and(|v| v != 0),
+                                    spec.fan_pct.is_some(),
+                                );
+                            }
+                        }
+                        self.persist_baselines();
+                    }
                 }
                 Ok(res)
             }
@@ -213,15 +229,28 @@ impl OcController {
         drifted
     }
 
-    /// Rolls back a single GPU by PCI bus ID.
+    /// Rolls back a single GPU by PCI bus ID without touching sibling GPUs.
     pub fn rollback_device(&mut self, pci: &PciBusId) -> Result<(), OcError> {
         if let Some(baseline) = self.baselines.remove(pci) {
             let res = self.backend.rollback_device(&baseline);
-            self.persist_baselines();
+            if self.baselines.is_empty() {
+                self.rolled_back = true;
+                self.remove_baseline_file();
+            } else {
+                self.persist_baselines();
+            }
             res
         } else {
             Ok(())
         }
+    }
+
+    /// Rolls back a single GPU identified by PCI bus ID string (`"dddd:bb:dd.f"` or `"bb:dd.f"`)
+    /// without touching sibling GPUs.
+    pub fn rollback_device_by_str(&mut self, pci_bus_id: &str) -> Result<(), OcError> {
+        let pci = PciBusId::parse(pci_bus_id)
+            .map_err(|e| OcError::Validation(format!("invalid PCI bus ID '{pci_bus_id}': {e}")))?;
+        self.rollback_device(&pci)
     }
 
     /// Exits OC management respecting `--no-reset-on-exit`:
@@ -301,15 +330,13 @@ impl OcController {
                 actual_uuid: actual.uuid,
             });
         }
-        if let (Some(exp_uuid), Some(act_uuid)) = (&expected.uuid, &actual.uuid) {
-            if exp_uuid != act_uuid {
-                return Err(OcError::IdentityMismatch {
-                    expected_pci: expected.pci_bus_id.to_string(),
-                    actual_pci: actual.pci_bus_id.to_string(),
-                    expected_uuid: Some(exp_uuid.clone()),
-                    actual_uuid: Some(act_uuid.clone()),
-                });
-            }
+        if expected.uuid.is_some() && actual.uuid != expected.uuid {
+            return Err(OcError::IdentityMismatch {
+                expected_pci: expected.pci_bus_id.to_string(),
+                actual_pci: actual.pci_bus_id.to_string(),
+                expected_uuid: expected.uuid.clone(),
+                actual_uuid: actual.uuid,
+            });
         }
         Ok(())
     }
@@ -569,5 +596,95 @@ mod tests {
             assert!(nvml.fan_manual_applied);
             assert_eq!(nvml.power_limit_mw, Some(300_000));
         }
+    }
+
+    #[test]
+    fn verify_identity_fails_closed_when_actual_uuid_is_none() {
+        use crate::oc::MockOcBackend;
+
+        let pci = PciBusId::parse("0000:01:00.0").unwrap();
+        let backend = Arc::new(MockOcBackend::with_devices([DevicePin {
+            pci_bus_id: pci.clone(),
+            uuid: None,
+        }]));
+        let mut ctrl = OcController::new(backend.clone());
+
+        let expected = DevicePin {
+            pci_bus_id: pci.clone(),
+            uuid: Some("GPU-EXPECTED-UUID".into()),
+        };
+        let err = ctrl
+            .apply_pinned(
+                &expected,
+                &GpuOcSpec {
+                    lcore_mhz: Some(2100),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            OcError::IdentityMismatch {
+                expected_uuid: Some(ref exp),
+                actual_uuid: None,
+                ..
+            } if exp == "GPU-EXPECTED-UUID"
+        ));
+
+        let fan_err = ctrl.set_fan_duty_pinned(&expected, 60).unwrap_err();
+        assert!(matches!(fan_err, OcError::IdentityMismatch { .. }));
+        assert!(backend.applied.lock().unwrap().is_empty());
+        assert!(backend.fan_updates.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rollback_device_and_by_str_isolates_single_gpu_without_touching_sibling() {
+        use crate::oc::MockOcBackend;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pci0 = PciBusId::parse("0000:01:00.0").unwrap();
+        let pci1 = PciBusId::parse("0000:09:00.0").unwrap();
+        let pin0 = DevicePin {
+            pci_bus_id: pci0.clone(),
+            uuid: Some("GPU-0".into()),
+        };
+        let pin1 = DevicePin {
+            pci_bus_id: pci1.clone(),
+            uuid: Some("GPU-1".into()),
+        };
+        let backend = Arc::new(MockOcBackend::with_devices([pin0.clone(), pin1.clone()]));
+        let mut ctrl = OcController::with_state_dir(backend.clone(), dir.path());
+
+        let spec = GpuOcSpec {
+            lcore_mhz: Some(2100),
+            ..Default::default()
+        };
+        ctrl.apply_pinned(&pin0, &spec).unwrap();
+        ctrl.apply_pinned(&pin1, &spec).unwrap();
+        assert_eq!(ctrl.active_baseline_count(), 2);
+
+        // Heartbeat on default backend succeeds cleanly.
+        ctrl.heartbeat().unwrap();
+
+        // Roll back only GPU 0 via string PCI; GPU 1 must remain active and persisted.
+        ctrl.rollback_device_by_str("01:00.0").unwrap();
+        assert_eq!(*backend.rolled_back.lock().unwrap(), vec![pci0.clone()]);
+        assert_eq!(ctrl.active_baseline_count(), 1);
+        assert!(ctrl.baseline(&pci0).is_none());
+        assert!(ctrl.baseline(&pci1).is_some());
+        assert!(dir.path().join(OC_BASELINE_FILENAME).exists());
+
+        // Invalid PCI string returns Validation error without touching GPU 1.
+        assert!(matches!(
+            ctrl.rollback_device_by_str("not-a-pci"),
+            Err(OcError::Validation(_))
+        ));
+        assert_eq!(ctrl.active_baseline_count(), 1);
+
+        // Rolling back the last GPU removes the baseline file cleanly.
+        ctrl.rollback_device(&pci1).unwrap();
+        assert_eq!(*backend.rolled_back.lock().unwrap(), vec![pci0, pci1]);
+        assert_eq!(ctrl.active_baseline_count(), 0);
+        assert!(!dir.path().join(OC_BASELINE_FILENAME).exists());
     }
 }

@@ -261,17 +261,17 @@ fn oc_error_response(err: OcError) -> OcHelperResponse {
 #[cfg(unix)]
 mod unix_impl {
     use std::ffi::CString;
-    use std::fs::{self, Permissions};
+    use std::fs::{self, DirBuilder};
     use std::io;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     use std::os::unix::net::{UnixListener, UnixStream};
-    use std::path::Path;
+    use std::path::{Component, Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use tominer_hwmon::{read_helper_frame, write_helper_frame, OcBackend, OcHelperRequest};
+    use tominer_hwmon::{write_helper_frame, HelperFrameReader, OcBackend, OcHelperRequest};
 
     use super::{SessionState, READ_POLL_SLICE, WRITE_TIMEOUT};
     use crate::{OcHelperConfig, OcHelperError};
@@ -282,35 +282,249 @@ mod unix_impl {
         unsafe { libc::geteuid() }
     }
 
+    /// RAII wrapper around a validated parent directory file descriptor opened with
+    /// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+    struct OwnedDirFd(libc::c_int);
+
+    impl OwnedDirFd {
+        fn as_raw(&self) -> libc::c_int {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedDirFd {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is an exclusively owned valid directory FD opened in `bind`.
+            unsafe {
+                let _ = libc::close(self.0);
+            }
+        }
+    }
+
+    /// Rejects symlink or untrusted/writable parent components, creates missing leaf parent
+    /// directories with restrictive `0o750` mode, opens the immediate parent directory with
+    /// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, and verifies via `fstat` that the
+    /// immediate parent is owned by root or `euid` and is neither group- nor world-writable.
+    fn validate_and_open_parent_dir(
+        socket_path: &Path,
+        euid: u32,
+    ) -> io::Result<(OwnedDirFd, CString)> {
+        if socket_path.as_os_str().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "socket path must not be empty",
+            ));
+        }
+        if socket_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing '..' traversal component in socket path {}",
+                    socket_path.display()
+                ),
+            ));
+        }
+
+        let abs_path = if socket_path.is_absolute() {
+            socket_path.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(socket_path)
+        };
+
+        let file_name = abs_path.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("socket path {} has no file name", socket_path.display()),
+            )
+        })?;
+        let socket_name = CString::new(file_name.as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "socket file name contains NUL byte",
+            )
+        })?;
+
+        let parent = abs_path.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "socket path {} has no parent directory",
+                    socket_path.display()
+                ),
+            )
+        })?;
+
+        // Walk every component of `parent` from `/` and reject symlinks or untrusted/writable
+        // non-sticky ancestors before creating or opening the final parent directory.
+        let mut prefix = PathBuf::new();
+        for comp in parent.components() {
+            match comp {
+                Component::RootDir => {
+                    prefix.push(Path::new("/"));
+                    continue;
+                }
+                Component::CurDir => continue,
+                Component::Normal(part) => prefix.push(part),
+                Component::ParentDir | Component::Prefix(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid path component in {}", parent.display()),
+                    ));
+                }
+            }
+
+            match fs::symlink_metadata(&prefix) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "refusing symlink component '{}' in socket path {}",
+                                prefix.display(),
+                                socket_path.display()
+                            ),
+                        ));
+                    }
+                    if !meta.file_type().is_dir() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "socket path parent component '{}' is not a directory",
+                                prefix.display()
+                            ),
+                        ));
+                    }
+                    let uid = meta.uid();
+                    let mode = meta.mode() & 0o7777;
+                    if uid != 0 && uid != euid {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "refusing untrusted owner uid={uid} on socket path component '{}'",
+                                prefix.display()
+                            ),
+                        ));
+                    }
+                    if (mode & 0o002) != 0 && (mode & 0o1000) == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "refusing world-writable non-sticky ancestor '{}' (mode={mode:04o})",
+                                prefix.display()
+                            ),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    DirBuilder::new().mode(0o750).create(&prefix)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        let c_parent = CString::new(parent.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "socket parent path contains NUL byte",
+            )
+        })?;
+        // SAFETY: `c_parent` is NUL-terminated; `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` guarantees
+        // the opened descriptor refers directly to a non-symlink directory.
+        let raw_fd = unsafe {
+            libc::open(
+                c_parent.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let dir_fd = OwnedDirFd(raw_fd);
+
+        let mut st: libc::stat = unsafe {
+            // SAFETY: `libc::stat` is a plain C struct; zero-init is valid before `fstat`.
+            std::mem::zeroed()
+        };
+        // SAFETY: `dir_fd` is a valid open directory FD and `st` is writable stack storage.
+        if unsafe { libc::fstat(dir_fd.as_raw(), &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("socket parent '{}' is not a directory", parent.display()),
+            ));
+        }
+        if st.st_uid != 0 && st.st_uid != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing untrusted socket parent '{}' owned by uid={}",
+                    parent.display(),
+                    st.st_uid
+                ),
+            ));
+        }
+        if (st.st_mode & 0o022) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing group- or world-writable socket parent directory '{}' (mode={:04o})",
+                    parent.display(),
+                    st.st_mode & 0o7777
+                ),
+            ));
+        }
+
+        Ok((dir_fd, socket_name))
+    }
+
     /// Synchronous Unix-socket server hosting an [`OcController`] for `tominer`.
     pub struct OcHelperServer {
         config: OcHelperConfig,
         backend: Arc<dyn OcBackend>,
         listener: UnixListener,
+        parent_dir_fd: OwnedDirFd,
+        socket_name: CString,
     }
 
     impl OcHelperServer {
-        /// Binds the Unix domain socket at `config.socket_path`, sets `0o660` permissions,
-        /// and prepares to accept authenticated clients.
+        /// Binds the Unix domain socket at `config.socket_path`, sets `0o660` permissions
+        /// atomically without symlink-following `chmod(2)`, and prepares to accept authenticated
+        /// clients.
         pub fn bind(
             mut config: OcHelperConfig,
             backend: Arc<dyn OcBackend>,
         ) -> Result<Self, OcHelperError> {
+            let euid = current_euid();
             if config.allow_uids.is_empty() && config.allow_gids.is_empty() {
-                config.allow_uids.push(current_euid());
+                config.allow_uids.push(euid);
             }
             if config.lease_duration.is_zero() {
                 config.lease_duration = Duration::from_secs(tominer_hwmon::HELPER_LEASE_SECS);
             }
 
-            if let Some(parent) = config.socket_path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
-                }
-            }
+            let (parent_dir_fd, socket_name) =
+                validate_and_open_parent_dir(&config.socket_path, euid)?;
 
-            if let Ok(meta) = fs::symlink_metadata(&config.socket_path) {
-                if !meta.file_type().is_socket() {
+            // Inspect any pre-existing entry strictly inside `parent_dir_fd` without following symlinks.
+            let mut existing_st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: `parent_dir_fd` is valid, `socket_name` is NUL-terminated, and
+            // `AT_SYMLINK_NOFOLLOW` never follows symlinks.
+            let stat_rc = unsafe {
+                libc::fstatat(
+                    parent_dir_fd.as_raw(),
+                    socket_name.as_ptr(),
+                    &mut existing_st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if stat_rc == 0 {
+                if (existing_st.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
                     return Err(OcHelperError::Io(io::Error::new(
                         io::ErrorKind::AlreadyExists,
                         format!(
@@ -319,11 +533,21 @@ mod unix_impl {
                         ),
                     )));
                 }
-                fs::remove_file(&config.socket_path)?;
+                // SAFETY: `parent_dir_fd` and `socket_name` are valid; `unlinkat` never follows symlinks.
+                if unsafe { libc::unlinkat(parent_dir_fd.as_raw(), socket_name.as_ptr(), 0) } != 0 {
+                    return Err(OcHelperError::Io(io::Error::last_os_error()));
+                }
+            } else {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ENOENT) {
+                    return Err(OcHelperError::Io(err));
+                }
             }
 
-            // Restrict umask to 0o077 across bind() so the socket is never created with a
-            // world/group-accessible pre-chmod window.
+            let mode = config.socket_mode & 0o777;
+            // Restrict umask to `0o077` across `bind()` so the socket is created owner-only
+            // (zero group/world exposure before `fchownat`/`fchmodat`), while preserving owner
+            // execute bits so any concurrent thread calling `mkdir`/`tempdir()` is unaffected.
             let listener = {
                 static UMASK_LOCK: Mutex<()> = Mutex::new(());
                 let _guard = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -337,40 +561,121 @@ mod unix_impl {
                 bound?
             };
 
-            let bound_meta = fs::symlink_metadata(&config.socket_path)?;
-            if !bound_meta.file_type().is_socket() {
+            let mut bound_st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: `parent_dir_fd` and `socket_name` are valid; `AT_SYMLINK_NOFOLLOW` verifies
+            // the newly created entry directly inside the validated parent directory.
+            if unsafe {
+                libc::fstatat(
+                    parent_dir_fd.as_raw(),
+                    socket_name.as_ptr(),
+                    &mut bound_st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                let err = io::Error::last_os_error();
+                return Err(OcHelperError::Io(err));
+            }
+            if (bound_st.st_mode & libc::S_IFMT) != libc::S_IFSOCK || bound_st.st_uid != euid {
                 return Err(OcHelperError::Io(io::Error::other(format!(
-                    "bound path {} is not a Unix domain socket",
+                    "bound path {} is not an owned Unix domain socket",
                     config.socket_path.display()
                 ))));
             }
 
             if let Some(gid) = config.socket_gid {
-                let c_path = CString::new(config.socket_path.as_os_str().as_bytes()).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "socket path contains NUL byte")
-                })?;
-                // SAFETY: `c_path` is NUL-terminated; `uid = u32::MAX` (`-1`) preserves owner UID;
-                // `lchown` never follows symlinks.
+                // SAFETY: `parent_dir_fd` and `socket_name` are valid; `uid = u32::MAX` (`-1`)
+                // preserves owner UID; `AT_SYMLINK_NOFOLLOW` never follows symlinks.
                 let rc = unsafe {
-                    libc::lchown(
-                        c_path.as_ptr(),
+                    libc::fchownat(
+                        parent_dir_fd.as_raw(),
+                        socket_name.as_ptr(),
                         u32::MAX as libc::uid_t,
                         gid as libc::gid_t,
+                        libc::AT_SYMLINK_NOFOLLOW,
                     )
                 };
                 if rc != 0 {
                     let err = io::Error::last_os_error();
-                    let _ = fs::remove_file(&config.socket_path);
+                    unsafe {
+                        let _ = libc::unlinkat(parent_dir_fd.as_raw(), socket_name.as_ptr(), 0);
+                    }
                     return Err(OcHelperError::Io(err));
                 }
             }
 
-            let mode = config.socket_mode & 0o777;
-            if let Err(err) = fs::set_permissions(&config.socket_path, Permissions::from_mode(mode))
-            {
-                let _ = fs::remove_file(&config.socket_path);
-                return Err(OcHelperError::Io(err));
+            // Apply requested socket permissions strictly via dirfd-scoped `fchmodat` inside the
+            // verified non-group/world-writable `parent_dir_fd`. Prefer `AT_SYMLINK_NOFOLLOW`
+            // (kernel `fchmodat2` / BSD) and fall back to flags=0 only on `EOPNOTSUPP`/`EINVAL`
+            // after re-verifying the exact bound socket `(st_dev, st_ino)` without following links.
+            let mode_t = mode as libc::mode_t;
+            if (bound_st.st_mode & 0o777) != mode_t {
+                // SAFETY: `parent_dir_fd` and `socket_name` are valid.
+                let nofollow_rc = unsafe {
+                    libc::fchmodat(
+                        parent_dir_fd.as_raw(),
+                        socket_name.as_ptr(),
+                        mode_t,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                };
+                if nofollow_rc != 0 {
+                    let err = io::Error::last_os_error();
+                    let unsupported = matches!(
+                        err.raw_os_error(),
+                        Some(libc::EOPNOTSUPP | libc::EINVAL)
+                    );
+                    if !unsupported {
+                        unsafe {
+                            let _ =
+                                libc::unlinkat(parent_dir_fd.as_raw(), socket_name.as_ptr(), 0);
+                        }
+                        return Err(OcHelperError::Io(err));
+                    }
+
+                    let mut verify_st: libc::stat = unsafe { std::mem::zeroed() };
+                    // SAFETY: Re-verify inode identity strictly without following symlinks.
+                    if unsafe {
+                        libc::fstatat(
+                            parent_dir_fd.as_raw(),
+                            socket_name.as_ptr(),
+                            &mut verify_st,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    } != 0
+                        || (verify_st.st_mode & libc::S_IFMT) != libc::S_IFSOCK
+                        || verify_st.st_dev != bound_st.st_dev
+                        || verify_st.st_ino != bound_st.st_ino
+                    {
+                        return Err(OcHelperError::Io(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "socket inode changed unexpectedly under {}",
+                                config.socket_path.display()
+                            ),
+                        )));
+                    }
+                    // SAFETY: `parent_dir_fd` is verified non-writable by unprivileged users and
+                    // `socket_name` was verified above to be our bound socket inode.
+                    let rc = unsafe {
+                        libc::fchmodat(
+                            parent_dir_fd.as_raw(),
+                            socket_name.as_ptr(),
+                            mode as libc::mode_t,
+                            0,
+                        )
+                    };
+                    if rc != 0 {
+                        let err2 = io::Error::last_os_error();
+                        unsafe {
+                            let _ =
+                                libc::unlinkat(parent_dir_fd.as_raw(), socket_name.as_ptr(), 0);
+                        }
+                        return Err(OcHelperError::Io(err2));
+                    }
+                }
             }
+
             listener.set_nonblocking(true)?;
 
             tracing::info!(
@@ -385,6 +690,8 @@ mod unix_impl {
                 config,
                 backend,
                 listener,
+                parent_dir_fd,
+                socket_name,
             })
         }
 
@@ -469,6 +776,7 @@ mod unix_impl {
 
             let mut session =
                 SessionState::new(Arc::clone(&self.backend), self.config.state_dir.as_deref());
+            let mut frame_reader = HelperFrameReader::new();
             let mut last_activity = Instant::now();
 
             loop {
@@ -477,7 +785,7 @@ mod unix_impl {
                     break;
                 }
 
-                match read_helper_frame::<_, OcHelperRequest>(&mut stream) {
+                match frame_reader.read_frame::<_, OcHelperRequest>(&mut stream) {
                     Ok(req) => {
                         last_activity = Instant::now();
                         let resp = session.handle_request(req);
@@ -519,7 +827,24 @@ mod unix_impl {
 
     impl Drop for OcHelperServer {
         fn drop(&mut self) {
-            let _ = fs::remove_file(&self.config.socket_path);
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: Only unlink our socket inside `parent_dir_fd` if it is still a socket.
+            unsafe {
+                if libc::fstatat(
+                    self.parent_dir_fd.as_raw(),
+                    self.socket_name.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                ) == 0
+                    && (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK
+                {
+                    let _ = libc::unlinkat(
+                        self.parent_dir_fd.as_raw(),
+                        self.socket_name.as_ptr(),
+                        0,
+                    );
+                }
+            }
         }
     }
 }
@@ -538,7 +863,7 @@ mod windows_impl {
     use std::time::{Duration, Instant};
 
     use tominer_hwmon::oc::helper_ipc::normalize_windows_pipe_name;
-    use tominer_hwmon::{read_helper_frame, write_helper_frame, OcBackend, OcHelperRequest};
+    use tominer_hwmon::{write_helper_frame, HelperFrameReader, OcBackend, OcHelperRequest};
 
     use super::{SessionState, READ_POLL_SLICE, WRITE_TIMEOUT};
     use crate::{OcHelperConfig, OcHelperError};
@@ -834,11 +1159,14 @@ mod windows_impl {
                 WaitForSingleObject(self.io_event.raw(), self.read_timeout_ms)
             };
             if wait == WAIT_TIMEOUT {
-                unsafe {
+                let res = unsafe {
                     // SAFETY: Cancel pending overlapped read and wait for completion so `ov` and
                     // `buf` are never touched by the kernel after returning.
                     let _ = CancelIoEx(self.pipe.raw(), &mut ov);
-                    let _ = GetOverlappedResult(self.pipe.raw(), &mut ov, &mut read_bytes, 1);
+                    GetOverlappedResult(self.pipe.raw(), &mut ov, &mut read_bytes, 1)
+                };
+                if res != 0 && read_bytes > 0 {
+                    return Ok(read_bytes as usize);
                 }
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -1117,6 +1445,7 @@ mod windows_impl {
 
             let mut session =
                 SessionState::new(Arc::clone(&self.backend), self.config.state_dir.as_deref());
+            let mut frame_reader = HelperFrameReader::new();
             let mut last_activity = Instant::now();
 
             loop {
@@ -1125,7 +1454,7 @@ mod windows_impl {
                     break;
                 }
 
-                match read_helper_frame::<_, OcHelperRequest>(&mut stream) {
+                match frame_reader.read_frame::<_, OcHelperRequest>(&mut stream) {
                     Ok(req) => {
                         last_activity = Instant::now();
                         let resp = session.handle_request(req);

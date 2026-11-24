@@ -14,10 +14,10 @@ pub mod sampler;
 pub const EMBEDDED_PRESETS_TOML: &str = include_str!("../../../presets.toml");
 
 pub use oc::helper_ipc::{
-    read_helper_frame, write_helper_frame, OcHelperRequest, OcHelperResponse, PeerCredentials,
-    HELPER_IPC_PROTOCOL_VERSION, HELPER_LEASE_SECS,
+    read_helper_frame, write_helper_frame, HelperFrameReader, OcHelperRequest, OcHelperResponse,
+    PeerCredentials, HELPER_IPC_PROTOCOL_VERSION, HELPER_LEASE_SECS,
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use oc::helper_ipc::OcHelperClient;
 #[cfg(target_os = "linux")]
 pub use oc::helper_ipc::extract_peer_credentials;
@@ -41,6 +41,7 @@ pub use safety_loop::{
     DEFAULT_TEMP_HYSTERESIS_C, FAN_DEADBAND_C, FAN_SLEW_STEP_PCT, STRICT_THERMAL_NULL_LATCH_TICKS,
 };
 pub use sampler::{
-    GpuSensorSampler, GpuTelemetrySnapshot, RigSensorSnapshot, SamplerConfig, TelemetryHealth,
-    MAX_PLAUSIBLE_TEMP_C, MIN_PLAUSIBLE_TEMP_C, SAMPLER_POLL_INTERVAL, SAMPLER_THREAD_NAME,
+    GpuHardwareInfo, GpuSensorSampler, GpuTelemetrySnapshot, RigSensorSnapshot, SamplerConfig,
+    TelemetryHealth, MAX_PLAUSIBLE_TEMP_C, MIN_PLAUSIBLE_TEMP_C, SAMPLER_POLL_INTERVAL,
+    SAMPLER_THREAD_NAME,
 };

@@ -213,6 +213,19 @@ impl GpuTelemetrySnapshot {
     }
 }
 
+/// Read-only hardware metadata and static limits queried per PCI bus ID via NVML,
+/// Linux `amdgpu`/PCI sysfs, or Windows ADL2.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpuHardwareInfo {
+    pub pci_bus_id: String,
+    pub pci_vendor_device: Option<(u16, u16)>,
+    pub uuid: Option<String>,
+    pub num_fans: Option<u32>,
+    pub power_default_w: Option<f32>,
+    pub power_min_w: Option<f32>,
+    pub power_max_w: Option<f32>,
+}
+
 /// Rig-wide telemetry snapshot atomically published by [`GpuSensorSampler`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RigSensorSnapshot {
@@ -422,6 +435,111 @@ impl SamplerBackends {
         };
         GpuTelemetrySnapshot::unavailable(pci_str, now_ms, reason)
     }
+
+    fn query_pci_vendor_device(&self, cfg: &SamplerConfig, pci: &PciBusId) -> Option<(u16, u16)> {
+        if let Some(amd) = self.amd_devices.get(pci.as_str()) {
+            if let Some(dev_id) = amd.device_id {
+                return Some((amd.vendor_id, dev_id));
+            }
+        }
+        if let Some(ref nvml) = self.nvml {
+            if let Ok(pair) = nvml.query_pci_vendor_device(pci) {
+                return Some(pair);
+            }
+        }
+        if let Some(ref adl2) = self.adl2 {
+            if let Ok(pair) = adl2.query_pci_vendor_device(pci) {
+                return Some(pair);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if !cfg.disabled && cfg.drm_sysfs_root.is_none() {
+            if let Some(pair) = read_linux_pci_vendor_device(pci) {
+                return Some(pair);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = cfg;
+        None
+    }
+
+    fn query_uuid(&self, pci: &PciBusId) -> Option<String> {
+        if let Some(amd) = self.amd_devices.get(pci.as_str()) {
+            return amd.unique_id.clone();
+        }
+        if let Some(ref nvml) = self.nvml {
+            if let Ok(uuid) = nvml.query_uuid_by_pci(pci) {
+                return uuid;
+            }
+        }
+        None
+    }
+
+    fn query_num_fans(&self, pci: &PciBusId) -> Option<u32> {
+        if let Some(amd) = self.amd_devices.get(pci.as_str()) {
+            return Some(amd.count_fans());
+        }
+        if let Some(ref nvml) = self.nvml {
+            if let Ok(count) = nvml.query_num_fans(pci) {
+                return Some(count);
+            }
+        }
+        if let Some(ref adl2) = self.adl2 {
+            if let Ok(opt) = adl2.query_num_fans(pci) {
+                return opt;
+            }
+        }
+        None
+    }
+
+    fn query_power_limits_w(&self, pci: &PciBusId) -> (Option<f32>, Option<f32>, Option<f32>) {
+        let sanitize_w = |opt: Option<f32>| -> Option<f32> {
+            opt.filter(|&w| w.is_finite() && (0.0..=2000.0).contains(&w))
+        };
+        let raw = if let Some(amd) = self.amd_devices.get(pci.as_str()) {
+            amd.read_power_limits_w()
+        } else if let Some(ref nvml) = self.nvml {
+            nvml.query_power_limits_w(pci)
+                .unwrap_or((None, None, None))
+        } else {
+            (None, None, None)
+        };
+        (sanitize_w(raw.0), sanitize_w(raw.1), sanitize_w(raw.2))
+    }
+
+    fn query_hardware_info(&self, cfg: &SamplerConfig, pci: &PciBusId) -> GpuHardwareInfo {
+        let (power_default_w, power_min_w, power_max_w) = self.query_power_limits_w(pci);
+        GpuHardwareInfo {
+            pci_bus_id: pci.as_str().to_string(),
+            pci_vendor_device: self.query_pci_vendor_device(cfg, pci),
+            uuid: self.query_uuid(pci),
+            num_fans: self.query_num_fans(pci),
+            power_default_w,
+            power_min_w,
+            power_max_w,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_pci_vendor_device(pci: &PciBusId) -> Option<(u16, u16)> {
+    let base = std::path::Path::new("/sys/bus/pci/devices").join(pci.as_str());
+    let parse_hex = |name: &str| -> Option<u16> {
+        let raw = std::fs::read_to_string(base.join(name)).ok()?;
+        let s = raw.trim();
+        let hex = s
+            .strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .unwrap_or(s);
+        u16::from_str_radix(hex, 16).ok()
+    };
+    let v = parse_hex("vendor")?;
+    let d = parse_hex("device")?;
+    if v == 0 || d == 0 {
+        None
+    } else {
+        Some((v, d))
+    }
 }
 
 fn snapshot_from_amd(pci_str: &str, now_ms: u64, s: AmdSysfsSample) -> GpuTelemetrySnapshot {
@@ -496,6 +614,7 @@ fn unix_now_ms() -> u64 {
 /// (`tominer-hwmon-samp`) and publishing lock-free snapshots via `ArcSwap`.
 pub struct GpuSensorSampler {
     cfg: SamplerConfig,
+    backends: Arc<SamplerBackends>,
     latest: Arc<ArcSwap<RigSensorSnapshot>>,
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<JoinHandle<()>>,
@@ -513,6 +632,49 @@ impl GpuSensorSampler {
         backends.sample_rig(cfg)
     }
 
+    /// Queries read-only hardware metadata (`(vendor_id, device_id)`, `uuid`, `num_fans`, and
+    /// power limits) for `pci` using a custom [`SamplerConfig`] without spawning a thread.
+    pub fn query_hardware_info_with_config(
+        cfg: &SamplerConfig,
+        pci: &PciBusId,
+    ) -> GpuHardwareInfo {
+        let backends = SamplerBackends::open(cfg);
+        backends.query_hardware_info(cfg, pci)
+    }
+
+    /// Queries read-only hardware metadata for `pci` using default discovery backends.
+    pub fn query_hardware_info_once(pci: &PciBusId) -> GpuHardwareInfo {
+        Self::query_hardware_info_with_config(&SamplerConfig::default(), pci)
+    }
+
+    /// Queries `(vendor_id, device_id)` for `pci` via NVML, Linux `amdgpu`/PCI sysfs, or Windows ADL2.
+    pub fn query_pci_vendor_device_once(pci: &PciBusId) -> Option<(u16, u16)> {
+        let cfg = SamplerConfig::default();
+        let backends = SamplerBackends::open(&cfg);
+        backends.query_pci_vendor_device(&cfg, pci)
+    }
+
+    /// Queries the device UUID (`NVML` UUID or Linux `amdgpu` `unique_id`) for `pci`.
+    pub fn query_uuid_once(pci: &PciBusId) -> Option<String> {
+        let cfg = SamplerConfig::default();
+        let backends = SamplerBackends::open(&cfg);
+        backends.query_uuid(pci)
+    }
+
+    /// Queries controllable fan count (`0` for passive/fanless cards) for `pci`.
+    pub fn query_num_fans_once(pci: &PciBusId) -> Option<u32> {
+        let cfg = SamplerConfig::default();
+        let backends = SamplerBackends::open(&cfg);
+        backends.query_num_fans(pci)
+    }
+
+    /// Queries `(default_w, min_w, max_w)` power limits for `pci`.
+    pub fn query_power_limits_w_once(pci: &PciBusId) -> (Option<f32>, Option<f32>, Option<f32>) {
+        let cfg = SamplerConfig::default();
+        let backends = SamplerBackends::open(&cfg);
+        backends.query_power_limits_w(pci)
+    }
+
     /// Starts the dedicated `tominer-hwmon-samp` background polling thread (`2 s` cadence)
     /// after publishing an initial synchronous snapshot so callers observe live sensors immediately.
     pub fn start(cfg: SamplerConfig) -> std::io::Result<Self> {
@@ -522,11 +684,12 @@ impl GpuSensorSampler {
             );
         }
 
-        let backends = SamplerBackends::open(&cfg);
+        let backends = Arc::new(SamplerBackends::open(&cfg));
         let initial = backends.sample_rig(&cfg);
         let latest = Arc::new(ArcSwap::from_pointee(initial));
         let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
 
+        let backends_bg = Arc::clone(&backends);
         let latest_bg = Arc::clone(&latest);
         let stop_bg = Arc::clone(&stop_signal);
         let cfg_bg = cfg.clone();
@@ -548,17 +711,44 @@ impl GpuSensorSampler {
                     }
                     drop(guard);
 
-                    let snap = backends.sample_rig(&cfg_bg);
+                    let snap = backends_bg.sample_rig(&cfg_bg);
                     latest_bg.store(Arc::new(snap));
                 }
             })?;
 
         Ok(Self {
             cfg,
+            backends,
             latest,
             stop_signal,
             thread: Some(thread),
         })
+    }
+
+    /// Queries read-only hardware metadata (`(vendor_id, device_id)`, `uuid`, `num_fans`, and
+    /// power limits) for `pci` using this sampler's already-open backends.
+    pub fn query_hardware_info(&self, pci: &PciBusId) -> GpuHardwareInfo {
+        self.backends.query_hardware_info(&self.cfg, pci)
+    }
+
+    /// Queries `(vendor_id, device_id)` for `pci` using this sampler's open backends.
+    pub fn query_pci_vendor_device(&self, pci: &PciBusId) -> Option<(u16, u16)> {
+        self.backends.query_pci_vendor_device(&self.cfg, pci)
+    }
+
+    /// Queries the hardware UUID (`NVML` UUID or Linux `amdgpu` `unique_id`) for `pci`.
+    pub fn query_uuid(&self, pci: &PciBusId) -> Option<String> {
+        self.backends.query_uuid(pci)
+    }
+
+    /// Queries controllable fan count (`0` for passive/fanless GPUs) for `pci`.
+    pub fn query_num_fans(&self, pci: &PciBusId) -> Option<u32> {
+        self.backends.query_num_fans(pci)
+    }
+
+    /// Queries `(default_w, min_w, max_w)` power limits for `pci`.
+    pub fn query_power_limits_w(&self, pci: &PciBusId) -> (Option<f32>, Option<f32>, Option<f32>) {
+        self.backends.query_power_limits_w(pci)
     }
 
     /// Returns the shared lock-free `ArcSwap<RigSensorSnapshot>` handle.
@@ -649,6 +839,79 @@ mod tests {
         let json = serde_json::to_value(g).unwrap();
         assert_eq!(json["temperature_c"], serde_json::Value::Null);
         assert_eq!(json["power_w"], serde_json::Value::Null);
+
+        sampler.stop();
+    }
+
+    #[test]
+    fn sampler_hardware_info_queries_vendor_device_uuid_fans_and_power_limits() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Card 0: active fanned AMD GPU with unique_id and power caps.
+        let dev0 = dir.path().join("card0/device");
+        let hw0 = dev0.join("hwmon/hwmon0");
+        std::fs::create_dir_all(&hw0).unwrap();
+        std::fs::write(
+            dev0.join("uevent"),
+            "DRIVER=amdgpu\nPCI_SLOT_NAME=0000:09:00.0\n",
+        )
+        .unwrap();
+        std::fs::write(dev0.join("vendor"), "0x1002\n").unwrap();
+        std::fs::write(dev0.join("device"), "0x73df\n").unwrap();
+        std::fs::write(dev0.join("unique_id"), "0123456789abcdef\n").unwrap();
+        std::fs::write(hw0.join("pwm1"), "128\n").unwrap();
+        std::fs::write(hw0.join("power1_cap_default"), "211000000\n").unwrap();
+        std::fs::write(hw0.join("power1_cap_min"), "150000000\n").unwrap();
+        std::fs::write(hw0.join("power1_cap_max"), "230000000\n").unwrap();
+
+        // Card 1: passive/fanless AMD GPU (no pwm* or fan*_input).
+        let dev1 = dir.path().join("card1/device");
+        let hw1 = dev1.join("hwmon/hwmon1");
+        std::fs::create_dir_all(&hw1).unwrap();
+        std::fs::write(
+            dev1.join("uevent"),
+            "DRIVER=amdgpu\nPCI_SLOT_NAME=0000:0a:00.0\n",
+        )
+        .unwrap();
+        std::fs::write(dev1.join("vendor"), "0x1002\n").unwrap();
+        std::fs::write(dev1.join("device"), "0x740c\n").unwrap();
+        std::fs::write(hw1.join("power1_cap_default"), "300000000\n").unwrap();
+
+        let pci0 = PciBusId::parse("09:00.0").unwrap();
+        let pci1 = PciBusId::parse("0a:00.0").unwrap();
+        let cfg = SamplerConfig {
+            disabled: false,
+            disable_amd: false,
+            disable_nvidia: true,
+            target_pcis: vec![pci0.clone(), pci1.clone()],
+            drm_sysfs_root: Some(dir.path().to_path_buf()),
+            poll_interval: Duration::from_secs(60),
+        };
+
+        let mut sampler = GpuSensorSampler::start(cfg.clone()).unwrap();
+        let info0 = sampler.query_hardware_info(&pci0);
+        assert_eq!(info0.pci_vendor_device, Some((0x1002, 0x73df)));
+        assert_eq!(info0.uuid.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(info0.num_fans, Some(1));
+        assert_eq!(info0.power_default_w, Some(211.0));
+        assert_eq!(info0.power_min_w, Some(150.0));
+        assert_eq!(info0.power_max_w, Some(230.0));
+
+        assert_eq!(sampler.query_pci_vendor_device(&pci0), Some((0x1002, 0x73df)));
+        assert_eq!(sampler.query_uuid(&pci0).as_deref(), Some("0123456789abcdef"));
+        assert_eq!(sampler.query_num_fans(&pci0), Some(1));
+        assert_eq!(
+            sampler.query_power_limits_w(&pci0),
+            (Some(211.0), Some(150.0), Some(230.0))
+        );
+
+        let info1 = GpuSensorSampler::query_hardware_info_with_config(&cfg, &pci1);
+        assert_eq!(info1.pci_vendor_device, Some((0x1002, 0x740c)));
+        assert_eq!(info1.uuid, None);
+        assert_eq!(info1.num_fans, Some(0));
+        assert_eq!(info1.power_default_w, Some(300.0));
+        assert_eq!(info1.power_min_w, None);
+        assert_eq!(info1.power_max_w, None);
 
         sampler.stop();
     }

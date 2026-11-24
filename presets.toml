@@ -82,17 +82,17 @@ core_offset_mhz = 150
 power_limit = "95%"
 fan_target_c = 70
 
-# --- NVIDIA CMP 50HX (TU102 / sm_75) ---
+# --- NVIDIA CMP 30HX (TU116 / sm_75) ---
 
 [profiles."nvidia:sm_75:10de:2189".eco]
-label = "CMP 50HX Eco (low-bandwidth 405 MHz memory lane)"
+label = "CMP 30HX Eco (low-bandwidth 405 MHz memory lane)"
 lcore_mhz = 1470
 lmem_mhz = 405
 power_limit = "65%"
 fan_target_c = 64
 
 [profiles."nvidia:sm_75:10de:2189".balanced]
-label = "CMP 50HX Balanced (low-bandwidth 405 MHz memory lane)"
+label = "CMP 30HX Balanced (low-bandwidth 405 MHz memory lane)"
 lcore_mhz = 1650
 lmem_mhz = 405
 core_offset_mhz = 90
@@ -100,6 +100,31 @@ power_limit = "78%"
 fan_target_c = 68
 
 [profiles."nvidia:sm_75:10de:2189".max]
+label = "CMP 30HX Max Throughput"
+lcore_mhz = 1800
+lmem_mhz = 810
+core_offset_mhz = 120
+power_limit = "95%"
+fan_target_c = 74
+
+# --- NVIDIA CMP 50HX (TU102 / sm_75) ---
+
+[profiles."nvidia:sm_75:10de:1e09".eco]
+label = "CMP 50HX Eco (low-bandwidth 405 MHz memory lane)"
+lcore_mhz = 1470
+lmem_mhz = 405
+power_limit = "65%"
+fan_target_c = 64
+
+[profiles."nvidia:sm_75:10de:1e09".balanced]
+label = "CMP 50HX Balanced (low-bandwidth 405 MHz memory lane)"
+lcore_mhz = 1650
+lmem_mhz = 405
+core_offset_mhz = 90
+power_limit = "78%"
+fan_target_c = 68
+
+[profiles."nvidia:sm_75:10de:1e09".max]
 label = "CMP 50HX Max Throughput"
 lcore_mhz = 1800
 lmem_mhz = 810

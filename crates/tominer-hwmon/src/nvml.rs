@@ -39,6 +39,21 @@ struct NvmlPciInfo {
     bus_id: [c_char; 32],
 }
 
+/// Splits NVML's combined 32-bit `nvmlPciInfo_t.pciDeviceId` (`(device_id << 16) | vendor_id`)
+/// into `(vendor_id, device_id)`. Returns `None` if either ID is zero.
+pub fn decode_nvml_pci_device_id(pci_device_id: u32) -> Option<(u16, u16)> {
+    let vendor_id = (pci_device_id & 0xFFFF) as u16;
+    let device_id = ((pci_device_id >> 16) & 0xFFFF) as u16;
+    if vendor_id == 0 || device_id == 0 {
+        None
+    } else {
+        Some((vendor_id, device_id))
+    }
+}
+
+/// Tuple of `(default_w, min_w, max_w)` GPU power management limits in Watts.
+pub type PowerLimitsW = (Option<f32>, Option<f32>, Option<f32>);
+
 /// Errors returned by NVML operations.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NvmlError {
@@ -467,10 +482,116 @@ impl NvmlBackend {
         Ok(sample)
     }
 
+    /// Returns `true` if NVML owns a GPU at `pci`.
+    pub fn has_device(&self, pci: &PciBusId) -> bool {
+        self.handle_by_pci(pci).is_ok()
+    }
+
     /// Reads the GPU's NVML UUID by PCI bus ID for identity pinning.
     pub fn query_uuid_by_pci(&self, pci: &PciBusId) -> Result<Option<String>, NvmlError> {
         let handle = self.handle_by_pci(pci)?;
         Ok(self.read_uuid(handle))
+    }
+
+    /// Queries `(vendor_id, device_id)` for `pci` via `nvmlDeviceGetPciInfo_v3`.
+    pub fn query_pci_vendor_device(&self, pci: &PciBusId) -> Result<(u16, u16), NvmlError> {
+        let handle = self.handle_by_pci(pci)?;
+        let get_pci = self
+            .syms
+            .device_get_pci_info_v3
+            .ok_or(NvmlError::NotSupported)?;
+        let mut info: NvmlPciInfo = unsafe {
+            // SAFETY: `NvmlPciInfo` is a plain C struct; zero-init is valid before NVML fills it.
+            std::mem::zeroed()
+        };
+        let rc = unsafe {
+            // SAFETY: `handle` is valid and `info` is stack storage.
+            get_pci(handle, &mut info)
+        };
+        map_nvml_rc("nvmlDeviceGetPciInfo_v3", rc)?;
+        decode_nvml_pci_device_id(info.pci_device_id).ok_or(NvmlError::NotSupported)
+    }
+
+    /// Queries the number of controllable fans on `pci` (`0` for passive/fanless cards).
+    pub fn query_num_fans(&self, pci: &PciBusId) -> Result<u32, NvmlError> {
+        let handle = self.handle_by_pci(pci)?;
+        if let Some(get_num) = self.syms.device_get_num_fans {
+            let mut count: c_uint = 0;
+            let rc = unsafe {
+                // SAFETY: `handle` is valid and `count` is writable stack storage.
+                get_num(handle, &mut count)
+            };
+            if rc == NVML_SUCCESS {
+                return Ok(count);
+            }
+            if rc != NVML_ERROR_NOT_SUPPORTED {
+                map_nvml_rc("nvmlDeviceGetNumFans", rc)?;
+            }
+        }
+        if let Some(get_fan) = self.syms.device_get_fan_speed {
+            let mut spd: c_uint = 0;
+            let rc = unsafe {
+                // SAFETY: `handle` is valid and `spd` is writable stack storage.
+                get_fan(handle, &mut spd)
+            };
+            if rc == NVML_SUCCESS {
+                return Ok(1);
+            }
+            if rc == NVML_ERROR_NOT_SUPPORTED {
+                return Ok(0);
+            }
+            map_nvml_rc("nvmlDeviceGetFanSpeed", rc)?;
+        }
+        Err(NvmlError::NotSupported)
+    }
+
+    /// Queries `(default_w, min_w, max_w)` power limits for `pci`.
+    pub fn query_power_limits_w(&self, pci: &PciBusId) -> Result<PowerLimitsW, NvmlError> {
+        let handle = self.handle_by_pci(pci)?;
+        let default_w = self.syms.device_get_power_default_limit.and_then(|get_def| {
+            let mut mw: c_uint = 0;
+            let rc = unsafe {
+                // SAFETY: `handle` is valid and `mw` is writable stack storage.
+                get_def(handle, &mut mw)
+            };
+            (rc == NVML_SUCCESS).then_some(mw as f32 / 1000.0)
+        });
+        let (min_w, max_w) = self
+            .syms
+            .device_get_power_constraints
+            .and_then(|get_cons| {
+                let (mut min_mw, mut max_mw) = (0u32, 0u32);
+                let rc = unsafe {
+                    // SAFETY: `handle` is valid and `min_mw`/`max_mw` are writable stack storage.
+                    get_cons(handle, &mut min_mw, &mut max_mw)
+                };
+                (rc == NVML_SUCCESS)
+                    .then_some((Some(min_mw as f32 / 1000.0), Some(max_mw as f32 / 1000.0)))
+            })
+            .unwrap_or((None, None));
+        Ok((default_w, min_w, max_w))
+    }
+
+    /// Reads current `(mem_clock_mhz, core_clock_mhz)` for `pci`.
+    pub fn query_clocks_mhz(&self, pci: &PciBusId) -> Result<(u32, u32), NvmlError> {
+        let handle = self.handle_by_pci(pci)?;
+        let get_clk = self
+            .syms
+            .device_get_clock_info
+            .ok_or(NvmlError::NotSupported)?;
+        let mut mem_mhz: c_uint = 0;
+        let rc_mem = unsafe {
+            // SAFETY: `handle` is valid and `mem_mhz` is stack storage.
+            get_clk(handle, NVML_CLOCK_MEM, &mut mem_mhz)
+        };
+        map_nvml_rc("nvmlDeviceGetClockInfo(MEM)", rc_mem)?;
+        let mut gfx_mhz: c_uint = 0;
+        let rc_gfx = unsafe {
+            // SAFETY: `handle` is valid and `gfx_mhz` is stack storage.
+            get_clk(handle, NVML_CLOCK_GRAPHICS, &mut gfx_mhz)
+        };
+        map_nvml_rc("nvmlDeviceGetClockInfo(GRAPHICS)", rc_gfx)?;
+        Ok((mem_mhz, gfx_mhz))
     }
 
     /// Captures pre-OC NVML baseline limits for rollback.
@@ -1017,5 +1138,19 @@ mod tests {
         assert_eq!(POWER_RESTORED_MW.load(Ordering::SeqCst), 320_000);
         assert_eq!(FAN_DEFAULT_RESETS.load(Ordering::SeqCst), 2);
         assert_eq!(FAN_POLICY_RESETS.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn decode_nvml_pci_device_id_splits_vendor_and_device() {
+        assert_eq!(
+            decode_nvml_pci_device_id(0x2704_10de),
+            Some((0x10de, 0x2704))
+        );
+        assert_eq!(
+            decode_nvml_pci_device_id(0x1e09_10de),
+            Some((0x10de, 0x1e09))
+        );
+        assert_eq!(decode_nvml_pci_device_id(0x0000_10de), None);
+        assert_eq!(decode_nvml_pci_device_id(0x2704_0000), None);
     }
 }
