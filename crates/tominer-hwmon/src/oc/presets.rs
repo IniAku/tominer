@@ -573,6 +573,7 @@ mod tests {
             (DeviceVendor::Nvidia, "sm_86", (0x10de, 0x2206)),
             (DeviceVendor::Nvidia, "sm_120", (0x10de, 0x2b85)),
             (DeviceVendor::Nvidia, "sm_75", (0x10de, 0x2189)),
+            (DeviceVendor::Nvidia, "sm_75", (0x10de, 0x1e09)),
             (DeviceVendor::Amd, "gfx1031", (0x1002, 0x73df)),
             (DeviceVendor::Amd, "gfx1100", (0x1002, 0x744c)),
             (DeviceVendor::Amd, "gfx1201", (0x1002, 0x7550)),
@@ -589,6 +590,18 @@ mod tests {
                 );
             }
         }
+
+        let (k30, e30) = cat
+            .lookup(DeviceVendor::Nvidia, "sm_75", (0x10de, 0x2189), "eco")
+            .unwrap();
+        assert_eq!(k30, "nvidia:sm_75:10de:2189");
+        assert!(e30.label.as_deref().unwrap_or("").contains("CMP 30HX"));
+
+        let (k50, e50) = cat
+            .lookup(DeviceVendor::Nvidia, "sm_75", (0x10de, 0x1e09), "eco")
+            .unwrap();
+        assert_eq!(k50, "nvidia:sm_75:10de:1e09");
+        assert!(e50.label.as_deref().unwrap_or("").contains("CMP 50HX"));
     }
 
     #[test]

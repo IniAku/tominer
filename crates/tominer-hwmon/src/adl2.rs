@@ -145,6 +145,32 @@ pub fn match_adapter_index_by_pci(adapters: &[AdlAdapterBdf], pci: &PciBusId) ->
     fallback
 }
 
+/// Parses `(vendor_id, device_id)` from a Windows PCI PnP or ADL2 UDID string such as
+/// `PCI\VEN_1002&DEV_73DF&SUBSYS_...` or `PCI_VEN_1002&DEV_73DF&...`.
+pub fn parse_pnp_vendor_device(raw: &str) -> Option<(u16, u16)> {
+    let upper = raw.to_ascii_uppercase();
+    let extract_hex4 = |tag: &str| -> Option<u16> {
+        let idx = upper.find(tag)?;
+        let rest = &upper[idx + tag.len()..];
+        let hex: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_hexdigit())
+            .take(4)
+            .collect();
+        if hex.len() != 4 {
+            return None;
+        }
+        u16::from_str_radix(&hex, 16).ok()
+    };
+    let vendor_id = extract_hex4("VEN_")?;
+    let device_id = extract_hex4("DEV_")?;
+    if vendor_id == 0 || device_id == 0 {
+        None
+    } else {
+        Some((vendor_id, device_id))
+    }
+}
+
 /// Decodes a Windows ADL2 `ADLPMLogDataOutput` buffer into a `null`-honest [`Adl2Sample`].
 ///
 /// Unsupported sensors (`supported == 0`) and implausible negative/out-of-range values
@@ -425,7 +451,7 @@ mod imp {
             }))
         }
 
-        fn resolve_adapter_index(&self, pci: &PciBusId) -> Result<c_int, Adl2Error> {
+        fn enumerate_adapter_infos(&self) -> Result<Vec<AdapterInfo>, Adl2Error> {
             let Some(num_fn) = self.num_adapters_get else {
                 return Err(Adl2Error::Unavailable(
                     "ADL2_Adapter_NumberOfAdapters_Get missing".into(),
@@ -449,9 +475,7 @@ mod imp {
                 });
             }
             if count <= 0 {
-                return Err(Adl2Error::DeviceNotFound {
-                    pci: pci.to_string(),
-                });
+                return Ok(Vec::new());
             }
 
             let mut infos = vec![AdapterInfo::default(); count as usize];
@@ -466,7 +490,11 @@ mod imp {
                     code: rc,
                 });
             }
+            Ok(infos)
+        }
 
+        fn resolve_adapter_info(&self, pci: &PciBusId) -> Result<AdapterInfo, Adl2Error> {
+            let infos = self.enumerate_adapter_infos()?;
             let bdfs: Vec<AdlAdapterBdf> = infos
                 .iter()
                 .map(|a| AdlAdapterBdf {
@@ -478,9 +506,60 @@ mod imp {
                 })
                 .collect();
 
-            match_adapter_index_by_pci(&bdfs, pci).ok_or_else(|| Adl2Error::DeviceNotFound {
-                pci: pci.to_string(),
+            let idx =
+                match_adapter_index_by_pci(&bdfs, pci).ok_or_else(|| Adl2Error::DeviceNotFound {
+                    pci: pci.to_string(),
+                })?;
+            infos
+                .into_iter()
+                .find(|a| a.i_adapter_index == idx)
+                .ok_or_else(|| Adl2Error::DeviceNotFound {
+                    pci: pci.to_string(),
+                })
+        }
+
+        fn resolve_adapter_index(&self, pci: &PciBusId) -> Result<c_int, Adl2Error> {
+            self.resolve_adapter_info(pci).map(|a| a.i_adapter_index)
+        }
+
+        pub fn has_device(&self, pci: &PciBusId) -> bool {
+            self.resolve_adapter_index(pci).is_ok()
+        }
+
+        pub fn capture_baseline(&self, pci: &PciBusId) -> Result<Adl2Baseline, Adl2Error> {
+            let adapter_index = self.resolve_adapter_index(pci)?;
+            Ok(Adl2Baseline {
+                pci_bus_id: pci.clone(),
+                adapter_index,
             })
+        }
+
+        pub fn query_pci_vendor_device(&self, pci: &PciBusId) -> Result<(u16, u16), Adl2Error> {
+            let info = self.resolve_adapter_info(pci)?;
+            let c_str_from = |bytes: &[u8]| -> String {
+                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                String::from_utf8_lossy(&bytes[..end]).into_owned()
+            };
+            let pnp = c_str_from(&info.str_pnp_string);
+            if let Some(pair) = parse_pnp_vendor_device(&pnp) {
+                return Ok(pair);
+            }
+            let udid = c_str_from(&info.str_udid);
+            if let Some(pair) = parse_pnp_vendor_device(&udid) {
+                return Ok(pair);
+            }
+            Err(Adl2Error::Unavailable(format!(
+                "ADL2 PnP/UDID missing PCI vendor/device for {pci}"
+            )))
+        }
+
+        pub fn query_num_fans(&self, pci: &PciBusId) -> Result<Option<u32>, Adl2Error> {
+            let sample = self.read_sensors_by_pci(pci)?;
+            if sample.fan_pct.is_some() || sample.fan_rpm.is_some() {
+                Ok(Some(1))
+            } else {
+                Ok(None)
+            }
         }
 
         pub fn read_sensors_by_pci(&self, pci: &PciBusId) -> Result<Adl2Sample, Adl2Error> {
@@ -627,6 +706,22 @@ mod imp {
     impl Adl2Backend {
         pub fn try_open() -> Result<Option<Self>, Adl2Error> {
             Ok(None)
+        }
+
+        pub fn has_device(&self, _pci: &PciBusId) -> bool {
+            false
+        }
+
+        pub fn capture_baseline(&self, _pci: &PciBusId) -> Result<Adl2Baseline, Adl2Error> {
+            Err(Adl2Error::UnsupportedPlatform)
+        }
+
+        pub fn query_pci_vendor_device(&self, _pci: &PciBusId) -> Result<(u16, u16), Adl2Error> {
+            Err(Adl2Error::UnsupportedPlatform)
+        }
+
+        pub fn query_num_fans(&self, _pci: &PciBusId) -> Result<Option<u32>, Adl2Error> {
+            Err(Adl2Error::UnsupportedPlatform)
         }
 
         pub fn read_sensors_by_pci(&self, _pci: &PciBusId) -> Result<Adl2Sample, Adl2Error> {
@@ -802,5 +897,19 @@ mod tests {
 
         let missing = PciBusId::parse("01:00.0").unwrap();
         assert_eq!(match_adapter_index_by_pci(&adapters, &missing), None);
+    }
+
+    #[test]
+    fn parse_pnp_and_udid_extracts_vendor_and_device_ids() {
+        assert_eq!(
+            parse_pnp_vendor_device(r"PCI\VEN_1002&DEV_73DF&SUBSYS_0E361002&REV_C1"),
+            Some((0x1002, 0x73df))
+        );
+        assert_eq!(
+            parse_pnp_vendor_device("PCI_ven_1002&dev_7550&subsys_00000000"),
+            Some((0x1002, 0x7550))
+        );
+        assert_eq!(parse_pnp_vendor_device("PCI\\VEN_0000&DEV_73DF"), None);
+        assert_eq!(parse_pnp_vendor_device("malformed"), None);
     }
 }

@@ -2,10 +2,12 @@
 //! (`\\.\pipe\tominer-oc-helper`, Windows) between `tominer` and `tominer-oc-helper`,
 //! with Linux `SO_PEERCRED` peer credential extraction.
 
+#[cfg(any(unix, windows))]
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
+use std::path::Path;
 #[cfg(any(unix, windows))]
 use std::path::PathBuf;
-use std::path::Path;
 #[cfg(any(unix, windows))]
 use std::sync::Mutex;
 
@@ -157,21 +159,112 @@ pub fn write_helper_frame<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> io
     writer.flush()
 }
 
-/// Reads a bounded 4-byte big-endian length-prefixed JSON frame from `reader`.
-pub fn read_helper_frame<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) -> io::Result<T> {
-    let mut len_buf = [0u8; 4];
-    reader.read_exact(&mut len_buf)?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_HELPER_FRAME_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid helper IPC frame length {len}"),
-        ));
+/// Persistent per-connection incremental reader for 4-byte big-endian length-prefixed JSON
+/// helper IPC frames.
+///
+/// Unlike a stateless `read_exact`, partially received frame header and payload bytes are
+/// retained across `WouldBlock` / `TimedOut` poll boundaries so split frames never lose prefix
+/// bytes or desynchronize the stream.
+#[derive(Debug, Default)]
+pub struct HelperFrameReader {
+    header: [u8; 4],
+    header_filled: usize,
+    expected_len: Option<usize>,
+    payload: Vec<u8>,
+}
+
+impl HelperFrameReader {
+    /// Creates an empty incremental frame reader.
+    pub fn new() -> Self {
+        Self::default()
     }
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf)?;
-    serde_json::from_slice(&buf)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+
+    /// Returns `true` if partial header or payload bytes of an in-flight frame are buffered.
+    pub fn has_partial_frame(&self) -> bool {
+        self.header_filled > 0 || !self.payload.is_empty()
+    }
+
+    /// Discards any buffered partial frame state.
+    pub fn reset(&mut self) {
+        self.header_filled = 0;
+        self.expected_len = None;
+        self.payload.clear();
+    }
+
+    /// Incrementally reads the next bounded length-prefixed JSON frame from `reader`.
+    ///
+    /// - Retries automatically on [`io::ErrorKind::Interrupted`].
+    /// - Preserves all already-read bytes when `reader` returns [`io::ErrorKind::WouldBlock`] or
+    ///   [`io::ErrorKind::TimedOut`] so subsequent calls resume seamlessly.
+    /// - Reads strictly up to the current frame boundary without consuming bytes of the next frame.
+    pub fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(
+        &mut self,
+        reader: &mut R,
+    ) -> io::Result<T> {
+        while self.header_filled < 4 {
+            match reader.read(&mut self.header[self.header_filled..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "EOF while reading helper IPC frame header",
+                    ));
+                }
+                Ok(n) => self.header_filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+
+        let target_len = match self.expected_len {
+            Some(len) => len,
+            None => {
+                let len = u32::from_be_bytes(self.header) as usize;
+                if len == 0 || len > MAX_HELPER_FRAME_BYTES {
+                    self.reset();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid helper IPC frame length {len}"),
+                    ));
+                }
+                self.expected_len = Some(len);
+                self.payload.clear();
+                self.payload.reserve(len.min(8192));
+                len
+            }
+        };
+
+        let mut chunk = [0u8; 8192];
+        while self.payload.len() < target_len {
+            let want = (target_len - self.payload.len()).min(chunk.len());
+            match reader.read(&mut chunk[..want]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "EOF while reading helper IPC frame payload",
+                    ));
+                }
+                Ok(n) => self.payload.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+
+        let bytes = std::mem::take(&mut self.payload);
+        self.header_filled = 0;
+        self.expected_len = None;
+
+        serde_json::from_slice(&bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    }
+}
+
+/// Reads a bounded 4-byte big-endian length-prefixed JSON frame from `reader`.
+///
+/// For streams configured with poll read timeouts (`WouldBlock` / `TimedOut`), prefer a persistent
+/// [`HelperFrameReader`] per connection so partial frames are never dropped across timeouts.
+pub fn read_helper_frame<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) -> io::Result<T> {
+    let mut frame_reader = HelperFrameReader::new();
+    frame_reader.read_frame(reader)
 }
 
 #[cfg(unix)]
@@ -223,12 +316,19 @@ fn open_helper_stream(path: &Path) -> io::Result<(PathBuf, HelperStream)> {
     Ok((PathBuf::from(pipe_name), stream))
 }
 
+#[cfg(any(unix, windows))]
+struct HelperConnection {
+    stream: HelperStream,
+    reader: HelperFrameReader,
+}
+
 /// Synchronous IPC client speaking to `tominer-oc-helper` over Unix domain socket (Linux/Unix)
 /// or Windows Named Pipe (`\\.\pipe\tominer-oc-helper`) and implementing [`OcBackend`].
 #[cfg(any(unix, windows))]
 pub struct OcHelperClient {
     socket_path: PathBuf,
-    stream: Mutex<HelperStream>,
+    pinned_devices: HashMap<PciBusId, DevicePin>,
+    conn: Mutex<HelperConnection>,
 }
 
 #[cfg(any(unix, windows))]
@@ -242,14 +342,21 @@ impl OcHelperClient {
             ))
         })?;
 
+        let mut pinned_devices = HashMap::with_capacity(devices.len());
+        for pin in &devices {
+            pinned_devices.insert(pin.pci_bus_id.clone(), pin.clone());
+        }
+
         let req = OcHelperRequest::Handshake {
             protocol_version: HELPER_IPC_PROTOCOL_VERSION,
             miner_pid: std::process::id(),
             devices,
         };
+        let mut reader = HelperFrameReader::new();
         write_helper_frame(&mut stream, &req)
             .map_err(|e| OcError::Io(format!("send handshake: {e}")))?;
-        let resp: OcHelperResponse = read_helper_frame(&mut stream)
+        let resp: OcHelperResponse = reader
+            .read_frame(&mut stream)
             .map_err(|e| OcError::Io(format!("read handshake ack: {e}")))?;
         match resp {
             OcHelperResponse::HandshakeAck {
@@ -257,7 +364,8 @@ impl OcHelperClient {
                 ..
             } => Ok(Self {
                 socket_path: path,
-                stream: Mutex::new(stream),
+                pinned_devices,
+                conn: Mutex::new(HelperConnection { stream, reader }),
             }),
             OcHelperResponse::HandshakeAck {
                 protocol_version, ..
@@ -319,12 +427,14 @@ impl OcHelperClient {
 
     fn roundtrip(&self, req: &OcHelperRequest) -> Result<OcHelperResponse, OcError> {
         let mut guard = self
-            .stream
+            .conn
             .lock()
             .map_err(|_| OcError::Io("helper IPC mutex poisoned".into()))?;
-        write_helper_frame(&mut *guard, req)
-            .map_err(|e| OcError::Io(format!("helper write: {e}")))?;
-        read_helper_frame(&mut *guard).map_err(|e| OcError::Io(format!("helper read: {e}")))
+        let HelperConnection { stream, reader } = &mut *guard;
+        write_helper_frame(stream, req).map_err(|e| OcError::Io(format!("helper write: {e}")))?;
+        reader
+            .read_frame(stream)
+            .map_err(|e| OcError::Io(format!("helper read: {e}")))
     }
 }
 
@@ -334,6 +444,8 @@ impl OcBackend for OcHelperClient {
         let (baseline, _) = self.query_snapshot(pci)?;
         if let Some(b) = baseline {
             Ok(b.pin)
+        } else if let Some(pinned) = self.pinned_devices.get(pci) {
+            Ok(pinned.clone())
         } else {
             Ok(DevicePin {
                 pci_bus_id: pci.clone(),
@@ -407,6 +519,10 @@ impl OcBackend for OcHelperClient {
             }
             other => Err(OcError::Backend(format!("unexpected rollback reply: {other:?}"))),
         }
+    }
+
+    fn heartbeat(&self) -> Result<(), OcError> {
+        self.send_heartbeat()
     }
 }
 
@@ -525,5 +641,111 @@ mod tests {
 
         client.rollback_all_remote().unwrap();
         server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn incremental_frame_reader_recovers_across_wouldblock_and_timedout_splits() {
+        use std::collections::VecDeque;
+
+        enum Step {
+            Bytes(Vec<u8>),
+            Err(io::ErrorKind),
+        }
+
+        struct ScriptedReader {
+            steps: VecDeque<Step>,
+        }
+
+        impl Read for ScriptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.steps.pop_front() {
+                    Some(Step::Bytes(mut data)) => {
+                        let n = data.len().min(buf.len());
+                        buf[..n].copy_from_slice(&data[..n]);
+                        if n < data.len() {
+                            self.steps.push_front(Step::Bytes(data.split_off(n)));
+                        }
+                        Ok(n)
+                    }
+                    Some(Step::Err(kind)) => Err(io::Error::new(kind, "simulated poll break")),
+                    None => Ok(0),
+                }
+            }
+        }
+
+        let msg1 = OcHelperRequest::ApplyOc {
+            pci_bus_id: PciBusId::parse("09:00.0").unwrap(),
+            uuid: Some("GPU-UUID-1".into()),
+            spec: GpuOcSpec {
+                lcore_mhz: Some(2150),
+                lmem_mhz: Some(405),
+                ..Default::default()
+            },
+        };
+        let msg2 = OcHelperRequest::Heartbeat;
+
+        let mut wire1 = Vec::new();
+        write_helper_frame(&mut wire1, &msg1).unwrap();
+        let mut wire2 = Vec::new();
+        write_helper_frame(&mut wire2, &msg2).unwrap();
+
+        let split_payload = 4 + (wire1.len() - 4) / 2;
+        let mut reader = ScriptedReader {
+            steps: VecDeque::from([
+                // Split the 4-byte length prefix across WouldBlock, TimedOut, and Interrupted.
+                Step::Bytes(wire1[0..1].to_vec()),
+                Step::Err(io::ErrorKind::WouldBlock),
+                Step::Bytes(wire1[1..3].to_vec()),
+                Step::Err(io::ErrorKind::TimedOut),
+                Step::Err(io::ErrorKind::Interrupted),
+                Step::Bytes(wire1[3..4].to_vec()),
+                // Split payload across WouldBlock, then deliver rest of msg1 + prefix of msg2.
+                Step::Bytes(wire1[4..split_payload].to_vec()),
+                Step::Err(io::ErrorKind::WouldBlock),
+                Step::Bytes([&wire1[split_payload..], &wire2[0..2]].concat()),
+                Step::Err(io::ErrorKind::TimedOut),
+                Step::Bytes(wire2[2..].to_vec()),
+            ]),
+        };
+
+        let mut frame_reader = HelperFrameReader::new();
+
+        // Poll 1: WouldBlock after 1 header byte (retained).
+        let e1 = frame_reader
+            .read_frame::<_, OcHelperRequest>(&mut reader)
+            .unwrap_err();
+        assert_eq!(e1.kind(), io::ErrorKind::WouldBlock);
+        assert!(frame_reader.has_partial_frame());
+
+        // Poll 2: TimedOut after 3 header bytes (retained).
+        let e2 = frame_reader
+            .read_frame::<_, OcHelperRequest>(&mut reader)
+            .unwrap_err();
+        assert_eq!(e2.kind(), io::ErrorKind::TimedOut);
+        assert!(frame_reader.has_partial_frame());
+
+        // Poll 3: Interrupted retried internally, header completed, partial payload read, then WouldBlock.
+        let e3 = frame_reader
+            .read_frame::<_, OcHelperRequest>(&mut reader)
+            .unwrap_err();
+        assert_eq!(e3.kind(), io::ErrorKind::WouldBlock);
+        assert!(frame_reader.has_partial_frame());
+
+        // Poll 4: Remainder of msg1 completes cleanly WITHOUT consuming wire2[0..2]!
+        let got1: OcHelperRequest = frame_reader.read_frame(&mut reader).unwrap();
+        assert_eq!(got1, msg1);
+        assert!(!frame_reader.has_partial_frame());
+
+        // Poll 5: Reads wire2[0..2] then hits TimedOut.
+        let e5 = frame_reader
+            .read_frame::<_, OcHelperRequest>(&mut reader)
+            .unwrap_err();
+        assert_eq!(e5.kind(), io::ErrorKind::TimedOut);
+        assert!(frame_reader.has_partial_frame());
+
+        // Poll 6: Remainder of msg2 completes cleanly!
+        let got2: OcHelperRequest = frame_reader.read_frame(&mut reader).unwrap();
+        assert_eq!(got2, msg2);
+        assert!(!frame_reader.has_partial_frame());
     }
 }

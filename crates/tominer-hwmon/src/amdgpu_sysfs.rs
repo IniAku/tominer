@@ -283,6 +283,67 @@ impl AmdSysfsDevice {
         self.read_sensors_with(&RealSysfsIo)
     }
 
+    /// Counts distinct fan channels exposed under `hwmon` (`pwm{N}` or `fan{N}_input`).
+    /// Returns `0` for passive/fanless GPUs.
+    pub fn count_fans(&self) -> u32 {
+        let Some(ref hwmon) = self.hwmon_dir else {
+            return 0;
+        };
+        let Ok(entries) = fs::read_dir(hwmon) else {
+            return 0;
+        };
+        let mut indices = std::collections::BTreeSet::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if let Some(rest) = name.strip_prefix("pwm") {
+                if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(idx) = rest.parse::<u32>() {
+                        if idx > 0 {
+                            indices.insert(idx);
+                        }
+                    }
+                }
+            } else if let Some(rest) = name
+                .strip_prefix("fan")
+                .and_then(|s| s.strip_suffix("_input"))
+            {
+                if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(idx) = rest.parse::<u32>() {
+                        if idx > 0 {
+                            indices.insert(idx);
+                        }
+                    }
+                }
+            }
+        }
+        indices.len() as u32
+    }
+
+    /// Reads `(default_w, min_w, max_w)` power limits directly from `hwmon` sysfs.
+    pub fn read_power_limits_w(&self) -> (Option<f32>, Option<f32>, Option<f32>) {
+        self.read_power_limits_w_with(&RealSysfsIo)
+    }
+
+    /// Reads `(default_w, min_w, max_w)` power limits using `io`.
+    pub fn read_power_limits_w_with(
+        &self,
+        io: &dyn SysfsIo,
+    ) -> (Option<f32>, Option<f32>, Option<f32>) {
+        let Some(ref hwmon) = self.hwmon_dir else {
+            return (None, None, None);
+        };
+        let def_w = read_u64_opt(io, &hwmon.join("power1_cap_default"))
+            .map(|uw| uw as f32 / 1_000_000.0);
+        let min_w =
+            read_u64_opt(io, &hwmon.join("power1_cap_min")).map(|uw| uw as f32 / 1_000_000.0);
+        let max_w =
+            read_u64_opt(io, &hwmon.join("power1_cap_max")).map(|uw| uw as f32 / 1_000_000.0);
+        (def_w, min_w, max_w)
+    }
+
     /// Reads all available unprivileged sensors using the provided [`SysfsIo`].
     pub fn read_sensors_with(&self, io: &dyn SysfsIo) -> AmdSysfsSample {
         let mut sample = AmdSysfsSample {
@@ -302,9 +363,19 @@ impl AmdSysfsDevice {
             }
 
             // Note: pwm1 == 0 && fan1_input == 0 means 0 RPM zero-fan mode (valid 0%, not null).
+            // Raw PWM readings > 255 are out-of-range driver glitches and yield None (null).
             if let Some(pwm) = read_u64_opt(io, &hwmon.join("pwm1")) {
-                let pct = ((pwm as f32 * 100.0) / 255.0).round().clamp(0.0, 100.0) as u8;
-                sample.fan_pct = Some(pct);
+                if pwm <= 255 {
+                    let pct = ((pwm as f32 * 100.0) / 255.0).round().clamp(0.0, 100.0) as u8;
+                    sample.fan_pct = Some(pct);
+                } else {
+                    tracing::warn!(
+                        "AMD device {} rejected implausible pwm1={} (> 255) -> null",
+                        self.pci_bus_id,
+                        pwm
+                    );
+                    sample.missing_fields.push("fan_pct".to_string());
+                }
             }
             if let Some(rpm) = read_u64_opt(io, &hwmon.join("fan1_input")) {
                 sample.fan_rpm = u32::try_from(rpm).ok();
@@ -685,6 +756,47 @@ mod tests {
         assert_eq!(s.core_clock_mhz, Some(2150));
         assert_eq!(s.mem_clock_mhz, Some(500));
         assert!(s.missing_fields.contains(&"power_w".to_string()));
+        assert_eq!(d.count_fans(), 1);
+    }
+
+    #[test]
+    fn pwm1_above_255_returns_none_and_passive_card_reports_zero_fans() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev_dir = tmp.path().join("card0/device");
+        let hwmon_dir = dev_dir.join("hwmon/hwmon0");
+        fs::create_dir_all(&hwmon_dir).unwrap();
+
+        fs::write(
+            dev_dir.join("uevent"),
+            "DRIVER=amdgpu\nPCI_SLOT_NAME=0000:0a:00.0\n",
+        )
+        .unwrap();
+        fs::write(dev_dir.join("vendor"), "0x1002\n").unwrap();
+        fs::write(dev_dir.join("device"), "0x744c\n").unwrap();
+        fs::write(hwmon_dir.join("temp1_input"), "50000\n").unwrap();
+        fs::write(hwmon_dir.join("power1_average"), "150000000\n").unwrap();
+
+        // Passive card: no pwm* or fan*_input files -> 0 fans.
+        let devs = discover_amd_devices_at(tmp.path());
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].count_fans(), 0);
+
+        // Out-of-range pwm1 > 255 must yield None (null), never clamp to Some(100).
+        fs::write(hwmon_dir.join("pwm1"), "256\n").unwrap();
+        let s_oob = devs[0].read_sensors();
+        assert_eq!(s_oob.fan_pct, None);
+        assert!(s_oob.missing_fields.contains(&"fan_pct".to_string()));
+
+        // Exact upper bound pwm1 == 255 yields Some(100).
+        fs::write(hwmon_dir.join("pwm1"), "255\n").unwrap();
+        let s_max = devs[0].read_sensors();
+        assert_eq!(s_max.fan_pct, Some(100));
+
+        // Multiple fan channels (pwm1 + fan1_input + pwm2) deduplicate to 2 fans.
+        fs::write(hwmon_dir.join("fan1_input"), "1800\n").unwrap();
+        fs::write(hwmon_dir.join("pwm2"), "128\n").unwrap();
+        fs::write(hwmon_dir.join("pwm1_enable"), "2\n").unwrap();
+        assert_eq!(devs[0].count_fans(), 2);
     }
 
     #[derive(Default)]
