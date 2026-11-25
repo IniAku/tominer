@@ -770,6 +770,7 @@ pub fn build_cuda_bundle(
                 .arg("cuda")
                 .arg("--cuda-device-only")
                 .arg(format!("--cuda-gpu-arch={clang_arch}"))
+                .arg("--cuda-path=/nonexistent")
                 .arg("-S")
                 .arg("-O3")
                 .arg("-std=c++17")

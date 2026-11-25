@@ -12,10 +12,10 @@ namespace tominer {
 namespace pearl {
 
 // Padded 32-byte seed labels ("A_tensor\0..." and "B_tensor\0...") as 8 little-endian u32 words.
-static constexpr uint32_t SEED_LABEL_A_WORDS[8] = {
+static __device__ constexpr uint32_t SEED_LABEL_A_WORDS[8] = {
     0x65745F41u, 0x726F736Eu, 0u, 0u, 0u, 0u, 0u, 0u
 };
-static constexpr uint32_t SEED_LABEL_B_WORDS[8] = {
+static __device__ constexpr uint32_t SEED_LABEL_B_WORDS[8] = {
     0x65745F42u, 0x726F736Eu, 0u, 0u, 0u, 0u, 0u, 0u
 };
 

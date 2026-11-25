@@ -92,7 +92,7 @@ void prl_compact_basis_b(
     }
 
     __shared__ uint32_t s_seed[8];
-    __shared__ uint8_t  s_ub[128][132];
+    alignas(16) __shared__ uint8_t  s_ub[128][132];
     uint32_t tid = threadIdx.x;
     if (tid < 8u) {
         s_seed[tid] = b_noise_seed_words[tid];
@@ -202,26 +202,38 @@ __device__ __forceinline__ uint32_t schedule_phase_obj_sub(
     uint32_t       sub_pos,
     uint32_t       sub_val
 ) {
-    uint64_t seen_p_lo = 0ull, seen_p_hi = 0ull;
-    uint64_t seen_q_lo = 0ull, seen_q_hi = 0ull;
+    uint32_t sp0 = 0u, sp1 = 0u, sp2 = 0u, sp3 = 0u;
+    uint32_t sq0 = 0u, sq1 = 0u, sq2 = 0u, sq3 = 0u;
     uint32_t pc_pack = 0u;
     uint32_t qc_pack = 0u;
     const uint32_t base = ph << 3;
-    #pragma unroll
+    #pragma unroll 1
     for (uint32_t i = 0u; i < 8u; ++i) {
         uint32_t pos  = base + i;
         uint32_t idx  = (pos == sub_pos) ? sub_val : static_cast<uint32_t>(s_perm[pos]);
         uint32_t pair = static_cast<uint32_t>(s_pairs[idx]);
         uint32_t p    = pair & 127u;
         uint32_t q    = (pair >> 8) & 127u;
-        uint64_t pbit = 1ull << (p & 63u);
-        uint64_t qbit = 1ull << (q & 63u);
-        bool p_new = (p < 64u) ? ((seen_p_lo & pbit) == 0ull) : ((seen_p_hi & pbit) == 0ull);
-        bool q_new = (q < 64u) ? ((seen_q_lo & qbit) == 0ull) : ((seen_q_hi & qbit) == 0ull);
-        if (p < 64u) seen_p_lo |= pbit; else seen_p_hi |= pbit;
-        if (q < 64u) seen_q_lo |= qbit; else seen_q_hi |= qbit;
-        if (p_new) pc_pack += 1u << ((p & 7u) << 2);
-        if (q_new) qc_pack += 1u << ((q & 7u) << 2);
+        uint32_t pbit = 1u << (p & 31u);
+        uint32_t qbit = 1u << (q & 31u);
+        uint32_t pword = p >> 5;
+        uint32_t qword = q >> 5;
+        uint32_t spw = (pword == 0u) ? sp0 : ((pword == 1u) ? sp1 : ((pword == 2u) ? sp2 : sp3));
+        uint32_t sqw = (qword == 0u) ? sq0 : ((qword == 1u) ? sq1 : ((qword == 2u) ? sq2 : sq3));
+        if ((spw & pbit) == 0u) {
+            pc_pack += 1u << ((p & 7u) << 2);
+        }
+        if ((sqw & qbit) == 0u) {
+            qc_pack += 1u << ((q & 7u) << 2);
+        }
+        sp0 |= (pword == 0u) ? pbit : 0u;
+        sp1 |= (pword == 1u) ? pbit : 0u;
+        sp2 |= (pword == 2u) ? pbit : 0u;
+        sp3 |= (pword == 3u) ? pbit : 0u;
+        sq0 |= (qword == 0u) ? qbit : 0u;
+        sq1 |= (qword == 1u) ? qbit : 0u;
+        sq2 |= (qword == 2u) ? qbit : 0u;
+        sq3 |= (qword == 3u) ? qbit : 0u;
     }
     uint32_t mp = 0u;
     uint32_t mq = 0u;
@@ -401,19 +413,23 @@ void prl_compact_schedule_b(
 
     // Pass 2: 3-round 128-thread parallel bijection-preserving smooth swap polish on U_B.
     const uint32_t my_ph = tid >> 3;
+    #pragma unroll 1
     for (uint32_t round = 0u; round < 3u; ++round) {
         if (tid == 0u) {
             s_improved = 0u;
         }
         __syncthreads();
+        #pragma unroll 1
         for (uint32_t a = 0u; a < 128u; ++a) {
             uint32_t ph1 = a >> 3;
             uint32_t key = 0u;
+            uint32_t o1  = 0u;
+            uint32_t o2  = 0u;
             if (my_ph != ph1) {
                 uint32_t ta = static_cast<uint32_t>(s_perm[a]);
                 uint32_t tb = static_cast<uint32_t>(s_perm[tid]);
-                uint32_t o1 = schedule_phase_obj_sub(s_pairs, s_perm, ph1, a, tb);
-                uint32_t o2 = schedule_phase_obj_sub(s_pairs, s_perm, my_ph, tid, ta);
+                o1 = schedule_phase_obj_sub(s_pairs, s_perm, ph1, a, tb);
+                o2 = schedule_phase_obj_sub(s_pairs, s_perm, my_ph, tid, ta);
                 int32_t gain = static_cast<int32_t>(s_ph_obj[ph1] + s_ph_obj[my_ph])
                              - static_cast<int32_t>(o1 + o2);
                 if (gain > 0) {
@@ -421,15 +437,16 @@ void prl_compact_schedule_b(
                 }
             }
             uint32_t best = block128_max_u32(key, tid, s_wmax);
-            if (best != 0u && tid == 0u) {
+            if (best != 0u) {
                 uint32_t best_b = 127u - (best & 255u);
-                uint32_t ph2    = best_b >> 3;
-                uint8_t  ta     = s_perm[a];
-                s_perm[a]       = s_perm[best_b];
-                s_perm[best_b]  = ta;
-                s_ph_obj[ph1]   = schedule_phase_obj_sub(s_pairs, s_perm, ph1, 128u, 0u);
-                s_ph_obj[ph2]   = schedule_phase_obj_sub(s_pairs, s_perm, ph2, 128u, 0u);
-                s_improved      = 1u;
+                if (tid == best_b) {
+                    uint8_t ta     = s_perm[a];
+                    s_perm[a]      = s_perm[best_b];
+                    s_perm[best_b] = ta;
+                    s_ph_obj[ph1]  = o1;
+                    s_ph_obj[my_ph] = o2;
+                    s_improved     = 1u;
+                }
             }
             __syncthreads();
         }
@@ -472,7 +489,7 @@ void prl_compact_basis_a(
     }
 
     __shared__ uint32_t s_seed[8];
-    __shared__ uint8_t  s_ua[128][132];
+    alignas(16) __shared__ uint8_t  s_ua[128][132];
     uint32_t tid = threadIdx.x;
     if (tid < 8u) {
         s_seed[tid] = a_noise_seeds_words[(nonce_idx << 3) + tid];
@@ -629,23 +646,27 @@ void prl_compact_schedule_joint(
     }
     __syncthreads();
 
-    // 3-round 128-thread parallel joint `(3 * U_B + 1 * U_A)` smooth swap polish (bijection on 0..127).
+    // Up to 3-round 128-thread parallel joint `(3 * U_B + U_A)` smooth swap polish (bijection on 0..127).
     const uint32_t my_ph = tid >> 3;
+    #pragma unroll 1
     for (uint32_t round = 0u; round < 3u; ++round) {
         if (tid == 0u) {
             s_improved = 0u;
         }
         __syncthreads();
+        #pragma unroll 1
         for (uint32_t a = 0u; a < 128u; ++a) {
             uint32_t ph1 = a >> 3;
             uint32_t key = 0u;
+            uint32_t o1  = 0u;
+            uint32_t o2  = 0u;
             if (my_ph != ph1) {
                 uint32_t ta = static_cast<uint32_t>(s_perm[a]);
                 uint32_t tb = static_cast<uint32_t>(s_perm[tid]);
-                uint32_t o1 = schedule_phase_obj_sub(s_pb, s_perm, ph1, a, tb) * 3u
-                            + schedule_phase_obj_sub(s_pa, s_perm, ph1, a, tb);
-                uint32_t o2 = schedule_phase_obj_sub(s_pb, s_perm, my_ph, tid, ta) * 3u
-                            + schedule_phase_obj_sub(s_pa, s_perm, my_ph, tid, ta);
+                o1 = schedule_phase_obj_sub(s_pb, s_perm, ph1, a, tb) * 3u
+                   + schedule_phase_obj_sub(s_pa, s_perm, ph1, a, tb);
+                o2 = schedule_phase_obj_sub(s_pb, s_perm, my_ph, tid, ta) * 3u
+                   + schedule_phase_obj_sub(s_pa, s_perm, my_ph, tid, ta);
                 int32_t gain = static_cast<int32_t>(s_ph_obj[ph1] + s_ph_obj[my_ph])
                              - static_cast<int32_t>(o1 + o2);
                 if (gain > 0) {
@@ -653,17 +674,16 @@ void prl_compact_schedule_joint(
                 }
             }
             uint32_t best = block128_max_u32(key, tid, s_wmax);
-            if (best != 0u && tid == 0u) {
+            if (best != 0u) {
                 uint32_t best_b = 127u - (best & 255u);
-                uint32_t ph2    = best_b >> 3;
-                uint8_t  ta     = s_perm[a];
-                s_perm[a]       = s_perm[best_b];
-                s_perm[best_b]  = ta;
-                s_ph_obj[ph1]   = schedule_phase_obj_sub(s_pb, s_perm, ph1, 128u, 0u) * 3u
-                                + schedule_phase_obj_sub(s_pa, s_perm, ph1, 128u, 0u);
-                s_ph_obj[ph2]   = schedule_phase_obj_sub(s_pb, s_perm, ph2, 128u, 0u) * 3u
-                                + schedule_phase_obj_sub(s_pa, s_perm, ph2, 128u, 0u);
-                s_improved      = 1u;
+                if (tid == best_b) {
+                    uint8_t ta      = s_perm[a];
+                    s_perm[a]       = s_perm[best_b];
+                    s_perm[best_b]  = ta;
+                    s_ph_obj[ph1]   = o1;
+                    s_ph_obj[my_ph] = o2;
+                    s_improved      = 1u;
+                }
             }
             __syncthreads();
         }
@@ -706,6 +726,45 @@ void prl_compact_schedule_joint(
 //   - `FOLD_MODE`: `0` = pure GEMM (Stages 1 & 2), `1` = Stage 0 (`acc[4..7]` fold + `jp` RMW),
 //                  `2` = Stage 3 (`acc[0..3]` fold into `fold0, fold1`).
 // ---------------------------------------------------------------------------
+#if TOMINER_COMPACT128_USE_LDSM_B8
+// Single-LOP3 step helper (`sm_120a`): spreads fold<k> (`12` LOP3s across `12` IMMAs) into unified `fold0`.
+template <uint32_t SLOT, bool IS_INIT, uint32_t OP_IDX>
+__device__ __forceinline__ void fold_24_lop3_1op(
+    const int32_t acc[6][8][4], uint32_t& f0, uint32_t& f1, uint32_t& out
+) {
+    using tominer::mma::lop3_xor3;
+    if constexpr (OP_IDX == 0u) {
+        if constexpr (IS_INIT) {
+            f0 = static_cast<uint32_t>(acc[0][SLOT][0]) ^ static_cast<uint32_t>(acc[0][SLOT][1]);
+        } else {
+            f0 = lop3_xor3(out, static_cast<uint32_t>(acc[0][SLOT][0]), static_cast<uint32_t>(acc[0][SLOT][1]));
+        }
+    } else if constexpr (OP_IDX == 1u) {
+        f1 = lop3_xor3(static_cast<uint32_t>(acc[0][SLOT][2]), static_cast<uint32_t>(acc[0][SLOT][3]), static_cast<uint32_t>(acc[1][SLOT][0]));
+    } else if constexpr (OP_IDX == 2u) {
+        f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[1][SLOT][1]), static_cast<uint32_t>(acc[1][SLOT][2]));
+    } else if constexpr (OP_IDX == 3u) {
+        f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[1][SLOT][3]), static_cast<uint32_t>(acc[2][SLOT][0]));
+    } else if constexpr (OP_IDX == 4u) {
+        f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[2][SLOT][1]), static_cast<uint32_t>(acc[2][SLOT][2]));
+    } else if constexpr (OP_IDX == 5u) {
+        f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[2][SLOT][3]), static_cast<uint32_t>(acc[3][SLOT][0]));
+    } else if constexpr (OP_IDX == 6u) {
+        f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[3][SLOT][1]), static_cast<uint32_t>(acc[3][SLOT][2]));
+    } else if constexpr (OP_IDX == 7u) {
+        f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[3][SLOT][3]), static_cast<uint32_t>(acc[4][SLOT][0]));
+    } else if constexpr (OP_IDX == 8u) {
+        f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[4][SLOT][1]), static_cast<uint32_t>(acc[4][SLOT][2]));
+    } else if constexpr (OP_IDX == 9u) {
+        f1 = lop3_xor3(f1, static_cast<uint32_t>(acc[4][SLOT][3]), static_cast<uint32_t>(acc[5][SLOT][0]));
+    } else if constexpr (OP_IDX == 10u) {
+        f0 = lop3_xor3(f0, static_cast<uint32_t>(acc[5][SLOT][1]), static_cast<uint32_t>(acc[5][SLOT][2]));
+    } else {
+        out = lop3_xor3(f0, f1, static_cast<uint32_t>(acc[5][SLOT][3]));
+    }
+}
+#endif
+
 template <uint32_t CUR_OFF, uint32_t NXT_OFF, uint32_t SCHED_OFF, uint32_t FOLD_MODE>
 __device__ __forceinline__ void k32_step_1x8_t(
     int32_t  acc[6][8][4],
@@ -731,7 +790,10 @@ __device__ __forceinline__ void k32_step_1x8_t(
 #endif
     uint32_t bf2[2], bf3[2], bf4[2], bf5[2];
     uint32_t tf0 = 0u, tf1 = 0u;
-    uint32_t jp_addr = 0u, old_jp = 0u;
+    uint32_t old_jp = 0u;
+#if !TOMINER_COMPACT128_USE_LDSM_B8
+    uint32_t jp_addr = 0u;
+#endif
 
     // ── slot = 0: FIRE `IMMA[0..1][0]` IMMEDIATELY on cycle 0 after BAR.SYNC! ──
     mma_m16n8k32_s8_inplace(acc[0][0][0], acc[0][0][1], acc[0][0][2], acc[0][0][3], my_a[0], my_a[1], my_a[2], my_a[3], bf01[0][0], bf01[0][1]);
@@ -747,8 +809,13 @@ __device__ __forceinline__ void k32_step_1x8_t(
     mma_m16n8k32_s8_inplace(acc[2][0][0], acc[2][0][1], acc[2][0][2], acc[2][0][3], my_a[0], my_a[1], my_a[2], my_a[3], bf2[0], bf2[1]);
     mma_m16n8k32_s8_inplace(acc[3][0][0], acc[3][0][1], acc[3][0][2], acc[3][0][3], my_a[0], my_a[1], my_a[2], my_a[3], bf3[0], bf3[1]);
 
-    // ── slot = 1: pure GEMM (0 LOP3!) hiding `LDSM<32>` behind 6 full IMMAs (`192+` cycles!) ──
+    // ── slot = 1: hide `LDSM<32>` behind 6 full IMMAs (`192+` cyc); on `sm_120a`, start unified `fold0` early ──
     mma_m16n8k32_s8_inplace(acc[0][1][0], acc[0][1][1], acc[0][1][2], acc[0][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[0][0], bf01[0][1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 1u) {
+        old_jp = lds_u32_imm<0u>(jp_tid_base + (((sl - 1u) & 15u) << 10));
+    }
+#endif
     mma_m16n8k32_s8_inplace(acc[1][1][0], acc[1][1][1], acc[1][1][2], acc[1][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[1][0], bf01[1][1]);
     mma_m16n8k32_s8_inplace(acc[2][1][0], acc[2][1][1], acc[2][1][2], acc[2][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf2[0], bf2[1]);
     mma_m16n8k32_s8_inplace(acc[3][1][0], acc[3][1][1], acc[3][1][2], acc[3][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf3[0], bf3[1]);
@@ -759,17 +826,38 @@ __device__ __forceinline__ void k32_step_1x8_t(
     // `my_a` is NOW DEAD -> load `af_nxt` (slot 2) into freed regs, hidden behind `mma[4..5][1]`!
     uint4 af_nxt = lds_u32x4_pinned_imm<CUR_OFF>(a_cur ^ 0x400u);
     mma_m16n8k32_s8_inplace(acc[4][1][0], acc[4][1][1], acc[4][1][2], acc[4][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_1op<0u, true, 0u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) {
+        fold0 = rotl32(old_jp, 13u) ^ fold0;
+        fold_24_lop3_1op<4u, false, 0u>(acc, tf0, tf1, fold0);
+    }
+#endif
     mma_m16n8k32_s8_inplace(acc[5][1][0], acc[5][1][1], acc[5][1][2], acc[5][1][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_1op<0u, true, 1u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_1op<4u, false, 1u>(acc, tf0, tf1, fold0); }
+#endif
 
-    // ── slot = 2: `nxt_s` had `12` full IMMAs (`384+` cyc -> L2-proof!) -> issue `LDSM(nxt_A)` + fold<0/4> ──
+    // ── slot = 2: `nxt_s` had `12` full IMMAs (`384+` cyc -> L2-proof!) -> issue `LDSM(nxt_A)` + fold ──
     af_cur = af_nxt;
     af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur ^ 0x600u);
     mma_m16n8k32_s8_inplace(acc[0][2][0], acc[0][2][1], acc[0][2][2], acc[0][2][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[0][0], bf01[0][1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_1op<0u, true, 2u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_1op<4u, false, 2u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<0u, true, 0u>(acc, tf0, tf1, fold0); }
     else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<4u, false, 0u>(acc, tf0, tf1, fold0); }
+#endif
     mma_m16n8k32_s8_inplace(acc[1][2][0], acc[1][2][1], acc[1][2][2], acc[1][2][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[1][0], bf01[1][1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_1op<0u, true, 3u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_1op<4u, false, 3u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<0u, true, 1u>(acc, tf0, tf1, fold0); }
     else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<4u, false, 1u>(acc, tf0, tf1, fold0); }
+#endif
     {
         uint32_t nxt_pa = ua_w_base + (nxt_s.x & 0xFFFFu);
         uint32_t nxt_qa = ua_w_base + (nxt_s.x >> 16);
@@ -777,102 +865,241 @@ __device__ __forceinline__ void k32_step_1x8_t(
         ldsm_16x32_imm<0u>(q0, q1, q2, q3, nxt_qa);
     }
     mma_m16n8k32_s8_inplace(acc[2][2][0], acc[2][2][1], acc[2][2][2], acc[2][2][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf2[0], bf2[1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_1op<0u, true, 4u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_1op<4u, false, 4u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<0u, true, 2u>(acc, tf0, tf1, fold0); }
     else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<4u, false, 2u>(acc, tf0, tf1, fold0); }
+#endif
     mma_m16n8k32_s8_inplace(acc[3][2][0], acc[3][2][1], acc[3][2][2], acc[3][2][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf3[0], bf3[1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_1op<0u, true, 5u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_1op<4u, false, 5u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<0u, true, 3u>(acc, tf0, tf1, fold0); }
     else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<4u, false, 3u>(acc, tf0, tf1, fold0); }
+#endif
     mma_m16n8k32_s8_inplace(acc[4][2][0], acc[4][2][1], acc[4][2][2], acc[4][2][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_1op<0u, true, 6u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_1op<4u, false, 6u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<0u, true, 4u>(acc, tf0, tf1, fold0); }
     else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<4u, false, 4u>(acc, tf0, tf1, fold0); }
+#endif
     mma_m16n8k32_s8_inplace(acc[5][2][0], acc[5][2][1], acc[5][2][2], acc[5][2][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_1op<0u, true, 7u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_1op<4u, false, 7u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<0u, true, 5u>(acc, tf0, tf1, fold0); }
     else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<4u, false, 5u>(acc, tf0, tf1, fold0); }
+#endif
 
-    // ── slot = 3: `LDSM(nxt_A)` hidden behind 7 full IMMAs -> `finish_diff(my_a)` + `STS(nxt_A)` + fold<1/5> ──
+    // ── slot = 3: `LDSM(nxt_A)` hidden behind 7 full IMMAs -> `finish_diff(my_a)` + `STS(nxt_A)` + fold ──
     af_cur = af_nxt;
     af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur ^ 0x800u);
     mma_m16n8k32_s8_inplace(acc[0][3][0], acc[0][3][1], acc[0][3][2], acc[0][3][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[0][0], bf01[0][1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_1op<0u, true, 8u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_1op<4u, false, 8u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<1u, true, 0u>(acc, tf0, tf1, fold1); }
     else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<5u, false, 0u>(acc, tf0, tf1, fold1); }
+#endif
     mma_m16n8k32_s8_inplace(acc[1][3][0], acc[1][3][1], acc[1][3][2], acc[1][3][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[1][0], bf01[1][1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_1op<0u, true, 9u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_1op<4u, false, 9u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<1u, true, 1u>(acc, tf0, tf1, fold1); }
     else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<5u, false, 1u>(acc, tf0, tf1, fold1); }
+#endif
     mma_m16n8k32_s8_inplace(acc[2][3][0], acc[2][3][1], acc[2][3][2], acc[2][3][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf2[0], bf2[1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_1op<0u, true, 10u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_1op<4u, false, 10u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<1u, true, 2u>(acc, tf0, tf1, fold1); }
     else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<5u, false, 2u>(acc, tf0, tf1, fold1); }
+#endif
     finish_diff_half(my_a[0], my_a[1], p0, p1, q0, q1);
     mma_m16n8k32_s8_inplace(acc[3][3][0], acc[3][3][1], acc[3][3][2], acc[3][3][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf3[0], bf3[1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_1op<0u, true, 11u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_1op<4u, false, 11u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<1u, true, 3u>(acc, tf0, tf1, fold1); }
     else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<5u, false, 3u>(acc, tf0, tf1, fold1); }
+#endif
     finish_diff_half(my_a[2], my_a[3], p2, p3, q2, q3);
     mma_m16n8k32_s8_inplace(acc[4][3][0], acc[4][3][1], acc[4][3][2], acc[4][3][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
     sts_u32x4_imm<NXT_OFF>(a_nxt_base, my_a[0], my_a[1], my_a[2], my_a[3]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_1op<1u, false, 0u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_1op<5u, false, 0u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<1u, true, 4u>(acc, tf0, tf1, fold1); }
     else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<5u, false, 4u>(acc, tf0, tf1, fold1); }
+#endif
     mma_m16n8k32_s8_inplace(acc[5][3][0], acc[5][3][1], acc[5][3][2], acc[5][3][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_1op<1u, false, 1u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_1op<5u, false, 1u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<1u, true, 5u>(acc, tf0, tf1, fold1); }
     else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<5u, false, 5u>(acc, tf0, tf1, fold1); }
+#endif
 
-    // ── slot = 4: interleaved fold<2/6> + Stage 0 `old_jp` prefetch (`p, q` are dead -> 0 peak reg cost!) ──
+    // ── slot = 4: interleaved fold (+ `!LDSM_B8` Stage 0 `old_jp` prefetch) ──
     af_cur = af_nxt;
     af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur ^ 0xA00u);
     mma_m16n8k32_s8_inplace(acc[0][4][0], acc[0][4][1], acc[0][4][2], acc[0][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[0][0], bf01[0][1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<1u, false, 1u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<5u, false, 1u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 1u) {
         jp_addr = jp_tid_base + (((sl - 1u) & 15u) << 10);
         old_jp  = lds_u32_imm<0u>(jp_addr);
     }
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<2u, false, 0u>(acc, tf0, tf1, fold0); }
     else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<6u, false, 0u>(acc, tf0, tf1, fold0); }
+#endif
     mma_m16n8k32_s8_inplace(acc[1][4][0], acc[1][4][1], acc[1][4][2], acc[1][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[1][0], bf01[1][1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<1u, false, 2u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<5u, false, 2u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<2u, false, 1u>(acc, tf0, tf1, fold0); }
     else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<6u, false, 1u>(acc, tf0, tf1, fold0); }
+#endif
     mma_m16n8k32_s8_inplace(acc[2][4][0], acc[2][4][1], acc[2][4][2], acc[2][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf2[0], bf2[1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<1u, false, 3u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<5u, false, 3u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<2u, false, 2u>(acc, tf0, tf1, fold0); }
     else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<6u, false, 2u>(acc, tf0, tf1, fold0); }
+#endif
     mma_m16n8k32_s8_inplace(acc[3][4][0], acc[3][4][1], acc[3][4][2], acc[3][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf3[0], bf3[1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<1u, false, 4u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<5u, false, 4u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<2u, false, 3u>(acc, tf0, tf1, fold0); }
     else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<6u, false, 3u>(acc, tf0, tf1, fold0); }
+#endif
     mma_m16n8k32_s8_inplace(acc[4][4][0], acc[4][4][1], acc[4][4][2], acc[4][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<1u, false, 5u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<5u, false, 5u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<2u, false, 4u>(acc, tf0, tf1, fold0); }
     else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<6u, false, 4u>(acc, tf0, tf1, fold0); }
+#endif
     mma_m16n8k32_s8_inplace(acc[5][4][0], acc[5][4][1], acc[5][4][2], acc[5][4][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<2u, false, 0u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<6u, false, 0u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<2u, false, 5u>(acc, tf0, tf1, fold0); }
     else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<6u, false, 5u>(acc, tf0, tf1, fold0); }
+#endif
 
-    // ── slot = 5: interleaved fold<3/7> + Stage 0 zero-stall `jp` STS (old_jp had 12 full IMMAs!) ──
+    // ── slot = 5: interleaved fold (+ `!LDSM_B8` Stage 0 zero-stall `jp` STS) ──
     af_cur = af_nxt;
     af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur ^ 0xC00u);
     mma_m16n8k32_s8_inplace(acc[0][5][0], acc[0][5][1], acc[0][5][2], acc[0][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[0][0], bf01[0][1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<2u, false, 1u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<6u, false, 1u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<3u, false, 0u>(acc, tf0, tf1, fold1); }
     else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<7u, false, 0u>(acc, tf0, tf1, fold1); }
+#endif
     mma_m16n8k32_s8_inplace(acc[1][5][0], acc[1][5][1], acc[1][5][2], acc[1][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[1][0], bf01[1][1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<2u, false, 2u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<6u, false, 2u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<3u, false, 1u>(acc, tf0, tf1, fold1); }
     else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<7u, false, 1u>(acc, tf0, tf1, fold1); }
+#endif
     mma_m16n8k32_s8_inplace(acc[2][5][0], acc[2][5][1], acc[2][5][2], acc[2][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf2[0], bf2[1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<2u, false, 3u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<6u, false, 3u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<3u, false, 2u>(acc, tf0, tf1, fold1); }
     else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<7u, false, 2u>(acc, tf0, tf1, fold1); }
+#endif
     mma_m16n8k32_s8_inplace(acc[3][5][0], acc[3][5][1], acc[3][5][2], acc[3][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf3[0], bf3[1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<2u, false, 4u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<6u, false, 4u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<3u, false, 3u>(acc, tf0, tf1, fold1); }
     else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<7u, false, 3u>(acc, tf0, tf1, fold1); }
+#endif
     mma_m16n8k32_s8_inplace(acc[4][5][0], acc[4][5][1], acc[4][5][2], acc[4][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<2u, false, 5u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<6u, false, 5u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<3u, false, 4u>(acc, tf0, tf1, fold1); }
     else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<7u, false, 4u>(acc, tf0, tf1, fold1); }
+#endif
     mma_m16n8k32_s8_inplace(acc[5][5][0], acc[5][5][1], acc[5][5][2], acc[5][5][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<3u, false, 0u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<7u, false, 0u>(acc, tf0, tf1, fold0); }
+#else
     if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<3u, false, 5u>(acc, tf0, tf1, fold1); }
     else if constexpr (FOLD_MODE == 1u) {
         fold_24_lop3_step<7u, false, 5u>(acc, tf0, tf1, fold1);
         sts_u32_imm<0u>(jp_addr, lop3_xor3(rotl32(old_jp, 13u), fold0, fold1));
     }
+#endif
 
     // ── slot = 6: finish all 6 IMMAs so `af_6` DIES BEFORE `LDSM(nxt_B, 0)` (-4 peak GPRs!) ──
     af_cur = af_nxt;
+#if !TOMINER_COMPACT128_USE_LDSM_B8
     af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur ^ 0xE00u);
+#endif
     mma_m16n8k32_s8_inplace(acc[0][6][0], acc[0][6][1], acc[0][6][2], acc[0][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[0][0], bf01[0][1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<3u, false, 1u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<7u, false, 1u>(acc, tf0, tf1, fold0); }
+    else { af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur ^ 0xE00u); }
+#endif
     mma_m16n8k32_s8_inplace(acc[1][6][0], acc[1][6][1], acc[1][6][2], acc[1][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf01[1][0], bf01[1][1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<3u, false, 2u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<7u, false, 2u>(acc, tf0, tf1, fold0); }
+#endif
     mma_m16n8k32_s8_inplace(acc[2][6][0], acc[2][6][1], acc[2][6][2], acc[2][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf2[0], bf2[1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<3u, false, 3u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<7u, false, 3u>(acc, tf0, tf1, fold0); }
+#endif
     mma_m16n8k32_s8_inplace(acc[3][6][0], acc[3][6][1], acc[3][6][2], acc[3][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf3[0], bf3[1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) { fold_24_lop3_step<3u, false, 4u>(acc, tf0, tf1, fold0); }
+    else if constexpr (FOLD_MODE == 1u) { fold_24_lop3_step<7u, false, 4u>(acc, tf0, tf1, fold0); }
+#endif
     mma_m16n8k32_s8_inplace(acc[4][6][0], acc[4][6][1], acc[4][6][2], acc[4][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf4[0], bf4[1]);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+    if constexpr (FOLD_MODE == 2u) {
+        fold_24_lop3_step<3u, false, 5u>(acc, tf0, tf1, fold0);
+        af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur ^ 0xE00u);
+    } else if constexpr (FOLD_MODE == 1u) {
+        fold_24_lop3_step<7u, false, 5u>(acc, tf0, tf1, fold0);
+        sts_u32_imm<0u>(jp_tid_base + (((sl - 1u) & 15u) << 10), fold0);
+        af_nxt = lds_u32x4_imm<CUR_OFF>(a_cur ^ 0xE00u);
+    }
+#endif
     mma_m16n8k32_s8_inplace(acc[5][6][0], acc[5][6][1], acc[5][6][2], acc[5][6][3], af_cur.x, af_cur.y, af_cur.z, af_cur.w, bf5[0], bf5[1]);
 
     // ── slot = 7: `af_6` dead -> `LDSM(nxt_B, 0)` hidden behind 4 IMMAs (`bf4,5,0,1`), then `LDSM(16)` IN-FLIGHT across `mma[2..3][7]` + `bar.sync 0`! ──
@@ -939,14 +1166,24 @@ void prl_compact_gemm_jackpot(
     // Worst-case upward shift is `4080 B <= SMEM_ALIGN_PAD_BYTES (4096 B)`.
     uint32_t init_tid = read_tid_pinned();
     const uint32_t init_smem = (smem_ptr_to_u32(dyn_smem) + 0xFFFu) & ~0xFFFu;
+    const uint32_t nb_stride      = batch_size * m_blk_count;
+    const uint32_t total_work     = n_blk_count * nb_stride;
+    const uint32_t q              = total_work / gridDim.x;
+    const uint32_t r              = total_work - q * gridDim.x;
+    const uint32_t w_start        = blockIdx.x * q + ((blockIdx.x < r) ? blockIdx.x : r);
+    const uint32_t w_end          = w_start + q + ((blockIdx.x < r) ? 1u : 0u);
     if (init_tid < 8u) {
         sts_u32_imm<SMEM_META_OFF + 32u>(init_smem + (init_tid << 2), bound_le_words[init_tid]);
     }
     if (init_tid == 0u) {
-        // Track previously loaded `n_blk` at `+80` so consecutive tiles sharing `n_blk` skip 48 KiB U_B reload.
+        // Track previously loaded `n_blk` at `+80` (`U_B` reuse) and per-CTA slice end `w_end` at `+84`.
         sts_u32_imm<SMEM_META_OFF + 80u>(init_smem, 0xFFFFFFFFu);
+        sts_u32_imm<SMEM_META_OFF + 84u>(init_smem, w_end);
     }
     __syncthreads();
+    if (w_start >= w_end) {
+        return;
+    }
 
     // Precompute ONLY the 4 inner-loop SMEM bases (zero live-through `tid`/`smem_base` across inner loop!).
     const uint32_t init_warp   = init_tid >> 5;
@@ -956,15 +1193,13 @@ void prl_compact_gemm_jackpot(
     const uint32_t ub_w_base   = init_smem + SMEM_UB_OFF + init_warp * UB_WARP_STRIDE;
     const uint32_t jp_tid_base = init_smem + SMEM_JP_OFF + (init_tid << 2);
 
-    const uint32_t per_nonce_work = m_blk_count * n_blk_count;
-    const uint32_t total_work     = batch_size * per_nonce_work;
     const uint32_t num_slices     = k >> 7;
     const uint32_t total_m_blks   = search_m >> 7;
 
     const uint64_t sched_joint_gaddr  = gmem_ptr_to_u64(pairs_a_raw);
     const uint64_t nonce_sched_stride = static_cast<uint64_t>(k + SCHED_JOINT_TAIL);
 
-    for (uint32_t work_idx = blockIdx.x; work_idx < total_work; work_idx += gridDim.x) {
+    for (uint32_t work_idx = w_start; ; ) {
         // Recover `cur_tid` and `cur_smem` locally from `a_my_base` so neither stays live across the inner loop!
         uint32_t cur_tid  = read_tid_pinned();
         uint32_t cur_base = a_my_base;
@@ -983,10 +1218,10 @@ void prl_compact_gemm_jackpot(
             }
         }
 
-        uint32_t nonce_idx = work_idx / per_nonce_work;
-        uint32_t rem       = work_idx - nonce_idx * per_nonce_work;
-        uint32_t n_local   = rem / m_blk_count;
-        uint32_t m_local   = rem - n_local * m_blk_count;
+        uint32_t n_local   = work_idx / nb_stride;
+        uint32_t rem       = work_idx - n_local * nb_stride;
+        uint32_t nonce_idx = rem / m_blk_count;
+        uint32_t m_local   = rem - nonce_idx * m_blk_count;
         uint32_t m_blk     = m_blk_start + m_local;
         uint32_t n_blk     = n_blk_start + n_local;
         uint32_t prev_n_blk = lds_u32_imm<SMEM_META_OFF + 80u>(cur_smem);
@@ -1112,6 +1347,7 @@ void prl_compact_gemm_jackpot(
             __syncthreads();
 
             // Stages 1 & 2: pure GEMM (`#pragma unroll 1` 2-iter loop keeps ptxas live ranges compact -> 0 spills!)
+#if TOMINER_COMPACT128_USE_LDSM_B8
             uint32_t cur_a = a_my_base + 0x1000u;
             uint32_t nxt_a = a_my_base;
             uint64_t g_mid = sched_gcur + 256ull;
@@ -1125,6 +1361,18 @@ void prl_compact_gemm_jackpot(
                 g_mid += 256ull;
                 __syncthreads();
             }
+#else
+            #pragma unroll 1
+            for (uint32_t st = 0u; st < 2u; ++st) {
+                uint32_t cur_a = a_my_base + (st ? 0u : 0x1000u);
+                uint32_t nxt_a = a_my_base + (st ? 0x1000u : 0u);
+                k32_step_1x8_t<0x0000u, 0x0000u, 0u, 0u>(
+                    acc, my_a, bf01, p0, p1, p2, p3, q0, q1, q2, q3, addr_pb, addr_qb, fold0, fold1,
+                    cur_a, nxt_a, ua_w_base, ub_w_base, jp_tid_base, sched_gcur + (st ? 512ull : 256ull), sl
+                );
+                __syncthreads();
+            }
+#endif
 
             // Stage 3: A_stage[1] -> [0], compile-time immediates + interleaved acc[0..3] fold
             k32_step_1x8_t<0x1000u, 0x0000u, 768u, 2u>(
@@ -1142,13 +1390,21 @@ void prl_compact_gemm_jackpot(
 #if defined(__CUDA_ARCH__)
             asm volatile("" : "+r"(jp_ep), "+r"(sl_ep));
 #endif
+            uint32_t last_jp_addr = jp_ep + (((sl_ep - 1u) & 15u) << 10);
+            uint32_t old_jp = lds_u32_imm<0u>(last_jp_addr);
+#if TOMINER_COMPACT128_USE_LDSM_B8
+            fold0 = fold_24_lop3_acc<4u>(acc, rotl32(old_jp, 13u) ^ fold0);
+            fold0 = fold_24_lop3_acc<5u>(acc, fold0);
+            fold0 = fold_24_lop3_acc<6u>(acc, fold0);
+            fold0 = fold_24_lop3_acc<7u>(acc, fold0);
+            sts_u32_imm<0u>(last_jp_addr, fold0);
+#else
             fold0 = fold_24_lop3_acc<4u>(acc, fold0);
             fold1 = fold_24_lop3_acc<5u>(acc, fold1);
             fold0 = fold_24_lop3_acc<6u>(acc, fold0);
             fold1 = fold_24_lop3_acc<7u>(acc, fold1);
-            uint32_t last_jp_addr = jp_ep + (((sl_ep - 1u) & 15u) << 10);
-            uint32_t old_jp = lds_u32_imm<0u>(last_jp_addr);
             sts_u32_imm<0u>(last_jp_addr, lop3_xor3(rotl32(old_jp, 13u), fold0, fold1));
+#endif
         }
 
         // Recover epilogue SMEM base from `a_my_base` (0 live-through regs across inner loop!).
@@ -1229,7 +1485,12 @@ void prl_compact_gemm_jackpot(
                 }
             }
         }
-        work_idx = lds_u32_imm<SMEM_META_OFF + 76u>(ep_smem);
+        uint32_t next_work = lds_u32_imm<SMEM_META_OFF + 76u>(ep_smem) + 1u;
+        uint32_t ep_w_end  = lds_u32_imm<SMEM_META_OFF + 84u>(ep_smem);
         __syncthreads();
+        if (next_work >= ep_w_end) {
+            break;
+        }
+        work_idx = next_work;
     }
 }
