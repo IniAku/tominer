@@ -4,6 +4,20 @@ All notable changes to **`tominer`** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-11-25
+
+### Performance
+- **NVIDIA `compact128` (`sm_80`/`sm_86`/`sm_89`/`sm_90`/`sm_120a`) 2× barrier-fused kernel:**
+  - Cut inner-loop `BAR.SYNC` barriers in half (`2` per `r = 128` slice instead of `4`) using a 4-stage `A_stage` pipeline (`101,376 B` = exact `99 KiB` dynamic SMEM including `sm_120` 4 KiB alignment slack), zero-stall `slot 6` `my_a` prefetch, single-`LDG.64` lookahead schedule packing (`SCHED_JOINT_TAIL = 32`), 3× faster 1-round per-nonce `schedule_joint`, and unified 1-op `LOP3` folding across all architectures (`246` regs on `sm_86`/`sm_89`, `252` regs on `sm_120a`, `0` register spills everywhere).
+  - Re-enabled depth-2 zero-bubble pre-launch on CUDA `compact128`, eliminated per-chunk `cuCtxSetLimit` L2 re-pinning overhead, and added graph-captured 4-byte pinned `hit_count_pinned` D2H readback (`d2h_ms` reduced from `~320 ms` to `< 0.002 ms`).
+  - **Live throughput gains:** RTX 5070 (`sm_120a`) up to **`127.99 TH/s`** steady (**`130.68 TH/s`** peak, `+4.9%`–`+7.1%` over `v1.1.0`), RTX 4060 (`sm_89`) **`62.65 TH/s`** (`+4.0%` at `2775 MHz`), RTX 3060 (`sm_86`) **`49.77 TH/s`** (`51.46 TH/s` peak), RTX 3050 (`sm_86`) **`35.51 TH/s`**, and RTX 2060 SUPER (`sm_75`) **`11.35 TH/s`** on native Turing Tensor Core CUBIN.
+
+### Fixes & Compatibility
+- **Hybrid NVIDIA `.prlkb` bundles (`xtask` + HAL):** `xtask build-kernels --vendor cuda` now compiles SM-specialized CUBINs (`sm_75`–`sm_120a`) via `nvcc` alongside portable `clang++` PTX fallbacks (`.version 6.3`/`7.0`/`7.8`/`8.7`), and `CudaDevice` now falls back seamlessly from CUBIN to portable PTX across all roles (`gemm`, `compact128`, `jobprep`, `challenge`, `vram_check`).
+- **CUDA 12.x driver safety guard:** Added `check_cubin_driver_abi_compat` to reject CUDA 13.0+ CUBINs (`EI_OSABI=0x41`, `EI_ABIVERSION >= 8`) before `cuModuleLoadDataEx` on CUDA 12.x drivers (`< 13.0`), preventing `0xC0000005` crashes in older `nvcuda.dll` builds (verified live on driver `551.86` / CUDA `12.4`) and routing cleanly to portable PTX.
+- **Prevented `nvcc` SMEM LICM hoisting on `sm_86`/`sm_89`:** Marked `lds_u32x4_imm` and `ldmatrix_*_smem_imm` `asm volatile`, eliminating pre-loop hoisting of Stage 3's `a_my_base` prefetch and freeing 5 registers (`251 -> 246`) on Ampere/Ada.
+- **Runtime & tuner reliability:** Fixed a latent in-place job-rebind race when `batch` grows under depth-2 (`ensure_slot_capacity` + `ensure_graph_pool` before `rebind_job`), tightened `compact128` SMEM metadata alignment-slack bounds (`(init_smem - raw_smem) >= 128`), guarded `AdaptiveBatchTuner` against oscillation across large non-standard divisor gaps, aligned `MockDevice::alloc_pinned_mapped` to `64 B`, and added a `Drop` leak warning on `GpuExecutionPipeline`.
+
 ## [1.1.0] - 2026-11-24
 
 ### Performance & VRAM

@@ -1540,7 +1540,7 @@ dependencies = [
 
 [[package]]
 name = "tominer-api"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "arc-swap",
  "axum",
@@ -1562,7 +1562,7 @@ dependencies = [
 
 [[package]]
 name = "tominer-core"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "bincode",
  "hex",
@@ -1580,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "tominer-daemon"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "arc-swap",
  "bincode",
@@ -1612,7 +1612,7 @@ dependencies = [
 
 [[package]]
 name = "tominer-hal"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "hex",
  "libc",
@@ -1628,7 +1628,7 @@ dependencies = [
 
 [[package]]
 name = "tominer-hwmon"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "arc-swap",
  "libc",
@@ -1646,7 +1646,7 @@ dependencies = [
 
 [[package]]
 name = "tominer-oc-helper"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "clap",
  "libc",
@@ -1661,7 +1661,7 @@ dependencies = [
 
 [[package]]
 name = "tominer-pearl"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -1684,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "tominer-stratum"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -2051,7 +2051,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "clap",
  "hex",
