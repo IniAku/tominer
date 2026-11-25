@@ -427,6 +427,7 @@ pub struct AdaptiveBatchTuner {
     search_m: u32,
     min_rows: u32,
     slice_rows: u32,
+    double_thresh_ms: f64,
     halve_thresh_ms: f64,
 }
 
@@ -445,6 +446,7 @@ impl AdaptiveBatchTuner {
             search_m: 0,
             min_rows: 1,
             slice_rows: 1,
+            double_thresh_ms: ADAPTIVE_DOUBLE_THRESH_MS,
             halve_thresh_ms: ADAPTIVE_HALVE_THRESH_MS,
         }
     }
@@ -473,15 +475,25 @@ impl AdaptiveBatchTuner {
             search_m: search_m.max(min_r),
             min_rows: min_r,
             slice_rows: init_aligned.max(min_r),
+            double_thresh_ms: ADAPTIVE_DOUBLE_THRESH_MS,
             halve_thresh_ms: ADAPTIVE_HALVE_THRESH_MS,
         }
     }
 
-    /// Overrides the step-duration halve threshold (e.g. `600 ms` for AMD kernels with
-    /// `< 2 ms` VRAM cooperative cancellation so full-nonce `4096`-row launches maximize
-    /// `U_B`/`B_packed` L2 reuse while staying safely below Windows WDDM's `2000 ms` TDR).
+    /// Overrides the step-duration double/merge threshold (used with `with_halve_thresh_ms` for
+    /// persistent-CTA kernels with `< 2 ms` cooperative cancellation).
+    pub fn with_double_thresh_ms(mut self, double_ms: f64) -> Self {
+        if double_ms.is_finite() && double_ms > 0.0 && double_ms < self.halve_thresh_ms {
+            self.double_thresh_ms = double_ms;
+        }
+        self
+    }
+
+    /// Overrides the step-duration halve threshold (e.g. `600 ms` for kernels with
+    /// `< 2 ms` VRAM cooperative cancellation so full-nonce launches maximize
+    /// throughput while staying safely below Windows WDDM's `2000 ms` TDR).
     pub fn with_halve_thresh_ms(mut self, halve_ms: f64) -> Self {
-        if halve_ms.is_finite() && halve_ms > ADAPTIVE_DOUBLE_THRESH_MS {
+        if halve_ms.is_finite() && halve_ms > self.double_thresh_ms {
             self.halve_thresh_ms = halve_ms;
         }
         self
@@ -539,16 +551,23 @@ impl AdaptiveBatchTuner {
         }
 
         // Compact128 mode: prefer merging N-chunks before doubling batch; halve batch before splitting N-chunks.
-        if step_ms < ADAPTIVE_DOUBLE_THRESH_MS {
+        if step_ms < self.double_thresh_ms {
             if self.chunk_div_idx > 0 {
-                self.chunk_div_idx -= 1;
-                return true;
+                // Guard against oscillation when non-standard `n` produces an adjacent divisor
+                // jump larger than `halve_thresh_ms / double_thresh_ms`.
+                let cur_divs = self.chunk_divisors[self.chunk_div_idx] as f64;
+                let next_divs = self.chunk_divisors[self.chunk_div_idx - 1] as f64;
+                if step_ms * (cur_divs / next_divs) < self.halve_thresh_ms * 0.90 {
+                    self.chunk_div_idx -= 1;
+                    return true;
+                }
+                return false;
             }
             if self.batch_exp < self.max_batch_exp {
                 self.batch_exp += 1;
                 return true;
             }
-        } else if step_ms >= ADAPTIVE_HALVE_THRESH_MS {
+        } else if step_ms >= self.halve_thresh_ms {
             if self.batch_exp > 0 {
                 self.batch_exp -= 1;
                 return true;
@@ -726,6 +745,7 @@ struct CompactSlotBufs {
     nonces_pinned: PinnedBuf,
     hit_ring_buf: DeviceBuf,
     hit_count_buf: DeviceBuf,
+    hit_count_pinned: PinnedBuf,
     hit_staging: Vec<u8>,
     prep_done: EventHandle,
 }
@@ -752,6 +772,7 @@ impl CompactSlotBufs {
         let nonces_pinned = PinnedBufGuard::alloc(dev, nonces_bytes.max(64))?;
         let hit_ring_buf = DeviceBufGuard::alloc(dev, ring_bytes, 256)?;
         let hit_count_buf = DeviceBufGuard::alloc(dev, 4, 64)?;
+        let hit_count_pinned = PinnedBufGuard::alloc(dev, 64)?;
         let prep_done = EventGuard::create(dev, false)?;
 
         Ok(Self {
@@ -765,6 +786,7 @@ impl CompactSlotBufs {
             nonces_pinned: nonces_pinned.take(),
             hit_ring_buf: hit_ring_buf.take(),
             hit_count_buf: hit_count_buf.take(),
+            hit_count_pinned: hit_count_pinned.take(),
             hit_staging: vec![0u8; ring_bytes],
             prep_done: prep_done.take(),
         })
@@ -772,6 +794,7 @@ impl CompactSlotBufs {
 
     fn free_all(self, dev: &dyn GpuDevice) {
         let _ = dev.destroy_event(self.prep_done);
+        let _ = dev.free_pinned_mapped(self.hit_count_pinned);
         let _ = dev.free_device(self.hit_count_buf);
         let _ = dev.free_device(self.hit_ring_buf);
         let _ = dev.free_pinned_mapped(self.nonces_pinned);
@@ -1090,7 +1113,11 @@ impl Compact128JobState {
         let s = &self.slots[slot & 1];
         dev.memset_d32_async(s.hit_count_buf, 0, 1, active_stream)?;
         if is_mock_dev(dev) {
-            return Ok(());
+            // Keep `hit_count_pinned` synchronized with `hit_count_buf` on MockDevice too so
+            // `collect_slot_hits` observes mock kernel hook writes without special-casing.
+            // SAFETY: `hit_count_pinned` is a 64-byte aligned host buffer owned by `slot`.
+            let dst = unsafe { std::slice::from_raw_parts_mut(s.hit_count_pinned.host_ptr, 4) };
+            return dev.memcpy_dtoh_async(dst, s.hit_count_buf, active_stream);
         }
         let search_m = params.search_m();
         let m_blk_count = (search_m / 128).max(1);
@@ -1148,7 +1175,7 @@ impl Compact128JobState {
         ];
 
         // SAFETY: `args` strictly matches the 21-parameter C ABI of `prl_compact_gemm_jackpot`
-        // with `COMPACT128_CTA_SMEM_BYTES` (`94,336 B`) dynamic SMEM.
+        // with `COMPACT128_CTA_SMEM_BYTES` (`101,376 B` = `99 KiB`) dynamic SMEM.
         unsafe {
             dev.launch_kernel(
                 self.fn_gemm_jackpot,
@@ -1156,8 +1183,15 @@ impl Compact128JobState {
                 COMPACT128_CTA_SMEM_BYTES as u32,
                 active_stream,
                 &mut args,
-            )
+            )?;
         }
+        // Queue a 4-byte pinned D2H copy of `hit_count_buf` right behind the kernel on
+        // `active_stream` (captured inside the CUDA graph and completed before the slot's
+        // completion event fires), eliminating cross-stream WDDM `stream_synchronize` stalls.
+        // SAFETY: `hit_count_pinned` has 64 bytes of page-locked host memory owned by `slot`
+        // and is only read on the host after `active_stream`'s completion event fires.
+        let dst = unsafe { std::slice::from_raw_parts_mut(s.hit_count_pinned.host_ptr, 4) };
+        dev.memcpy_dtoh_async(dst, s.hit_count_buf, active_stream)
     }
 
     fn free_all(self, dev: &dyn GpuDevice) {
@@ -2524,6 +2558,14 @@ pub struct GpuExecutionPipeline {
     submitted_nonces: std::collections::HashSet<u64>,
 }
 
+impl Drop for GpuExecutionPipeline {
+    fn drop(&mut self) {
+        if self.backend_state.is_some() || self.active_gpu_job.is_some() {
+            warn!("GpuExecutionPipeline dropped with active GPU buffers (teardown() not called)");
+        }
+    }
+}
+
 impl GpuExecutionPipeline {
     pub fn new(
         dev: &dyn GpuDevice,
@@ -2798,9 +2840,18 @@ impl GpuExecutionPipeline {
                     prev_params,
                     opts,
                 ) {
+                    let desired_batch = self
+                        .tuner
+                        .as_ref()
+                        .map(|t| t.batch_size())
+                        .unwrap_or(1);
                     let rebind_ok = match self.backend_state.as_mut() {
                         Some(BackendJobState::Compact128(c)) if c.params == prev_params => {
-                            c.rebind_job(dev, shadow_stream, &prep, &job.target_be)
+                            c.ensure_slot_capacity(dev, &prev_params, desired_batch)
+                                .map_err(SelfTestError::from)
+                                .and_then(|_| {
+                                    c.rebind_job(dev, shadow_stream, &prep, &job.target_be)
+                                })
                         }
                         Some(BackendJobState::Rdna2Basis(b)) if b.params == prev_params => {
                             b.rebind_job(dev, shadow_stream, &prep, &job.target_be)
@@ -2839,6 +2890,7 @@ impl GpuExecutionPipeline {
                                 .as_ref()
                                 .map(|t| (t.batch_size(), t.row_chunk_count()))
                                 .unwrap_or((1, 1));
+                            self.ensure_graph_pool(dev, chunks);
                             info!(
                                 pci = %dev.identity().pci_bdf,
                                 mode = mode_label,
@@ -2933,12 +2985,29 @@ impl GpuExecutionPipeline {
                     &job.target_be,
                     1,
                 ) {
-                    Ok(c) => (
-                        BackendJobState::Compact128(c),
-                        AdaptiveBatchTuner::for_compact128((eff_params.n / 384).max(1), max_batch)
-                            .with_initial_min_chunks(4),
-                        ActiveDispatchMode::CudaCompact128,
-                    ),
+                    Ok(c) => {
+                        // Persistent-CTA `compact128` checks `cancel_epoch_ptr` every ~0.6-1.1 ms,
+                        // so merging to `chunks = 1` (target ~340-700 ms, well below 2 s WDDM TDR)
+                        // enables 100% depth-2 zero-bubble pre-launch and cuts SM tail imbalance 4x.
+                        // Scale initial step-0 chunk floor with `(search_m * k)` relative to default
+                        // `5120 x 32768` so custom large geometries stay safely under WDDM 2 s TDR.
+                        let work_scale = ((eff_params.search_m() as u64)
+                            .saturating_mul(eff_params.k as u64)
+                            / (5120u64 * 32_768u64))
+                            .clamp(1, 4) as u32;
+                        let init_min_chunks = (2u32.saturating_mul(work_scale)).min(8);
+                        (
+                            BackendJobState::Compact128(c),
+                            AdaptiveBatchTuner::for_compact128(
+                                (eff_params.n / 384).max(1),
+                                max_batch,
+                            )
+                            .with_initial_min_chunks(init_min_chunks)
+                            .with_halve_thresh_ms(780.0)
+                            .with_double_thresh_ms(220.0),
+                            ActiveDispatchMode::CudaCompact128,
+                        )
+                    }
                     Err(e) => {
                         prep.free_all(dev);
                         return Err(JobPrepError::InvalidGeometry(format!(
@@ -3415,11 +3484,11 @@ impl GpuExecutionPipeline {
             .graphs
             .as_ref()
             .is_none_or(|g| g.is_slot_captured(0, other));
-        // Depth-2 pre-launch is enabled strictly for AMD HIP lanes (single-kernel steps with no
-        // per-chunk L2 access-policy window mutation). All CUDA lanes (`CudaCompact128` and
-        // `DenseMacroTile`) mutate persisting L2 windows (`cuCtxSetLimit` + `cuStreamSetAttribute`)
-        // on `active_stream`, so pre-launching while a prior kernel is executing would race or stall.
-        let allow_depth2 = dev.identity().vendor == tominer_hal::Vendor::Amd;
+        // Depth-2 zero-bubble pre-launch is safe for AMD HIP lanes and `CudaCompact128`
+        // (neither mutates stream L2 persistence attributes per chunk; `DenseMacroTile` still
+        // updates persisting L2 windows on `active_stream`).
+        let allow_depth2 = dev.identity().vendor == tominer_hal::Vendor::Amd
+            || matches!(self.active_mode, Some(ActiveDispatchMode::CudaCompact128));
         if allow_depth2
             && self.in_flight.len() == 1
             && !self.pending_tuner_reconfig
@@ -3698,10 +3767,9 @@ impl GpuExecutionPipeline {
                 let base_n_blk_count = (total_n_blks / frozen_chunk_steps).max(1);
                 let n_blk_start = ((chunk as u32) * base_n_blk_count).min(total_n_blks);
                 let n_blk_count = base_n_blk_count.min(total_n_blks.saturating_sub(n_blk_start));
-                // Pin active `U_B` chunk (`n_blk_count * 48 KiB` ~ 8.16 MiB) in L2 persisting cache.
-                let ub_chunk_ptr = c.u_b_buf.ptr + (n_blk_start as u64) * 49_152u64;
-                let ub_chunk_bytes = (n_blk_count as usize) * 49_152;
-                let _ = dev.pin_basis_a_l2(active_stream, ub_chunk_ptr, ub_chunk_bytes);
+                // Compact128 has 24,576 MACs/B arithmetic intensity (~1% mem bus); skip per-chunk
+                // `cuCtxSetLimit` + `cuStreamSetAttribute` L2 window mutations so depth-2 zero-bubble
+                // pre-launch runs without driver-level context-limit stalls.
 
                 let chunk_cols = (n_blk_count * 384) as u64;
                 step_tiles = (batch_size as u64)
@@ -4000,57 +4068,75 @@ impl GpuExecutionPipeline {
         shadow_stream: StreamHandle,
         step: &InFlightStep,
     ) -> Result<Vec<HitRecord>, SelfTestError> {
-        let (hit_count_buf, hit_ring_buf, staging, hit_cap, stamp_single_nonce) = match self
-            .backend_state
-            .as_mut()
-        {
-            Some(BackendJobState::Compact128(c)) => {
-                let s = &mut c.slots[step.slot];
-                (
-                    s.hit_count_buf,
-                    s.hit_ring_buf,
-                    &mut s.hit_staging,
-                    PIPELINE_HIT_RING_CAP,
-                    false,
-                )
-            }
-            Some(BackendJobState::Rdna2Basis(b)) => {
-                let stamp_nonce = b.variant == HipBasisVariant::Rdna2Legacy;
-                let s = &mut b.slots[step.slot];
-                (
-                    s.hit_count_buf,
-                    s.hit_ring_buf,
-                    &mut s.hit_staging,
-                    s.hit_ring_cap,
-                    stamp_nonce,
-                )
-            }
-            Some(BackendJobState::HipWmmaPacked(w)) => {
-                let s = &mut w.slots[step.slot];
-                (
-                    s.hit_count_buf,
-                    s.hit_ring_buf,
-                    &mut s.hit_staging,
-                    s.hit_ring_cap,
-                    false,
-                )
-            }
-            Some(BackendJobState::Dense(d)) => {
-                let s = &mut d.slots[step.slot];
-                (
-                    s.hit_count_buf,
-                    s.hit_ring_buf,
-                    &mut s.hit_staging,
-                    PIPELINE_HIT_RING_CAP,
-                    true,
-                )
-            }
-            None => return Ok(Vec::new()),
-        };
+        let (hit_count_buf, hit_count_pinned, hit_ring_buf, staging, hit_cap, stamp_single_nonce) =
+            match self.backend_state.as_mut() {
+                Some(BackendJobState::Compact128(c)) => {
+                    let s = &mut c.slots[step.slot];
+                    (
+                        s.hit_count_buf,
+                        Some(s.hit_count_pinned),
+                        s.hit_ring_buf,
+                        &mut s.hit_staging,
+                        PIPELINE_HIT_RING_CAP,
+                        false,
+                    )
+                }
+                Some(BackendJobState::Rdna2Basis(b)) => {
+                    let stamp_nonce = b.variant == HipBasisVariant::Rdna2Legacy;
+                    let s = &mut b.slots[step.slot];
+                    (
+                        s.hit_count_buf,
+                        None,
+                        s.hit_ring_buf,
+                        &mut s.hit_staging,
+                        s.hit_ring_cap,
+                        stamp_nonce,
+                    )
+                }
+                Some(BackendJobState::HipWmmaPacked(w)) => {
+                    let s = &mut w.slots[step.slot];
+                    (
+                        s.hit_count_buf,
+                        None,
+                        s.hit_ring_buf,
+                        &mut s.hit_staging,
+                        s.hit_ring_cap,
+                        false,
+                    )
+                }
+                Some(BackendJobState::Dense(d)) => {
+                    let s = &mut d.slots[step.slot];
+                    (
+                        s.hit_count_buf,
+                        None,
+                        s.hit_ring_buf,
+                        &mut s.hit_staging,
+                        PIPELINE_HIT_RING_CAP,
+                        true,
+                    )
+                }
+                None => return Ok(Vec::new()),
+            };
 
-        let mut count_bytes = [0u8; 4];
-        dev.memcpy_dtoh_async(&mut count_bytes, hit_count_buf, shadow_stream)?;
-        dev.stream_synchronize(shadow_stream)?;
+        let count_bytes: [u8; 4] = if let Some(pinned) = hit_count_pinned {
+            // SAFETY: `launch_chunk_ops` already copied `hit_count_buf` into `hit_count_pinned`
+            // on `active_stream` before `event_syncs[step.slot]` signaled completion, and both
+            // `CudaDevice` (`cuMemHostAlloc`) and `MockDevice` (`Aligned64`) guarantee >= 64 B
+            // alignment, so a volatile host `u32` read observes the exact hit count with zero
+            // cross-stream synchronization.
+            debug_assert_eq!(
+                (pinned.host_ptr as usize) % std::mem::align_of::<u32>(),
+                0,
+                "hit_count_pinned must be at least 4-byte aligned"
+            );
+            let p = pinned.host_ptr.cast::<u32>();
+            unsafe { std::ptr::read_volatile(p) }.to_le_bytes()
+        } else {
+            let mut buf = [0u8; 4];
+            dev.memcpy_dtoh_async(&mut buf, hit_count_buf, shadow_stream)?;
+            dev.stream_synchronize(shadow_stream)?;
+            buf
+        };
         let count = u32::from_le_bytes(count_bytes).min(hit_cap) as usize;
         if count == 0 {
             return Ok(Vec::new());
@@ -6467,5 +6553,40 @@ mod tests {
         pipe.teardown(dev.as_ref(), active_stream, shadow_stream);
         dev.destroy_stream(shadow_stream).unwrap();
         dev.destroy_stream(active_stream).unwrap();
+    }
+
+    #[test]
+    fn adaptive_tuner_avoids_oscillation_across_large_divisor_gaps() {
+        // total_n_blks = 26 -> divisors [1, 2, 13, 26]; 13 -> 2 is a 6.5x jump (> 780 / 220).
+        let mut tuner = AdaptiveBatchTuner::for_compact128(26, 4)
+            .with_initial_min_chunks(13)
+            .with_halve_thresh_ms(780.0)
+            .with_double_thresh_ms(220.0);
+        assert_eq!(tuner.chunk_steps(), 13);
+        // 180 ms * 6.5 = 1170 ms >= 780 * 0.90 -> must NOT merge to 2 chunks (would oscillate).
+        assert!(!tuner.observe_step_ms(180.0));
+        assert_eq!(tuner.chunk_steps(), 13);
+        // 90 ms * 6.5 = 585 ms < 702 ms -> safe to merge without crossing halve_thresh_ms.
+        assert!(tuner.observe_step_ms(90.0));
+        assert_eq!(tuner.chunk_steps(), 2);
+        // Standard Gen16x12 (170 -> [1, 2, 5, 10, 17, 34]): 200 ms at chunks=2 merges to 1 cleanly.
+        let mut std_tuner = AdaptiveBatchTuner::for_compact128(170, 4)
+            .with_initial_min_chunks(2)
+            .with_halve_thresh_ms(780.0)
+            .with_double_thresh_ms(220.0);
+        assert!(std_tuner.observe_step_ms(200.0));
+        assert_eq!(std_tuner.chunk_steps(), 1);
+    }
+
+    #[test]
+    fn mock_pinned_buffer_is_64_byte_aligned() {
+        use tominer_hal::{ComputeBackend, MockBackend};
+        let backend = MockBackend::single_rx6700xt();
+        let dev = backend
+            .open_device(&backend.enumerate_devices().unwrap()[0])
+            .unwrap();
+        let pinned = dev.alloc_pinned_mapped(64).unwrap();
+        assert_eq!((pinned.host_ptr as usize) % 64, 0);
+        dev.free_pinned_mapped(pinned).unwrap();
     }
 }

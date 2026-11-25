@@ -717,18 +717,36 @@ pub fn build_cuda_bundle(
         });
     }
 
-    let (compiler, compiler_version, build_id) = if opts.clang_ptx {
+    let (nvcc_compiler, clang_compiler, compiler_version, build_id) = if opts.clang_ptx {
         let clang = find_clang()?;
         let ver = query_clang_version(&clang)?;
         let ver_hash = hex::encode(Sha256::digest(ver.as_bytes()));
         let bid = format!("cuda-clang-ptx-{}-src-{}", &ver_hash[..8], &src_hash[..12]);
-        (clang, ver, bid)
+        (None, Some(clang), ver, bid)
     } else {
         let nvcc = find_nvcc()?;
-        let ver = query_nvcc_version(&nvcc)?;
-        let ver_hash = hex::encode(Sha256::digest(ver.as_bytes()));
-        let bid = format!("cuda-{}-src-{}", &ver_hash[..8], &src_hash[..12]);
-        (nvcc, ver, bid)
+        let nvcc_ver = query_nvcc_version(&nvcc)?;
+        // Prefer compiling PTX entries with `clang++` NVPTX when available so `.prlkb` bundles
+        // carry exact SM CUBINs from `nvcc` alongside driver-portable PTX (`.version 6.3/7.0/7.8/8.7`)
+        // instead of `nvcc 13.5+` `.version 9.5` PTX that older CUDA drivers reject at JIT time.
+        let has_ptx_entries = matrix.iter().any(|s| s.format == CudaOutputFormat::PtxText);
+        if has_ptx_entries {
+            if let Ok(clang) = find_clang() {
+                let clang_ver = query_clang_version(&clang)?;
+                let combined_ver = format!("{nvcc_ver} + {clang_ver} (hybrid PTX)");
+                let ver_hash = hex::encode(Sha256::digest(combined_ver.as_bytes()));
+                let bid = format!("cuda-hybrid-{}-src-{}", &ver_hash[..8], &src_hash[..12]);
+                (Some(nvcc), Some(clang), combined_ver, bid)
+            } else {
+                let ver_hash = hex::encode(Sha256::digest(nvcc_ver.as_bytes()));
+                let bid = format!("cuda-{}-src-{}", &ver_hash[..8], &src_hash[..12]);
+                (Some(nvcc), None, nvcc_ver, bid)
+            }
+        } else {
+            let ver_hash = hex::encode(Sha256::digest(nvcc_ver.as_bytes()));
+            let bid = format!("cuda-{}-src-{}", &ver_hash[..8], &src_hash[..12]);
+            (Some(nvcc), None, nvcc_ver, bid)
+        }
     };
 
     let target_base = std::env::var_os("CARGO_TARGET_DIR")
@@ -742,7 +760,7 @@ pub fn build_cuda_bundle(
     })?;
 
     let shim_inc_dir = scratch_dir.join("clang-shim");
-    if opts.clang_ptx {
+    if clang_compiler.is_some() {
         fs::create_dir_all(&shim_inc_dir).map_err(|source| NvccBuildError::Io {
             path: shim_inc_dir.clone(),
             source,
@@ -762,9 +780,16 @@ pub fn build_cuda_bundle(
     for spec in &matrix {
         let out_file = scratch_dir.join(format!("{}.{}", spec.artifact_id, spec.format.file_ext()));
 
-        let mut cmd = Command::new(&compiler);
+        let use_clang_for_spec = spec.format == CudaOutputFormat::PtxText && clang_compiler.is_some();
+        let compiler = if use_clang_for_spec {
+            clang_compiler.as_ref().expect("checked above")
+        } else {
+            nvcc_compiler.as_ref().expect("nvcc required for cubin")
+        };
+
+        let mut cmd = Command::new(compiler);
         cmd.current_dir(&cuda_dir);
-        if opts.clang_ptx {
+        if use_clang_for_spec {
             let clang_arch = clang_ptx_arch_flag(spec.arch);
             cmd.arg("-x")
                 .arg("cuda")

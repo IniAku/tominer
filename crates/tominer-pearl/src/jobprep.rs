@@ -29,8 +29,9 @@ use crate::pow_ref::{
 const SPARSE_TOP_LEVEL_CUT: usize = 2_048;
 
 /// Dynamic shared memory requirement for the `128x384` `1x8`-warp compact128 GEMM CTA
-/// (`94,336 B` = `0x17080`: `90,240 B` payload + `4,096 B` upward 4 KiB-alignment slack).
-pub const COMPACT128_CTA_SMEM_BYTES: usize = 94_336;
+/// (`101,376 B` = exact `99 KiB`: `98,304 B` 2x barrier-fused payload + `3,072 B` upward
+/// 4 KiB-alignment slack for Blackwell `sm_120`, where `dyn_smem` starts at `0x0400`).
+pub const COMPACT128_CTA_SMEM_BYTES: usize = 101_376;
 
 /// Options controlling [`prepare_gpu_job_with_options`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,7 +164,7 @@ impl Compact128BufferLayout {
             .saturating_add(self.ov_bytes)
     }
 
-    /// Returns CTA dynamic shared memory required (`98,432 B` = `96 KiB + 128 B`).
+    /// Returns CTA dynamic shared memory required (`101,376 B` = exact `99 KiB`, including `sm_120` alignment slack).
     pub const fn smem_bytes_per_cta() -> usize {
         COMPACT128_CTA_SMEM_BYTES
     }
@@ -1502,7 +1503,7 @@ mod tests {
         assert_eq!(layout.u_a_bytes, 2 * 5_120 * 128);
         assert_eq!(layout.w0_bytes, 64);
         assert!(layout.total_device_bytes() < 36 * 1024 * 1024);
-        assert_eq!(Compact128BufferLayout::smem_bytes_per_cta(), 94_336);
+        assert_eq!(Compact128BufferLayout::smem_bytes_per_cta(), 101_376);
 
         // Contiguous 16x12 fails compact128 strided validation.
         let contiguous_cfg = MiningConfiguration::from_params(&p).unwrap();

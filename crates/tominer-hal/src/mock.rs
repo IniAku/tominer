@@ -127,12 +127,16 @@ impl ComputeBackend for MockBackend {
     }
 }
 
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct Aligned64([u8; 64]);
+
 struct MockMemState {
     next_ptr: u64,
     used_bytes: u64,
     total_bytes: u64,
     allocs: HashMap<u64, Vec<u8>>,
-    pinned: HashMap<u64, Box<[u8]>>,
+    pinned: HashMap<u64, Box<[Aligned64]>>,
     modules: HashMap<u64, Vec<u8>>,
     functions: HashMap<u64, (ModuleHandle, String)>,
     next_handle: u64,
@@ -326,8 +330,9 @@ impl GpuDevice for MockDevice {
     fn alloc_pinned_mapped(&self, bytes: usize) -> Result<PinnedBuf, HalError> {
         self.check_fault()?;
         let len = bytes.max(1);
-        let mut boxed = vec![0u8; len].into_boxed_slice();
-        let host_ptr = boxed.as_mut_ptr();
+        let blocks = len.div_ceil(64);
+        let mut boxed = vec![Aligned64([0u8; 64]); blocks].into_boxed_slice();
+        let host_ptr = boxed.as_mut_ptr().cast::<u8>();
         let device_ptr = host_ptr as usize as u64;
         let mut guard = self
             .mem

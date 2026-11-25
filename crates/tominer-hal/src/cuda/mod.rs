@@ -49,7 +49,8 @@ use crate::device::{
 use crate::error::HalError;
 use crate::quarantine::{QuarantineOps, VramQuarantineManager};
 use crate::router::{
-    is_non_tensor_turing_gpu, resolve_compact128_candidates, resolve_role_entry, select_gemm_route,
+    is_non_tensor_turing_gpu, resolve_compact128_candidates, resolve_role_candidates,
+    select_gemm_route,
 };
 use crate::sync::{AdaptiveEventSync, EventBackendOps};
 use crate::traits::{
@@ -774,8 +775,8 @@ impl CudaDevice {
         )
     }
 
-    /// Configures `prl_compact_gemm_jackpot` for `94,336 B` (`0x17080`) dynamic SMEM and
-    /// `100%` shared-memory carveout (`P0-1`).
+    /// Configures `prl_compact_gemm_jackpot` for `101,376 B` (`0x18C00` = `99 KiB`) dynamic SMEM
+    /// and `100%` shared-memory carveout (`P0-1`).
     pub fn configure_compact128_function(&self, func: FunctionHandle) -> Result<(), HalError> {
         self.set_function_attribute(
             func,
@@ -926,7 +927,7 @@ impl CudaDevice {
     /// portable `compute_80` PTX), logging a warning on fallback instead of failing on the first
     /// load error.
     /// Returns `Ok(Some((artifact_id, module_handle)))` and configures `prl_compact_gemm_jackpot`
-    /// with `94,336 B` dynamic SMEM + `100%` SMEM carveout.
+    /// with `101,376 B` (`99 KiB`) dynamic SMEM + `100%` SMEM carveout.
     pub fn load_compact128_module(
         &self,
         bundle: &VerifiedBundle,
@@ -950,7 +951,18 @@ impl CudaDevice {
                     };
                     if let Err(err) = self.configure_compact128_function(gemm_fn) {
                         self.unload_tracked_module(module);
-                        return Err(err);
+                        if let Some((next_entry, _)) = candidates.get(idx + 1) {
+                            warn!(
+                                pci = %self.identity.pci_bdf,
+                                arch = %self.identity.arch_tag,
+                                failed = %entry.artifact_id,
+                                fallback = %next_entry.artifact_id,
+                                error = %err,
+                                "compact128 SMEM attribute configuration failed; falling back to next candidate"
+                            );
+                        }
+                        last_err = Some(err);
+                        continue;
                     }
                     return Ok(Some((entry.artifact_id.clone(), module)));
                 }
@@ -972,6 +984,44 @@ impl CudaDevice {
 
         Err(last_err.unwrap_or_else(|| {
             HalError::Internal("compact128 candidate list exhausted unexpectedly".into())
+        }))
+    }
+
+    /// Loads a supporting role module (`Jobprep`, `Challenge`, `VramCheck`) using the ordered
+    /// candidate cascade (exact-SM CUBIN first, automatically falling back to portable PTX if an
+    /// older driver rejects a newer-toolkit CUBIN).
+    fn load_role_module_with_fallback(
+        &self,
+        bundle: &VerifiedBundle,
+        role: BundleRole,
+    ) -> Result<Option<(String, ModuleHandle)>, HalError> {
+        let candidates = resolve_role_candidates(bundle, &self.identity, role);
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let mut last_err: Option<HalError> = None;
+        for (idx, (entry, payload, _)) in candidates.iter().enumerate() {
+            let is_ptx = entry.format == BundleFormat::PtxText;
+            match self.load_module_with_format(payload, is_ptx) {
+                Ok(module) => return Ok(Some((entry.artifact_id.clone(), module))),
+                Err(err) => {
+                    if let Some((next_entry, _, _)) = candidates.get(idx + 1) {
+                        warn!(
+                            pci = %self.identity.pci_bdf,
+                            arch = %self.identity.arch_tag,
+                            role = ?role,
+                            failed = %entry.artifact_id,
+                            fallback = %next_entry.artifact_id,
+                            error = %err,
+                            "CUDA role module load failed; falling back to next candidate"
+                        );
+                    }
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            HalError::Internal(format!("CUDA {role:?} candidate list exhausted unexpectedly"))
         }))
     }
 
@@ -1727,23 +1777,15 @@ impl GpuDevice for CudaDevice {
             requires_extended_selftest
         );
 
-        let jobprep_mod =
-            if let Some((e, _, _)) = resolve_role_entry(bundle, &self.identity, BundleRole::Jobprep)
-            {
-                let payload = bundle.payload_for(e)?;
-                self.load_module_with_format(payload, e.format == BundleFormat::PtxText)?
-            } else {
-                gemm_mod
-            };
+        let jobprep_mod = self
+            .load_role_module_with_fallback(bundle, BundleRole::Jobprep)?
+            .map(|(_, m)| m)
+            .unwrap_or(gemm_mod);
 
-        let challenge_mod = if let Some((e, _, _)) =
-            resolve_role_entry(bundle, &self.identity, BundleRole::Challenge)
-        {
-            let payload = bundle.payload_for(e)?;
-            self.load_module_with_format(payload, e.format == BundleFormat::PtxText)?
-        } else {
-            gemm_mod
-        };
+        let challenge_mod = self
+            .load_role_module_with_fallback(bundle, BundleRole::Challenge)?
+            .map(|(_, m)| m)
+            .unwrap_or(gemm_mod);
 
         // Attach `vram_check` (`compute_75` PTX / exact-SM cubin) to the quarantine manager if not
         // already attached (tracked in `self.loaded_modules` for clean unload on drop).
@@ -1798,7 +1840,8 @@ impl GpuDevice for CudaDevice {
                 return Ok(());
             }
         }
-        let Some((entry, _, _)) = resolve_role_entry(bundle, &self.identity, BundleRole::VramCheck)
+        let Some((_, vc_mod)) =
+            self.load_role_module_with_fallback(bundle, BundleRole::VramCheck)?
         else {
             warn!(
                 pci = %self.identity.pci_bdf,
@@ -1807,8 +1850,6 @@ impl GpuDevice for CudaDevice {
             );
             return Ok(());
         };
-        let payload = bundle.payload_for(entry)?;
-        let vc_mod = self.load_module_with_format(payload, entry.format == BundleFormat::PtxText)?;
         let (w, v) = match (
             self.get_function(vc_mod, "prl_vram_check_write"),
             self.get_function(vc_mod, "prl_vram_check_verify"),

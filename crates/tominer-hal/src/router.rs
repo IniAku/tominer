@@ -610,28 +610,36 @@ fn amd_rdna2_generic_route() -> LaneRoute {
     }
 }
 
-/// Resolves a supporting role (`Jobprep`, `Challenge`, `VramCheck`, `ClockProbe`) from a
-/// verified `.prlkb` bundle for a given GPU, applying the exact-SKU -> generic fallback cascade.
-pub fn resolve_role_entry<'a>(
+/// Resolves all available candidates for a supporting role (`Jobprep`, `Challenge`, `VramCheck`,
+/// `ClockProbe`) from a verified `.prlkb` bundle in priority order (exact-SKU CUBIN/HSACO first,
+/// followed by generic / portable PTX fallback entries).
+pub fn resolve_role_candidates<'a>(
     bundle: &'a VerifiedBundle,
     identity: &GpuIdentity,
     role: BundleRole,
-) -> Option<(&'a BundleEntry, &'a [u8], bool)> {
+) -> Vec<(&'a BundleEntry, &'a [u8], bool)> {
+    let mut out: Vec<(&'a BundleEntry, &'a [u8], bool)> = Vec::with_capacity(4);
+    let mut push_unique = |entry: &'a BundleEntry, bytes: &'a [u8], is_fallback: bool| {
+        if !out.iter().any(|(e, _, _)| e.artifact_id == entry.artifact_id) {
+            out.push((entry, bytes, is_fallback));
+        }
+    };
+
     // 1. Exact architecture + standard profile
     if let Some((e, bytes)) = bundle.find(identity.vendor, &identity.arch_tag, role, "standard") {
-        return Some((e, bytes, false));
+        push_unique(e, bytes, false);
     }
     // 2. Exact architecture, any profile
-    if let Some(entry) = bundle
+    for entry in bundle
         .entries()
         .iter()
-        .find(|e| e.vendor == identity.vendor && e.arch == identity.arch_tag && e.role == role)
+        .filter(|e| e.vendor == identity.vendor && e.arch == identity.arch_tag && e.role == role)
     {
         if let Ok(bytes) = bundle.payload_for(entry) {
-            return Some((entry, bytes, false));
+            push_unique(entry, bytes, false);
         }
     }
-    // 3. Fallback cascade (RDNA2 -> gfx10-3-generic, NVIDIA -> compute_80/75 PTX)
+    // 3. Fallback cascade (RDNA2 -> gfx10-3-generic, NVIDIA -> compute_90/89/80/75 PTX)
     match identity.arch {
         GpuArch::AmdGfx {
             major: 10,
@@ -642,7 +650,7 @@ pub fn resolve_role_entry<'a>(
                 e.vendor == Vendor::Amd && e.arch == "gfx10-3-generic" && e.role == role
             }) {
                 if let Ok(bytes) = bundle.payload_for(entry) {
-                    return Some((entry, bytes, true));
+                    push_unique(entry, bytes, true);
                 }
             }
         }
@@ -663,14 +671,26 @@ pub fn resolve_role_entry<'a>(
                     .find(|e| e.vendor == Vendor::Nvidia && e.arch == *ptx_arch && e.role == role)
                 {
                     if let Ok(bytes) = bundle.payload_for(entry) {
-                        return Some((entry, bytes, true));
+                        push_unique(entry, bytes, true);
                     }
                 }
             }
         }
         _ => {}
     }
-    None
+    out
+}
+
+/// Resolves a supporting role (`Jobprep`, `Challenge`, `VramCheck`, `ClockProbe`) from a
+/// verified `.prlkb` bundle for a given GPU, applying the exact-SKU -> generic fallback cascade.
+pub fn resolve_role_entry<'a>(
+    bundle: &'a VerifiedBundle,
+    identity: &GpuIdentity,
+    role: BundleRole,
+) -> Option<(&'a BundleEntry, &'a [u8], bool)> {
+    resolve_role_candidates(bundle, identity, role)
+        .into_iter()
+        .next()
 }
 
 #[cfg(test)]

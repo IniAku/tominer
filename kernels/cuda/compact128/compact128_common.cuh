@@ -35,24 +35,27 @@ static constexpr uint32_t UA_WARP_STRIDE = 2048u; // 128 * 16
 // Per-nonce zeroed tail entries (`32 x uint2 = 256 B`) in `schedule_joint` for branchless lookahead.
 static constexpr uint32_t SCHED_JOINT_TAIL = 32u;
 
-// Dynamic shared memory byte map (`90,240 B = 0x16080` payload + up to `4,096 B` 4 KiB-alignment
-// slack = `94,336 B = 0x17080` launched, well within the `99 KiB` Ampere/Ada/Blackwell opt-in cap):
+// Dynamic shared memory byte map (`98,304 B = 0x18000` 4 KiB-aligned payload + `3,072 B`
+// upward alignment slack on Blackwell `sm_120`, where `dyn_smem` starts at `0x0400` -> exact
+// `101,376 B = 99 KiB` opt-in cap across `sm_86`/`sm_89`/`sm_120`!):
 //   [0x00000 .. 0x0C000)  48.0 KiB  Resident U_B[8 warps][128 rank][48 B] (biased +32 in [0, 63])
 //   [0x0C000 .. 0x10000)  16.0 KiB  Resident U_A[8 am][128 rank][16 B]    (biased +32 in [0, 63])
-//   [0x10000 .. 0x11000)   4.0 KiB  A_stage[0]: [8 am][32 lane][16 B]     (0-way STS/LDS.128!)
-//   [0x11000 .. 0x12000)   4.0 KiB  A_stage[1]: [8 am][32 lane][16 B]     (0-way STS/LDS.128!)
-//   [0x12000 .. 0x16000)  16.0 KiB  jp[16][256]: [jp_idx][tid] u32        (0-way LDS/STS.32, 0 spills!)
-//   [0x16000 .. 0x16080)   128 B    Per-CTA metadata: seed_a[8] (+0x00), bound_le[8] (+0x20)
+//   [0x10000 .. 0x12000)   8.0 KiB  A_stage[0]: 2x `k32` buffers `[2][8 am][32 lane][16 B]`
+//   [0x12000 .. 0x14000)   8.0 KiB  A_stage[1]: 2x `k32` buffers `[2][8 am][32 lane][16 B]`
+//   [0x14000 .. 0x18000)  16.0 KiB  jp[16][256]: [jp_idx][tid] u32        (0-way LDS/STS.32, 0 spills!)
+//   META (`128 B`): placed in the alignment slack `[raw_smem .. raw_smem+128)` when `raw_smem` is
+//   not 4 KiB-aligned (`sm_120`: `0x0400..0x0480`), or at `init_smem + 0x18000` (`98,432 B` total)
+//   when `raw_smem` is 4 KiB-aligned (`sm_80`/`sm_86`/`sm_89`).
 static constexpr uint32_t SMEM_UB_OFF          = 0x00000u;
 static constexpr uint32_t SMEM_UA_OFF          = 0x0C000u;
 static constexpr uint32_t SMEM_ASTAGE0_OFF     = 0x10000u;
-static constexpr uint32_t SMEM_ASTAGE1_OFF     = 0x11000u;
-static constexpr uint32_t SMEM_JP_OFF          = 0x12000u;
-static constexpr uint32_t SMEM_META_OFF        = 0x16000u;
-static constexpr uint32_t SMEM_USED_BYTES      = 0x16080u; // 90,240 B logical payload
-static constexpr uint32_t SMEM_ALIGN_PAD_BYTES = 0x01000u; // 4,096 B upward 4 KiB-align slack (sm_120 `dyn_smem` starts at 0x0400)
-static constexpr uint32_t SMEM_LAUNCH_BYTES    = SMEM_USED_BYTES + SMEM_ALIGN_PAD_BYTES; // 94,336 B (host COMPACT128_CTA_SMEM_BYTES)
-static constexpr uint32_t SMEM_TOTAL_BYTES     = 0x18080u; // 98,432 B ceiling
+static constexpr uint32_t SMEM_ASTAGE1_OFF     = 0x12000u;
+static constexpr uint32_t SMEM_JP_OFF          = 0x14000u;
+static constexpr uint32_t SMEM_META_OFF        = 0x18000u;
+static constexpr uint32_t SMEM_USED_BYTES      = 0x18080u; // 98,432 B (when raw_smem is 4 KiB-aligned)
+static constexpr uint32_t SMEM_ALIGN_PAD_BYTES = 0x00C00u; // 3,072 B upward align slack from 0x0400 -> 0x1000
+static constexpr uint32_t SMEM_LAUNCH_BYTES    = 0x18C00u; // 101,376 B = exact 99 KiB (host COMPACT128_CTA_SMEM_BYTES)
+static constexpr uint32_t SMEM_TOTAL_BYTES     = 0x18C00u; // 101,376 B (99 KiB) ceiling
 
 __device__ __forceinline__ uint2 pack_u2(uint32_t x, uint32_t y) {
     uint2 r; r.x = x; r.y = y; return r;
