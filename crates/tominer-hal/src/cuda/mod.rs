@@ -1033,6 +1033,14 @@ impl CudaDevice {
         if code_obj.is_empty() {
             return Err(HalError::InvalidArg("empty CUDA code object".into()));
         }
+        // Guard against passing a CUDA 13.0+ CUBIN ELF (`EI_OSABI = 0x41`, `EI_ABIVERSION >= 8`)
+        // to an older CUDA 12.x driver (`driver_version < 13000`): older `nvcuda.dll` builds
+        // (e.g. R551 / CUDA 12.4) can access-violate (`0xC0000005`) inside `cuModuleLoadDataEx`
+        // instead of returning an error code. Reject early so callers seamlessly fall back to
+        // portable PTX (`.version 6.3 / 7.0 / 7.8 / 8.7`).
+        if !is_ptx {
+            check_cubin_driver_abi_compat(code_obj, self.api.driver_version)?;
+        }
         self.make_current()?;
 
         let owned_ptx: Option<Vec<u8>> = if is_ptx && *code_obj.last().unwrap_or(&0) != 0 {
@@ -1122,6 +1130,30 @@ impl CudaDevice {
         }
         Ok(handle)
     }
+}
+
+/// Checks whether a CUBIN ELF64 payload's `EI_ABIVERSION` is compatible with the loaded CUDA
+/// driver before invoking `cuModuleLoadDataEx`.
+///
+/// CUDA 13.0+ (`nvcc >= 13.0`) emits `EI_OSABI = 0x41` (`ELFOSABI_CUDA`) with `EI_ABIVERSION >= 8`.
+/// Older CUDA 12.x drivers (`driver_version < 13_000`, e.g., R551 / CUDA 12.4) can access-violate
+/// (`0xC0000005`) inside `nvcuda.dll` instead of returning an error code when given an ABI v8 CUBIN.
+fn check_cubin_driver_abi_compat(code_obj: &[u8], driver_version: c_int) -> Result<(), HalError> {
+    if code_obj.len() >= 16
+        && &code_obj[0..4] == b"\x7fELF"
+        && code_obj[7] == 0x41
+        && code_obj[8] >= 8
+        && driver_version > 0
+        && driver_version < 13_000
+    {
+        let maj = driver_version / 1000;
+        let min = (driver_version % 1000) / 10;
+        return Err(HalError::UnsupportedArch(format!(
+            "CUDA CUBIN ELF ABI v{} requires CUDA driver >= 13.0 (loaded {maj}.{min})",
+            code_obj[8]
+        )));
+    }
+    Ok(())
 }
 
 impl Drop for CudaDevice {
@@ -2265,5 +2297,22 @@ mod tests {
         let clamped = compute_basis_a_l2_plan(48 * 1024 * 1024, 4 * 1024 * 1024, 5120, 16);
         assert!(clamped.enabled);
         assert_eq!(clamped.a_band_persist_bytes, 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn cubin_abi_v8_guard_rejects_cuda12_drivers_and_allows_cuda13() {
+        let mut cubin_v8 = vec![0u8; 64];
+        cubin_v8[0..4].copy_from_slice(b"\x7fELF");
+        cubin_v8[7] = 0x41; // ELFOSABI_CUDA
+        cubin_v8[8] = 8; // CUDA 13.x CUBIN ABI
+
+        assert!(check_cubin_driver_abi_compat(&cubin_v8, 12_040).is_err());
+        assert!(check_cubin_driver_abi_compat(&cubin_v8, 12_080).is_err());
+        assert!(check_cubin_driver_abi_compat(&cubin_v8, 13_000).is_ok());
+        assert!(check_cubin_driver_abi_compat(&cubin_v8, 13_050).is_ok());
+
+        let mut cubin_v7 = cubin_v8.clone();
+        cubin_v7[8] = 7; // CUDA 12.x CUBIN ABI
+        assert!(check_cubin_driver_abi_compat(&cubin_v7, 12_040).is_ok());
     }
 }

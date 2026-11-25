@@ -223,13 +223,13 @@ __device__ __forceinline__ void ldmatrix_m16n16_x2_trans_b8_smem_imm(
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     if constexpr (IMM_OFF == 0u) {
-        asm(
+        asm volatile(
             "ldmatrix.sync.aligned.m16n16.x2.trans.shared::cta.b8 {%0, %1, %2, %3}, [%4];\n"
             : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
             : "r"(smem_addr)
         );
     } else {
-        asm(
+        asm volatile(
             "ldmatrix.sync.aligned.m16n16.x2.trans.shared::cta.b8 {%0, %1, %2, %3}, [%4 + %5];\n"
             : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
             : "r"(smem_addr), "n"(IMM_OFF)

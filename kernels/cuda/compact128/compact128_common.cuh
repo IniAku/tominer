@@ -176,18 +176,18 @@ __device__ __forceinline__ void sts_u32_imm(uint32_t smem_addr, uint32_t val) {
 }
 
 // 128-bit shared-space `ld.shared.v4.u32` (`LDS.128`) with free hardware immediate offset.
-// Non-volatile (guarded by stage-entry compiler fence after `__syncthreads()`) so ptxas
-// freely pipelines `A_stage` readback with `IMMA` and `LDSM`.
+// Uses `asm volatile` so NVVM/LLVM LICM never hoists loads of mutated SMEM across barriers or
+// loop boundaries (ptxas still pipelines the emitted `ld.shared.v4.u32` freely with IMMA/LDSM).
 template <uint32_t IMM_OFF>
 __device__ __forceinline__ uint4 lds_u32x4_imm(uint32_t smem_addr) {
 #if defined(__CUDA_ARCH__)
     uint32_t x, y, z, w;
     if constexpr (IMM_OFF == 0u) {
-        asm("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
-            : "=r"(x), "=r"(y), "=r"(z), "=r"(w) : "r"(smem_addr));
+        asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(x), "=r"(y), "=r"(z), "=r"(w) : "r"(smem_addr));
     } else {
-        asm("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4 + %5];"
-            : "=r"(x), "=r"(y), "=r"(z), "=r"(w) : "r"(smem_addr), "n"(IMM_OFF));
+        asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4 + %5];"
+                     : "=r"(x), "=r"(y), "=r"(z), "=r"(w) : "r"(smem_addr), "n"(IMM_OFF));
     }
     return pack_u4(x, y, z, w);
 #else
@@ -241,11 +241,11 @@ __device__ __forceinline__ void ldmatrix_x4_trans_smem_imm(
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     if constexpr (IMM_OFF == 0u) {
-        asm("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-            : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_addr));
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                     : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_addr));
     } else {
-        asm("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4 + %5];\n"
-            : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_addr), "n"(IMM_OFF));
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4 + %5];\n"
+                     : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_addr), "n"(IMM_OFF));
     }
 #else
     (void)smem_addr;
