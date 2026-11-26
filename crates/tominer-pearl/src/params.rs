@@ -29,6 +29,8 @@ pub enum QualifiedProfile {
     DefaultArch,
     /// Deep-K strided `16x12` compact128 geometry (`m=5121`, `searchM=5120`, `N=261120`, `K=32768`, `h=16, w=12`).
     Gen16x12,
+    /// Deep-K Turing (`sm_75`) strided `16x8` compact128 geometry (`m=5121`, `searchM=5120`, `N=262144`, `K=32768`, `h=16, w=8`).
+    Turing16x8,
     /// Deep-K RDNA2 strided `8x16` basis-resident geometry (`m=4097`, `searchM=4096`, `N=65536`, `K=32768`, `h=8, w=16`).
     /// Keeps identical `8.796 T MACs/nonce` (`~391 ms/step` on RX 6700 XT) as `Main8192` while
     /// cutting `U_B` VRAM 4x (`8 MiB` vs `32 MiB`, fitting inside even 16–32 MiB Infinity Cache)
@@ -56,6 +58,14 @@ impl QualifiedProfile {
                 rank: PEARL_RANK,
                 rows_pattern: 16,
                 cols_pattern: 12,
+            },
+            Self::Turing16x8 => PearlMiningParams {
+                m: 5_121,
+                n: 262_144,
+                k: 32_768,
+                rank: PEARL_RANK,
+                rows_pattern: 16,
+                cols_pattern: 8,
             },
             Self::Rdna2Deep32k => PearlMiningParams {
                 m: 4_097,
@@ -111,6 +121,7 @@ impl QualifiedProfile {
         let p = self.params();
         match self {
             Self::Gen16x12 => PearlMiningConfig::with_strided_16x12(p),
+            Self::Turing16x8 => PearlMiningConfig::with_strided_turing_16x8(p),
             Self::Rdna2Deep32k => PearlMiningConfig::with_strided_rdna2_8x16(p),
             _ => PearlMiningConfig::from_params(p),
         }
@@ -277,13 +288,24 @@ pub fn select_auto_geometry(
     let budget = effective_vram_budget_bytes(free_vram_bytes, vram_budget_mib);
 
     match arch {
-        GpuArch::CudaSm(sm)
-            if has_compact128_lane
-                && (sm == 80 || sm == 86 || sm == 89 || sm == 90 || sm >= 120) =>
-        {
+        GpuArch::CudaSm(75) if has_compact128_lane => {
+            // Turing (`sm_75`) Tensor Core `compact128` (`128x256` CTA, `60 KiB` SMEM, strided
+            // `16x8`, `base_fill=+63`), cutting RTX 20 VRAM from ~2.2 GiB dense to ~34 MiB basis.
+            let preferred = QualifiedProfile::Turing16x8.params();
+            if let Some((params, est)) = try_scale_n_to_fit(preferred, 256, true, budget) {
+                return AutoGeometrySelection {
+                    config: PearlMiningConfig::with_strided_turing_16x8(params),
+                    compact128: true,
+                    estimated_vram_bytes: est,
+                    effective_budget_bytes: budget,
+                };
+            }
+            select_standard_fallback(budget)
+        }
+        GpuArch::CudaSm(sm) if has_compact128_lane && sm >= 80 => {
             // Step 384 (strided 16x12 period) & 256 -> lcm(384, 256) = 768.
-            // Ampere A100 (`sm_80`), Ampere/Ada/Blackwell (`sm_86`/`sm_89`/`sm >= 120`), and
-            // Hopper H100 (`sm_90`) share `mma.sync.aligned.m16n8k32.s8` (`compute_80` PTX),
+            // Ampere (`sm_80`/`sm_86`), Ada (`sm_89`), Hopper (`sm_90`), and Blackwell
+            // (`sm_100`/`sm_103`/`sm >= 120`) share `mma.sync.aligned.m16n8k32.s8`,
             // cutting steady-state app VRAM from ~2.2 GiB dense to ~34 MiB basis-resident.
             let preferred = QualifiedProfile::Gen16x12.params();
             if let Some((params, est)) = try_scale_n_to_fit(preferred, 768, true, budget) {
@@ -668,16 +690,16 @@ mod tests {
 
     #[test]
     fn dense_tma_and_standard_fallback_never_use_compact128_vram_estimate() {
-        // sm_100 / sm_103 (Blackwell Datacenter) dispatch via DenseMacroTile 2x64 even when
-        // `has_compact128_lane == true`, so VRAM estimates must use dense sizing (`compact128 = false`).
+        // When `compact128` is unavailable (`has_compact128_lane == false`), sm_100 / sm_103
+        // (Blackwell Datacenter) dispatch via DenseMacroTile 2x64 and must use dense VRAM sizing.
         for sm in [100u16, 103u16] {
             let full = select_auto_geometry(
                 GpuArch::CudaSm(sm),
                 80 * 1024 * 1024 * 1024,
                 None,
-                true,
+                false,
             );
-            assert!(!full.compact128, "sm_{sm} 2x64 TMA must set compact128=false");
+            assert!(!full.compact128, "sm_{sm} 2x64 TMA fallback must set compact128=false");
             assert!(
                 full.estimated_vram_bytes > 1024 * 1024 * 1024,
                 "sm_{sm} 2x64 dense estimate must reflect >1 GiB dense matrices, got {}",
@@ -689,16 +711,35 @@ mod tests {
                 GpuArch::CudaSm(sm),
                 80 * 1024 * 1024 * 1024,
                 Some(1_200),
-                true,
+                false,
             );
             assert!(!tight.compact128);
             assert!(tight.params().n < 393_216);
             assert!(tight.estimated_vram_bytes <= 1_200 * 1024 * 1024);
+
+            // When `compact128` IS available, sm_100 / sm_103 select Gen16x12 basis-resident mode.
+            let c128 = select_auto_geometry(
+                GpuArch::CudaSm(sm),
+                80 * 1024 * 1024 * 1024,
+                None,
+                true,
+            );
+            assert!(c128.compact128, "sm_{sm} with compact128 must select Gen16x12");
+            assert!(c128.config.is_strided_16x12());
+            assert_eq!(c128.params(), QualifiedProfile::Gen16x12.params());
+            assert!(c128.estimated_vram_bytes < 200 * 1024 * 1024);
         }
 
-        // Standard fallback (e.g., sm_75 or extreme budget) must also report compact128 = false.
-        let turing = select_auto_geometry(GpuArch::CudaSm(75), 8 * 1024 * 1024 * 1024, None, true);
-        assert!(!turing.compact128);
-        assert!(turing.estimated_vram_bytes > 1024 * 1024 * 1024);
+        // Non-Tensor Turing (has_compact128_lane == false) falls back to dense sizing (`compact128 = false`).
+        let gtx1660s = select_auto_geometry(GpuArch::CudaSm(75), 8 * 1024 * 1024 * 1024, None, false);
+        assert!(!gtx1660s.compact128);
+        assert!(gtx1660s.estimated_vram_bytes > 1024 * 1024 * 1024);
+
+        // Tensor-Core Turing (`sm_75`, has_compact128_lane == true) selects Turing16x8 compact128.
+        let rtx2060s = select_auto_geometry(GpuArch::CudaSm(75), 8 * 1024 * 1024 * 1024, None, true);
+        assert!(rtx2060s.compact128);
+        assert!(rtx2060s.config.is_strided_turing_16x8());
+        assert_eq!(rtx2060s.params(), QualifiedProfile::Turing16x8.params());
+        assert!(rtx2060s.estimated_vram_bytes < 200 * 1024 * 1024);
     }
 }

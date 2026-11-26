@@ -17,6 +17,7 @@ pub use jobprep::{
     digest_to_le_words, le_words_to_digest, prepare_gpu_job, prepare_gpu_job_with_options,
     prepare_gpu_job_with_version, validate_compact128_geometry, Compact128BufferLayout,
     JobPrepError, JobPrepOptions, PreparedGpuJob, COMPACT128_CTA_SMEM_BYTES,
+    COMPACT128_SM75_CTA_SMEM_BYTES,
 };
 pub use meter::{GpuHashrateMeter, GpuMeterSnapshot, IterProfileStats, MeterOverflowError};
 pub use params::{

@@ -191,6 +191,20 @@ impl PeriodicPattern {
         (Self::strided_16_rows(), Self::strided_12_cols())
     }
 
+    /// Canonical Turing (`sm_75`) `128x256` compact128 strided 8-col pattern:
+    /// `shape = [(1, 2), (64, 4), (256, 1)]` (period `256`, indices
+    /// `[0, 1, 64, 65, 128, 129, 192, 193]`).
+    pub const fn strided_turing_8_cols() -> Self {
+        Self {
+            shape: [(1, 2), (64, 4), (256, 1)],
+        }
+    }
+
+    /// Returns the canonical `(rows_pattern, cols_pattern)` pair for Turing (`sm_75`) `16x8`.
+    pub const fn strided_turing_16x8() -> (Self, Self) {
+        (Self::strided_16_rows(), Self::strided_turing_8_cols())
+    }
+
     /// Converts a serializable [`PeriodicPatternSpec`] into a validated 3D [`PeriodicPattern`].
     pub fn from_spec(spec: &PeriodicPatternSpec) -> Result<Self, VerifyError> {
         spec.validate()
@@ -3410,6 +3424,20 @@ mod tests {
             let bytes = pat.to_bytes();
             assert_eq!(PeriodicPattern::from_bytes(&bytes).unwrap(), pat);
         }
+
+        // Turing `sm_75` compact128 strided 8 cols: [(1, 2), (64, 4), (256, 1)], period 256.
+        let t_cols = PeriodicPattern::from_spec(&PeriodicPatternSpec::strided_turing_8_cols())
+            .expect("Turing 8-col spec must be canonical");
+        assert_eq!(t_cols, PeriodicPattern::strided_turing_8_cols());
+        assert_eq!(t_cols.shape, [(1, 2), (64, 4), (256, 1)]);
+        assert_eq!(t_cols.to_list(), vec![0, 1, 64, 65, 128, 129, 192, 193]);
+        // Valid tile_col offsets in [0, 256) are exact 8*w + 2*tig (w in 0..8, tig in 0..4) -> 32 offsets.
+        let expected_valid: Vec<u32> = (0..8)
+            .flat_map(|w| (0..4).map(move |tig| w * 8 + tig * 2))
+            .collect();
+        assert_eq!(t_cols.valid_offsets_in(256), expected_valid);
+        let t_bytes = t_cols.to_bytes();
+        assert_eq!(PeriodicPattern::from_bytes(&t_bytes).unwrap(), t_cols);
     }
 
     #[test]

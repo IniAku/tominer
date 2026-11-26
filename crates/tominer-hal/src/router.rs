@@ -171,9 +171,9 @@ pub fn specialized_lane_hint(identity: &GpuIdentity) -> SpecializedLaneHint {
             } else {
                 SpecializedLaneHint {
                     kind: SpecializedDispatchKind::CudaTuringCompact,
-                    compact128_artifact_id: None,
+                    compact128_artifact_id: Some("cuda-sm75-compact128-v1".into()),
                     compact128_ptx_artifact_id: None,
-                    compact128_fallback_id: None,
+                    compact128_fallback_id: Some("cuda-ptx-compute75-compact128-v1".into()),
                     supports_rdna2_basis_gather: false,
                     supports_rdna4_variants: false,
                     prefers_tma: false,
@@ -203,7 +203,7 @@ pub fn specialized_lane_hint(identity: &GpuIdentity) -> SpecializedLaneHint {
             is_non_tensor_turing_dp4a: false,
         },
         GpuArch::CudaSm(100 | 103) => SpecializedLaneHint {
-            kind: SpecializedDispatchKind::CudaTma,
+            kind: SpecializedDispatchKind::CudaCompact128,
             compact128_artifact_id: None,
             compact128_ptx_artifact_id: None,
             compact128_fallback_id: Some("cuda-ptx-compute80-compact128-v1".into()),
@@ -947,11 +947,15 @@ mod tests {
             Some("cuda-ptx-compute80-compact128-v1")
         );
 
-        // sm_100 / sm_103 -> TMA hints
+        // sm_100 / sm_103 -> compact128 via compute_80 PTX (retains prefers_tma for dense fallback)
         for sm in [100u16, 103u16] {
             let h = specialized_lane_hint(&mock_identity(Vendor::Nvidia, GpuArch::CudaSm(sm)));
-            assert_eq!(h.kind, SpecializedDispatchKind::CudaTma);
+            assert_eq!(h.kind, SpecializedDispatchKind::CudaCompact128);
             assert!(h.prefers_tma);
+            assert_eq!(
+                h.compact128_fallback_id.as_deref(),
+                Some("cuda-ptx-compute80-compact128-v1")
+            );
         }
 
         // AMD RDNA2 basis-gather & RDNA4 variants

@@ -72,6 +72,25 @@ __device__ __forceinline__ int32_t dp4a_s32(int32_t a4, int32_t b4, int32_t acc)
 #endif
 }
 
+// In-place `+r` Turing sm_75+ 8x8x16 signed INT8 Tensor Core MMA (wrapping s32 accumulation).
+__device__ __forceinline__ void mma_m8n8k16_s8_inplace(
+    int32_t& c0,
+    int32_t& c1,
+    uint32_t a0,
+    uint32_t b0
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm(
+        "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 "
+        "{%0, %1}, {%2}, {%3}, {%0, %1};\n"
+        : "+r"(c0), "+r"(c1)
+        : "r"(a0), "r"(b0)
+    );
+#else
+    (void)c0; (void)c1; (void)a0; (void)b0;
+#endif
+}
+
 // Turing sm_75+ 8x8x16 signed INT8 Tensor Core MMA (wrapping s32 accumulation).
 __device__ __forceinline__ void mma_m8n8k16_s8(
     int32_t& d0,

@@ -552,6 +552,14 @@ impl PeriodicPatternSpec {
         }
     }
 
+    /// Canonical Turing (`sm_75`) `128x256` compact128 strided 8-col pattern:
+    /// `[(1, 2), (64, 4), (256, 1)]` -> `[0, 1, 64, 65, 128, 129, 192, 193]`.
+    pub fn strided_turing_8_cols() -> Self {
+        Self {
+            strides: vec![(1, 2), (64, 4), (256, 1)],
+        }
+    }
+
     /// Canonical RDNA2 (`gfx103x`) strided 8-row pattern: `[(1, 4), (64, 2)]` (period `128`,
     /// indices `[0, 1, 2, 3, 64, 65, 66, 67]`, valid offsets `0, 4, ..., 60` mod 128).
     pub fn strided_rdna2_8_rows() -> Self {
@@ -695,6 +703,31 @@ impl PearlMiningConfig {
             rows_pattern_spec: Some(PeriodicPatternSpec::strided_16_rows()),
             cols_pattern_spec: Some(PeriodicPatternSpec::strided_12_cols()),
         }
+    }
+
+    /// Returns `true` if this config uses the canonical `sm_80+` strided `16x12` pattern pair.
+    pub fn is_strided_16x12(&self) -> bool {
+        self.params.rows_pattern == 16
+            && self.params.cols_pattern == 12
+            && self.rows_pattern_spec.as_ref() == Some(&PeriodicPatternSpec::strided_16_rows())
+            && self.cols_pattern_spec.as_ref() == Some(&PeriodicPatternSpec::strided_12_cols())
+    }
+
+    /// Creates a [`PearlMiningConfig`] with canonical Turing (`sm_75`) strided `16x8` pattern specs.
+    pub fn with_strided_turing_16x8(params: PearlMiningParams) -> Self {
+        Self {
+            params,
+            rows_pattern_spec: Some(PeriodicPatternSpec::strided_16_rows()),
+            cols_pattern_spec: Some(PeriodicPatternSpec::strided_turing_8_cols()),
+        }
+    }
+
+    /// Returns `true` if this config uses the canonical Turing (`sm_75`) strided `16x8` pattern pair.
+    pub fn is_strided_turing_16x8(&self) -> bool {
+        self.params.rows_pattern == 16
+            && self.params.cols_pattern == 8
+            && self.rows_pattern_spec.as_ref() == Some(&PeriodicPatternSpec::strided_16_rows())
+            && self.cols_pattern_spec.as_ref() == Some(&PeriodicPatternSpec::strided_turing_8_cols())
     }
 
     /// Canonical strided `16x12` config (`16385 x 65536 x 8192`, `rank=128`).

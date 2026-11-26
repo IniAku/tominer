@@ -775,13 +775,18 @@ impl CudaDevice {
         )
     }
 
-    /// Configures `prl_compact_gemm_jackpot` for `101,376 B` (`0x18C00` = `99 KiB`) dynamic SMEM
-    /// and `100%` shared-memory carveout (`P0-1`).
+    /// Configures `prl_compact_gemm_jackpot` dynamic SMEM (`62,208 B` on Turing `sm_75`,
+    /// `101,376 B` = `99 KiB` on `sm_80+`) and `100%` shared-memory carveout (`P0-1`).
     pub fn configure_compact128_function(&self, func: FunctionHandle) -> Result<(), HalError> {
+        let dyn_smem_bytes = if matches!(self.identity.arch, GpuArch::CudaSm(75)) {
+            TURING_COMPACT_DYNAMIC_SMEM_BYTES
+        } else {
+            COMPACT128_DYNAMIC_SMEM_BYTES
+        };
         self.set_function_attribute(
             func,
             CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-            COMPACT128_DYNAMIC_SMEM_BYTES,
+            dyn_smem_bytes,
         )?;
         self.set_function_attribute(
             func,
@@ -2147,6 +2152,28 @@ mod tests {
                 payload: dummy_ptx("sm_75", "prl_gemm_sm75_dp4a_tile"),
             },
             BundleBuildInput {
+                artifact_id: "cuda-sm75-compact128-v1".into(),
+                vendor: Vendor::Nvidia,
+                arch: "sm_75".into(),
+                role: BundleRole::NoisyGemm,
+                profile: "compact128".into(),
+                format: BundleFormat::CubinElf,
+                min_driver: "525.60".into(),
+                symbols: vec!["prl_compact_gemm_jackpot".into()],
+                payload: dummy_cubin(),
+            },
+            BundleBuildInput {
+                artifact_id: "cuda-ptx-compute75-compact128-v1".into(),
+                vendor: Vendor::Nvidia,
+                arch: "compute_75".into(),
+                role: BundleRole::NoisyGemm,
+                profile: "compact128".into(),
+                format: BundleFormat::PtxText,
+                min_driver: "525.60".into(),
+                symbols: vec!["prl_compact_gemm_jackpot".into()],
+                payload: dummy_ptx("sm_75", "prl_compact_gemm_jackpot"),
+            },
+            BundleBuildInput {
                 artifact_id: "cuda-sm89-compact128-v1".into(),
                 vendor: Vendor::Nvidia,
                 arch: "sm_89".into(),
@@ -2194,15 +2221,36 @@ mod tests {
         let raw = build_bundle("test-compact128", HOST_OS_ABI_PORTABLE, 0b11, &inputs).unwrap();
         let bundle = VerifiedBundle::from_bytes(&raw).unwrap();
 
-        // GTX 1660 Super (0x21C4) routes to compute_75 dp4a PTX instead of sm_75 Tensor Core cubin.
+        // GTX 1660 Super (0x21C4) routes to compute_75 dp4a PTX instead of sm_75 Tensor Core cubin,
+        // and never resolves any compact128 candidate.
         let gtx1660s = mock_nv_id(75, 0x21C4);
         let lane = resolve_cuda_lane(&gtx1660s, &bundle, MemoryClockSnapshot::default(), None).unwrap();
         assert_eq!(lane.entry.artifact_id, "nvidia-compute_75-gemm-ptx-v1");
+        assert!(resolve_cuda_compact128_candidates(&gtx1660s, &bundle).is_empty());
 
-        // RTX 2060 (0x1F08) routes to sm_75 Tensor Core cubin.
+        // RTX 2060 (0x1F08) resolves sm_75 Tensor Core cubin on dense path AND
+        // sm_75 compact128 cubin -> compute_75 compact128 PTX on compact128 path.
         let rtx2060 = mock_nv_id(75, 0x1F08);
         let lane_tc = resolve_cuda_lane(&rtx2060, &bundle, MemoryClockSnapshot::default(), None).unwrap();
         assert_eq!(lane_tc.entry.artifact_id, "nvidia-sm75-gemm-base-v1");
+        let c75_candidates: Vec<&str> = resolve_cuda_compact128_candidates(&rtx2060, &bundle)
+            .into_iter()
+            .map(|(e, _)| e.artifact_id.as_str())
+            .collect();
+        assert_eq!(
+            c75_candidates,
+            vec![
+                "cuda-sm75-compact128-v1",
+                "cuda-ptx-compute75-compact128-v1",
+            ]
+        );
+
+        // Datacenter sm_100 / sm_103 resolve compute_80 compact128 PTX.
+        for dc_sm in [100u16, 103u16] {
+            let dc = mock_nv_id(dc_sm, 0x2900);
+            let (cdc, _) = resolve_cuda_compact128_lane(&dc, &bundle).unwrap();
+            assert_eq!(cdc.artifact_id, "cuda-ptx-compute80-compact128-v1");
+        }
 
         // sm_89 resolves exact compact128 cubin; sm_86 and sm_90 fall back to compute_80 compact128 PTX.
         let rtx4080 = mock_nv_id(89, 0x2704);

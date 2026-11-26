@@ -329,7 +329,26 @@ pub fn build_cuda_matrix(custom_targets: Option<&[String]>) -> Vec<CudaArtifactS
             extra_defines: &[],
             symbols: &["prl_gemm_ptx_tile"],
         },
-        // P0-1 Rank-128 Basis-Resident `compact128` 7-Kernel Suite (`sm_86`, `sm_89`, `sm_120a`, `compute_80` + `compute_120a` PTX)
+        // P0-1 Rank-128 Basis-Resident `compact128` 7-Kernel Suite
+        // (`sm_75` + `compute_75` PTX Turing 128x256, `sm_86`/`sm_89`/`sm_120a` + `compute_80`/`120a` PTX 128x384)
+        GemmMatrixRow {
+            artifact_id: "cuda-sm75-compact128-v1",
+            source_file: "compact128/compact128_sm75_kernels.cu",
+            arch: "sm_75",
+            profile: "compact128",
+            format: CudaOutputFormat::CubinElf,
+            extra_defines: &[],
+            symbols: COMPACT128_SYMBOLS,
+        },
+        GemmMatrixRow {
+            artifact_id: "cuda-ptx-compute75-compact128-v1",
+            source_file: "compact128/compact128_sm75_kernels.cu",
+            arch: "compute_75",
+            profile: "compact128",
+            format: CudaOutputFormat::PtxText,
+            extra_defines: &[],
+            symbols: COMPACT128_SYMBOLS,
+        },
         GemmMatrixRow {
             artifact_id: "cuda-sm86-compact128-v1",
             source_file: "compact128/compact128_kernels.cu",
@@ -807,6 +826,10 @@ pub fn build_cuda_bundle(
                 .arg(&shim_inc_dir)
                 .arg("-I")
                 .arg(".");
+            if spec.arch == "compute_75" && spec.profile == "compact128" {
+                // `ldmatrix.m8n8.x4.trans.b16` and `mma.m8n8k16.s8` require PTX ISA 6.5 (CUDA 10.2+).
+                cmd.args(["-Xclang", "-target-feature", "-Xclang", "+ptx65"]);
+            }
         } else {
             cmd.arg(spec.format.nvcc_flag())
                 .arg(format!("-arch={}", spec.arch))
@@ -936,8 +959,8 @@ mod tests {
     #[test]
     fn cuda_matrix_matches_hal_router_artifact_ids_and_sources_exist() {
         let matrix = build_cuda_matrix(None);
-        // 21 GEMM (16 standard/PTX + 5 compact128) + 10 jobprep + (7 * 3) support = 52 entries
-        assert_eq!(matrix.len(), 52);
+        // 23 GEMM (16 standard/PTX + 7 compact128) + 10 jobprep + (7 * 3) support = 54 entries
+        assert_eq!(matrix.len(), 54);
 
         let ids: BTreeSet<&str> = matrix.iter().map(|s| s.artifact_id.as_str()).collect();
         assert_eq!(ids.len(), matrix.len(), "artifact IDs must be unique");
@@ -961,6 +984,8 @@ mod tests {
             "nvidia-compute_80-gemm-ptx-v1",
             "nvidia-compute_89-gemm-ptx-v1",
             "nvidia-compute_90-gemm-ptx-v1",
+            "cuda-sm75-compact128-v1",
+            "cuda-ptx-compute75-compact128-v1",
             "cuda-sm86-compact128-v1",
             "cuda-sm89-compact128-v1",
             "cuda-sm120-compact128-v1",
@@ -1030,7 +1055,7 @@ mod tests {
         )
         .unwrap();
         assert!(report.dry_run);
-        assert_eq!(report.entry_count, 52);
+        assert_eq!(report.entry_count, 54);
     }
 
     #[test]

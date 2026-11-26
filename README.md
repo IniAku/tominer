@@ -24,7 +24,8 @@
 
 - **0% Dev Fee & Zero Call-Homes:** No hidden fee pools, no remote telemetry beacons, no cloud OC dependencies, and no external `wget`/`curl` shell-outs. Outbound connections are restricted strictly to your configured pool(s), optional IP-literal DoH resolvers, and optional SOCKS5 proxy.
 - **Near-Peak GPU Kernels & Ultra-Low VRAM Across NVIDIA & AMD:**
-  - **NVIDIA Ampere / Ada / Hopper / Blackwell (`sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_120a`):** Rank-128 basis-resident `compact128` 1×8-warp Tensor Core engine (`128×384` CTA, `2×` barrier-fused 4-stage pipeline, `101,376 B` = `99 KiB` 4 KiB-aligned shared memory, `+63` SWAR base, zero register spills, depth-2 pinned graph pipeline, native `sm_120a` `ldmatrix.m16n16.x2.trans.b8`, **`< 175 MiB` total VRAM** and **`0–1%` memory-bus load**).
+  - **NVIDIA Turing (`sm_75`, Tensor Core RTX 20-series):** Dedicated rank-128 basis-resident `compact128` 1×8-warp Tensor Core engine (`128×256` CTA, `60 KiB` planar SMEM, strided `16×8`, `+63` SWAR base, `236` regs, zero spills, **`~127 MiB` VRAM delta**).
+  - **NVIDIA Ampere / Ada / Hopper / Blackwell (`sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_100a`/`103a`, `sm_120a`):** Rank-128 basis-resident `compact128` 1×8-warp Tensor Core engine (`128×384` CTA, `2×` barrier-fused 4-stage pipeline, `101,376 B` = `99 KiB` 4 KiB-aligned shared memory, `+63` SWAR base, zero register spills, depth-2 pinned graph pipeline, native `sm_120a` `ldmatrix.m16n16.x2.trans.b8`, **`< 200 MiB` total VRAM** and **`0–2%` memory-bus load**).
   - **AMD RDNA2 (`gfx103x`):** Rank-major `v_dot4c_i32_i8` strided `8×16` basis-gather (`+63` SWAR base, Infinity-Cache-resident `U_B`, `56 KiB` LDS, **`~170 MiB` total VRAM**, depth-2 overlapped execution with sub-ms in-place job switching and VRAM-backed cooperative cancellation).
   - **AMD RDNA3 / RDNA4 (`gfx11xx` / `gfx12xx`):** Basis-resident rank-128 `hip-wmma-basis` INT8 `v_wmma_i32_16x16x16_iu8` strided `8×16` engines (`< 150 MiB` total VRAM, `8–32 MiB` Infinity-Cache `U_B`; Wave32 `128×256` on RDNA3 and **Wave64** `256×256` `K=64` quad-step with GFX12 split barriers on RDNA4) with automatic packed-WMMA fallback for `rank > 128`.
 - **Zero OpenCL / Mesa Rusticl Hangs:** Dynamically loads `libcuda.so.1` / `nvcuda.dll` and `libamdhip64.so` / `amdhip64.dll` (plus Linux `/dev/kfd`) via `dlopen`. Never touches `libOpenCL` or invokes runtime `comgr` source compilation.
@@ -41,12 +42,12 @@
 
 | Vendor | Supported Targets | Representative GPUs | Compute Backend & Primary Lane |
 | --- | --- | --- | --- |
-| **NVIDIA Turing (Tensor)** | `sm_75` | RTX 2060–2080 Ti, CMP 40HX/50HX | CUDA Driver API (`mma.sync.m8n8k16.s8` + `405/810 MHz` low-BW lane) |
+| **NVIDIA Turing (Tensor)** | `sm_75` | RTX 2060–2080 Ti, CMP 40HX/50HX | `compact128` 1×8-warp basis-resident INT8 Tensor Core (`16×8`, `60 KiB` SMEM, `236` regs, zero spills, `~127 MiB` VRAM delta) + `405/810 MHz` fallback |
 | **NVIDIA Turing (non-Tensor)** | `sm_75` (`compute_75`) | GTX 1650–1660 Ti / SUPER, MX450, T400–T2000, CMP 30HX | CUDA Driver API (`dp4a` lane, auto-routed by PCI ID + Windows SKU-name fallback) |
 | **NVIDIA Ampere** | `sm_80`, `sm_86` | A100, CMP 90HX/170HX (`sm_80`); RTX 3050–3090 Ti (`sm_86`) | `compact128` 1×8-warp basis-resident INT8 Tensor Core (`sm_80`/`sm_86`) + `mma.sync.m16n8k32.s8` + CUDA Graphs & L2 persistence |
 | **NVIDIA Ada Lovelace** | `sm_89` | RTX 4060–4090, L40S | `compact128` 1×8-warp 2× barrier-fused basis-resident (`99 KiB` SMEM, `+63` SWAR, `246` regs, zero spills) + CUDA Graphs & Conditional Handles |
 | **NVIDIA Hopper** | `sm_90a` | H100, H200 | `compact128` basis-resident (`sm_90`) + `mma.sync.aligned.m16n8k32.s8` + TMA `CUtensorMap` `2×64` lane |
-| **NVIDIA Blackwell** | `sm_100a`, `sm_103a`, `sm_120a` | B200/B300 (`sm_100a`/`103a`), RTX 5050–5090 (`sm_120a`) | Datacenter TMA `2×64` (`sm_100a`/`103a`); Consumer `compact128` with native `ldmatrix.m16n16.x2.trans.b8` (`sm_120a`) |
+| **NVIDIA Blackwell** | `sm_100a`, `sm_103a`, `sm_120a` | B200/B300 (`sm_100a`/`103a`), RTX 5050–5090 (`sm_120a`) | `compact128` basis-resident (`sm_100`/`103` via `compute_80` PTX; `sm_120a` native `ldmatrix.m16n16.x2.trans.b8`) + TMA `2×64` fallback |
 | **NVIDIA Forward-Compat** | `compute_75`/`80`/`89`/`90`/`120a` PTX | Newer / unlisted CUDA GPUs | Verified PTX JIT (gated strictly on startup self-test & `pow_ref`) |
 | **AMD RDNA2** | `gfx1030`, `gfx1031`, `gfx1032`, `gfx10-3-generic` | RX 6500 XT–6950 XT, RX 6700 XT, RX 6750 GRE, BC-250 | Offline HIP HSACO (`v_dot4c_i32_i8` Wave32 rank-major strided `8×16` basis-gather, `+63` SWAR, Infinity Cache `U_B`, depth-2 overlapped) |
 | **AMD RDNA3** | `gfx1100`–`gfx1103` | RX 7600–7900 XTX | Offline HIP HSACO (`hip-wmma-basis` Wave32 `128×256` `< 150 MiB` VRAM + packed-WMMA fallback for `rank > 128`) |
@@ -77,7 +78,7 @@ Measured live on mainnet Pearl Stratum `v2` (`cert_version = 3`, `100%` CPU `pow
 | **NVIDIA RTX 3070** (`sm_86`, 46 SMs) | Windows CUDA | `compact128` (`16×12` strided) | **`75.98–80.57 TH/s`** | `176.2 W` (`431 GH/J`) | **`150 MiB`** *(0% mem bus)* |
 | **NVIDIA RTX 3060** (`sm_86`, 28 SMs) | Windows CUDA 12.4 | `compact128` (`16×12`, portable PTX) | **`49.77 TH/s`** *(51.46 pk)* | `168.0 W` (`296 GH/J`) | **`~145 MiB`** *(0% mem bus)* |
 | **NVIDIA RTX 3050** (`sm_86`, 20 SMs) | Windows CUDA | `compact128` (`16×12`, 2× fused CUBIN) | **`35.51 TH/s`** *(35.64 pk)* | `1897 MHz` (`18.72 TH/s/GHz`) | **`~140 MiB`** *(0% mem bus)* |
-| **NVIDIA RTX 2060 SUPER** (`sm_75`, 34 SMs) | Windows CUDA | `sm75-base` (Turing Tensor Core CUBIN) | **`11.35 TH/s`** | `195.7 W` (`58 GH/J`) | **`~1.1 GiB`** |
+| **NVIDIA RTX 2060 SUPER** (`sm_75`, 34 SMs) | Windows CUDA | `compact128` (`16×8`, Turing CUBIN) | **`48.05 TH/s`** *(48.59 pk)* | `207.8 W` (`231 GH/J`) | **`~127 MiB`** |
 | **AMD RX 6700 XT** (`gfx1031`, 40 CUs) | Linux HIP | `rdna2-basis` (`8×16` strided, depth-2) | **`22.26–22.45 TH/s`** | `195–205 W` (`114 GH/J`) | **`~170 MiB`** *(96 MHz mem)* |
 | **AMD RX 7600** (`gfx1102`, 32 CUs) | Windows HIP + ADL2 | `hip-wmma-basis` (`8×16` strided) | **`18.82 TH/s`** | `181 W` (`104 GH/J`) | **`< 150 MiB`** |
 | **AMD RX 6500 XT** (`gfx1034`, 4 GiB) | Windows HIP | `rdna2-basis` (`8×16` strided) | **`9.17 TH/s`** | `91 W` (`101 GH/J`) | **`~170 MiB`** *(4 GiB-safe)* |

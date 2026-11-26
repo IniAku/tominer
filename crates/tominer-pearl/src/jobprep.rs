@@ -33,6 +33,11 @@ const SPARSE_TOP_LEVEL_CUT: usize = 2_048;
 /// 4 KiB-alignment slack for Blackwell `sm_120`, where `dyn_smem` starts at `0x0400`).
 pub const COMPACT128_CTA_SMEM_BYTES: usize = 101_376;
 
+/// Dynamic shared memory requirement for the Turing (`sm_75`) `128x256` `1x8`-warp compact128 CTA
+/// (`61,440 B` = `60 KiB`: `57,472 B` planar `U_B` + `U_A` + ping-pong `A_stage` + alignment slack,
+/// well within Turing's `64 KiB` opt-in limit).
+pub const COMPACT128_SM75_CTA_SMEM_BYTES: usize = 61_440;
+
 /// Options controlling [`prepare_gpu_job_with_options`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobPrepOptions {
@@ -170,9 +175,9 @@ impl Compact128BufferLayout {
     }
 }
 
-/// Validates that `(config, params)` satisfies all `P0-1`/`P0-2` `128x384` compact128 CTA
-/// invariants (`search_m % 128 == 0`, `n % 384 == 0`, `k % 128 == 0`, `rank == 128`, strided
-/// `16x12` patterns).
+/// Validates that `(config, params)` satisfies all `P0-1`/`P0-2` compact128 CTA invariants:
+/// - `sm_80+` `128x384`: `search_m % 128 == 0`, `n % 384 == 0`, `k % 128 == 0`, `rank == 128`, strided `16x12`.
+/// - `sm_75` `128x256`: `search_m % 128 == 0`, `n % 256 == 0`, `k % 128 == 0`, `rank == 128`, strided `16x8`.
 pub fn validate_compact128_geometry(
     config: &MiningConfiguration,
     params: &PearlMiningParams,
@@ -190,23 +195,33 @@ pub fn validate_compact128_geometry(
             params.search_m()
         )));
     }
-    if params.n < 384 || params.n % 384 != 0 {
-        return Err(JobPrepError::InvalidGeometry(format!(
-            "compact128 requires n={} >= 384 and divisible by 384",
-            params.n
-        )));
-    }
     if params.k < 2048 || params.k % 128 != 0 {
         return Err(JobPrepError::InvalidGeometry(format!(
             "compact128 requires k={} >= 2048 and divisible by 128",
             params.k
         )));
     }
-    if config.rows_pattern != PeriodicPattern::strided_16_rows()
-        || config.cols_pattern != PeriodicPattern::strided_12_cols()
-    {
+    let is_16x12 = config.rows_pattern == PeriodicPattern::strided_16_rows()
+        && config.cols_pattern == PeriodicPattern::strided_12_cols();
+    let is_turing_16x8 = config.rows_pattern == PeriodicPattern::strided_16_rows()
+        && config.cols_pattern == PeriodicPattern::strided_turing_8_cols();
+    if is_16x12 {
+        if params.n < 384 || params.n % 384 != 0 {
+            return Err(JobPrepError::InvalidGeometry(format!(
+                "compact128 (16x12) requires n={} >= 384 and divisible by 384",
+                params.n
+            )));
+        }
+    } else if is_turing_16x8 {
+        if params.n < 256 || params.n % 256 != 0 {
+            return Err(JobPrepError::InvalidGeometry(format!(
+                "compact128 (Turing 16x8) requires n={} >= 256 and divisible by 256",
+                params.n
+            )));
+        }
+    } else {
         return Err(JobPrepError::InvalidGeometry(
-            "compact128 requires canonical strided 16x12 PeriodicPatterns".into(),
+            "compact128 requires canonical strided 16x12 or Turing 16x8 PeriodicPatterns".into(),
         ));
     }
     Ok(())

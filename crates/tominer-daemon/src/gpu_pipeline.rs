@@ -39,7 +39,7 @@ use tominer_pearl::{
     prepare_gpu_job_with_options, select_auto_geometry, validate_compact128_geometry,
     Compact128BufferLayout, FrozenNonceFrame, GpuHashrateMeter, GpuMeterSnapshot, JobPrepError,
     JobPrepOptions, PreparedGpuJob, SelfTestError, COMPACT128_CTA_SMEM_BYTES,
-    VRAM_GUARD_HEADROOM_BYTES,
+    COMPACT128_SM75_CTA_SMEM_BYTES, VRAM_GUARD_HEADROOM_BYTES,
 };
 use tracing::{debug, info, warn};
 
@@ -143,14 +143,19 @@ pub fn resolve_job_dispatch(
         let auto = select_auto_geometry(arch, free_vram_bytes, vram_budget_mib, basis_capable);
         let p = auto.config.params;
 
+        let compact128_cta_n: u32 = if matches!(arch, GpuArch::CudaSm(75)) {
+            256
+        } else {
+            384
+        };
         if caps.has_compact128
             && auto.compact128
             && auto.config.rows_pattern_spec.is_some()
             && auto.config.cols_pattern_spec.is_some()
             && p.search_m() >= 128
             && p.search_m() % 128 == 0
-            && p.n >= 384
-            && p.n % 384 == 0
+            && p.n >= compact128_cta_n
+            && p.n % compact128_cta_n == 0
             && p.k >= 2048
             && p.k % 128 == 0
         {
@@ -270,7 +275,25 @@ pub fn resolve_job_dispatch(
 
     // Pool pushed explicit `pearl.set_mining_params`: preserve exact `(m, n, k, rank, h, w)`.
     let p = pool_job.params;
+    if caps.has_compact128 && matches!(arch, GpuArch::CudaSm(75))
+        && p.rows_pattern == 16
+        && p.cols_pattern == 8
+        && p.rank == 128
+        && p.search_m() >= 128
+        && p.search_m() % 128 == 0
+        && p.n >= 256
+        && p.n % 256 == 0
+        && p.k >= 2048
+        && p.k % 128 == 0
+    {
+        return ResolvedJobDispatch {
+            config: PearlMiningConfig::with_strided_turing_16x8(p),
+            mode: ActiveDispatchMode::CudaCompact128,
+            auto_selected: false,
+        };
+    }
     if caps.has_compact128
+        && !matches!(arch, GpuArch::CudaSm(75))
         && p.is_16x12()
         && p.rank == 128
         && p.search_m() >= 128
@@ -809,6 +832,10 @@ impl CompactSlotBufs {
 
 struct Compact128JobState {
     params: PearlMiningParams,
+    /// CTA column tile width (`256` on Turing `sm_75`, `384` on Ampere/Ada/Hopper/Blackwell `sm_80+`).
+    cta_n: u32,
+    /// CTA dynamic SMEM launch bytes (`61,440 B` on `sm_75`, `101,376 B` on `sm_80+`).
+    cta_smem_bytes: u32,
     fn_basis_b: FunctionHandle,
     fn_pairs_b: FunctionHandle,
     fn_schedule_b: FunctionHandle,
@@ -862,8 +889,16 @@ impl Compact128JobState {
             }
         };
 
+        let is_turing = matches!(dev.identity().arch, GpuArch::CudaSm(75));
+        let (cta_n, cta_smem_bytes) = if is_turing {
+            (256u32, COMPACT128_SM75_CTA_SMEM_BYTES as u32)
+        } else {
+            (384u32, COMPACT128_CTA_SMEM_BYTES as u32)
+        };
         let state = Self {
             params: p,
+            cta_n,
+            cta_smem_bytes,
             fn_basis_b,
             fn_pairs_b,
             fn_schedule_b,
@@ -918,7 +953,7 @@ impl Compact128JobState {
                     (&mut a_n as *mut u32).cast(),
                     (&mut a_ub as *mut u64).cast(),
                 ];
-                let dims = LaunchDims::linear((p.n / 384).max(1), 256);
+                let dims = LaunchDims::linear((p.n / self.cta_n).max(1), 256);
                 // SAFETY: `args` strictly matches `prl_compact_basis_b(const u32*, u32, i8*)`.
                 unsafe { dev.launch_kernel(self.fn_basis_b, dims, 0, shadow_stream, &mut args)? };
             }
@@ -1175,12 +1210,12 @@ impl Compact128JobState {
         ];
 
         // SAFETY: `args` strictly matches the 21-parameter C ABI of `prl_compact_gemm_jackpot`
-        // with `COMPACT128_CTA_SMEM_BYTES` (`101,376 B` = `99 KiB`) dynamic SMEM.
+        // with `self.cta_smem_bytes` (`61,440 B` on `sm_75`, `101,376 B` on `sm_80+`) dynamic SMEM.
         unsafe {
             dev.launch_kernel(
                 self.fn_gemm_jackpot,
                 dims,
-                COMPACT128_CTA_SMEM_BYTES as u32,
+                self.cta_smem_bytes,
                 active_stream,
                 &mut args,
             )?;
@@ -2990,21 +3025,21 @@ impl GpuExecutionPipeline {
                         // so merging to `chunks = 1` (target ~340-700 ms, well below 2 s WDDM TDR)
                         // enables 100% depth-2 zero-bubble pre-launch and cuts SM tail imbalance 4x.
                         // Scale initial step-0 chunk floor with `(search_m * k)` relative to default
-                        // `5120 x 32768` so custom large geometries stay safely under WDDM 2 s TDR.
+                        // `5120 x 32768` (and start Turing `sm_75` at `>= 4` chunks) so step 0 stays
+                        // safely under WDDM 2 s TDR on all cards.
                         let work_scale = ((eff_params.search_m() as u64)
                             .saturating_mul(eff_params.k as u64)
                             / (5120u64 * 32_768u64))
                             .clamp(1, 4) as u32;
-                        let init_min_chunks = (2u32.saturating_mul(work_scale)).min(8);
+                        let base_min_chunks = if c.cta_n == 256 { 4u32 } else { 2u32 };
+                        let init_min_chunks = base_min_chunks.saturating_mul(work_scale).min(8);
+                        let total_n_blks = (eff_params.n / c.cta_n).max(1);
                         (
                             BackendJobState::Compact128(c),
-                            AdaptiveBatchTuner::for_compact128(
-                                (eff_params.n / 384).max(1),
-                                max_batch,
-                            )
-                            .with_initial_min_chunks(init_min_chunks)
-                            .with_halve_thresh_ms(780.0)
-                            .with_double_thresh_ms(220.0),
+                            AdaptiveBatchTuner::for_compact128(total_n_blks, max_batch)
+                                .with_initial_min_chunks(init_min_chunks)
+                                .with_halve_thresh_ms(780.0)
+                                .with_double_thresh_ms(220.0),
                             ActiveDispatchMode::CudaCompact128,
                         )
                     }
@@ -3763,7 +3798,7 @@ impl GpuExecutionPipeline {
                 if chunk == 0 {
                     dev.stream_wait_event(active_stream, s.prep_done)?;
                 }
-                let total_n_blks = (p.n / 384).max(1);
+                let total_n_blks = (p.n / c.cta_n).max(1);
                 let base_n_blk_count = (total_n_blks / frozen_chunk_steps).max(1);
                 let n_blk_start = ((chunk as u32) * base_n_blk_count).min(total_n_blks);
                 let n_blk_count = base_n_blk_count.min(total_n_blks.saturating_sub(n_blk_start));
@@ -3771,7 +3806,7 @@ impl GpuExecutionPipeline {
                 // `cuCtxSetLimit` + `cuStreamSetAttribute` L2 window mutations so depth-2 zero-bubble
                 // pre-launch runs without driver-level context-limit stalls.
 
-                let chunk_cols = (n_blk_count * 384) as u64;
+                let chunk_cols = (n_blk_count * c.cta_n) as u64;
                 step_tiles = (batch_size as u64)
                     * ((search_m / p.rows_pattern) as u64)
                     * (chunk_cols / (p.cols_pattern as u64));
@@ -5028,26 +5063,41 @@ pub fn qualify_specialized_lanes(
         rep.rdna2_basis_verified_hits = rep.rdna2_basis_verified_hits.max(res?);
     }
 
-    // 3. Qualify CUDA `compact128` strided `16x12` (`257 x 1536 x 2048`, `batch = 2`) with
-    //    `compute_units = 1` (forcing the persistent CTA loop across `b`, `m_blk`, and `prev_n_blk`
-    //    reuse + reload transitions), non-null `cancel_epoch_dev`, and exact 100.0% GPU-vs-CPU
-    //    `(nonce, tile_row, tile_col)` hit-set equality across both `n_blk_start = 0..1` and `1..3`.
+    // 3. Qualify CUDA `compact128` (`sm_75`: strided `16x8` `257 x 1024 x 2048`; `sm_80+`: strided
+    //    `16x12` `257 x 1536 x 2048`, `batch = 2`) with `compute_units = 1` (forcing the persistent
+    //    CTA loop across `b`, `m_blk`, and `prev_n_blk` reuse + reload transitions), non-null
+    //    `cancel_epoch_dev`, and exact 100.0% GPU-vs-CPU `(nonce, tile_row, tile_col)` hit-set
+    //    equality across both `n_blk_start = 0..1` and `1..3`.
     if let Some((art_id, compact_mod)) = compact128_mod {
         rep.compact128_artifact_id = Some(art_id.clone());
-        let p_c128 = PearlMiningParams {
-            m: 257,
-            n: 1_536, // lcm(256, 384) * 2 = 4 * 384 so `n % 256 == 0` and `n % 384 == 0`.
-            k: 2_048,
-            rank: 128,
-            rows_pattern: 16,
-            cols_pattern: 12,
+        let is_turing = matches!(dev.identity().arch, GpuArch::CudaSm(75));
+        let cta_n: u32 = if is_turing { 256 } else { 384 };
+        let (p_c128, c128_cfg) = if is_turing {
+            let p = PearlMiningParams {
+                m: 257,
+                n: 1_024, // 4 * 256
+                k: 2_048,
+                rank: 128,
+                rows_pattern: 16,
+                cols_pattern: 8,
+            };
+            (p, PearlMiningConfig::with_strided_turing_16x8(p))
+        } else {
+            let p = PearlMiningParams {
+                m: 257,
+                n: 1_536, // lcm(256, 384) * 2 = 4 * 384 so `n % 256 == 0` and `n % 384 == 0`.
+                k: 2_048,
+                rank: 128,
+                rows_pattern: 16,
+                cols_pattern: 12,
+            };
+            (p, PearlMiningConfig::with_strided_16x12(p))
         };
-        let c128_cfg = PearlMiningConfig::with_strided_16x12(p_c128);
-        // `2^231 * (16*12*2048) = 3 * 2^248 = 3/256 * 2^256`: ~1.17% hit rate
-        // (~12/1024 hits for `n_blk 0..1`, ~24/2048 hits for `n_blk 1..3`, well within 64-entry ring).
+        // ~1.17% hit rate (~12/1024 hits for `n_blk 0..1`, ~24/2048 hits for `n_blk 1..3`,
+        // well within 64-entry hit ring) across both `16x8` (Turing) and `16x12` (sm_80+).
         let mut loose_target = [0u8; 32];
         loose_target[2] = 0x00;
-        loose_target[3] = 0x80;
+        loose_target[3] = if is_turing { 0xC0 } else { 0x80 };
         let test_nonces = [7u64, 8u64];
         let gpu_job = prepare_gpu_job_with_options(
             dev,
@@ -5145,8 +5195,8 @@ pub fn qualify_specialized_lanes(
                             }
                         }
 
-                        let col_lo = n_blk_start * 384;
-                        let col_hi = (n_blk_start + n_blk_count) * 384;
+                        let col_lo = n_blk_start * cta_n;
+                        let col_hi = (n_blk_start + n_blk_count) * cta_n;
                         let (cpu_hits, tiles_checked) = compute_cpu_winning_tiles(
                             &gpu_job,
                             &loose_target,
@@ -5266,6 +5316,48 @@ mod tests {
         assert_eq!(d_nv.config.params.n, 261_120);
         assert_eq!(d_nv.config.params.k, 32_768);
         assert!(d_nv.config.rows_pattern_spec.is_some());
+
+        // 1b. RTX 2060 SUPER (sm_75, 8 GiB, Tensor Core) with compact128 -> Turing16x8 compact128!
+        let d_turing = resolve_job_dispatch(
+            GpuArch::CudaSm(75),
+            8 * 1024 * 1024 * 1024,
+            None,
+            LaneDispatchCaps {
+                has_compact128: true,
+                ..Default::default()
+            },
+            &default_job,
+        );
+        assert_eq!(d_turing.mode, ActiveDispatchMode::CudaCompact128);
+        assert!(d_turing.auto_selected);
+        assert_eq!(d_turing.config.params.m, 5_121);
+        assert_eq!(d_turing.config.params.n, 262_144);
+        assert_eq!(d_turing.config.params.k, 32_768);
+        assert!(d_turing.config.is_strided_turing_16x8());
+
+        // 1c. Non-Tensor Turing (GTX 1660 SUPER, has_compact128 = false) stays DenseMacroTile!
+        let d_gtx16 = resolve_job_dispatch(
+            GpuArch::CudaSm(75),
+            6 * 1024 * 1024 * 1024,
+            None,
+            LaneDispatchCaps::default(),
+            &default_job,
+        );
+        assert_eq!(d_gtx16.mode, ActiveDispatchMode::DenseMacroTile);
+
+        // 1d. Datacenter Blackwell (sm_100) with compact128 -> Gen16x12 compact128!
+        let d_b200 = resolve_job_dispatch(
+            GpuArch::CudaSm(100),
+            80 * 1024 * 1024 * 1024,
+            None,
+            LaneDispatchCaps {
+                has_compact128: true,
+                ..Default::default()
+            },
+            &default_job,
+        );
+        assert_eq!(d_b200.mode, ActiveDispatchMode::CudaCompact128);
+        assert!(d_b200.config.is_strided_16x12());
 
         // 2. RX 6700 XT (gfx1031, 12 GiB) -> Rdna2Deep32k (4097x65536x32768) HipRdna2Basis + strided RDNA2 8x16!
         let rdna2_arch = GpuArch::AmdGfx {
