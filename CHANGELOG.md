@@ -4,19 +4,25 @@ All notable changes to **`tominer`** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.1.1] - 2026-11-26
+## [1.1.2] - 2026-11-26
 
-### Performance
+### Performance & VRAM
 - **NVIDIA Turing (`sm_75`, RTX 20-series) basis-resident `compact128` (`16×8`) engine:**
   - Added a dedicated 7-kernel Turing `sm_75` `compact128` suite (`compact128_sm75_kernels.cu`, `1×8` warps, `128×256` CTA, planar zero-conflict `U_B` + `U_A` + ping-pong `A_stage` in `60 KiB` dynamic SMEM, `base_fill = +63`, strided `16×8`, register-resident rotated `jp0..jp15`, `236` regs / `0` spills CUBIN and `230` regs / `0` spills `.version 6.5` PTX) while keeping non-Tensor TU116/TU117 GPUs (GTX 16xx / MX450 / T400–T2000 / CMP 30HX) strictly on `dp4a`.
-  - **Live RTX 2060 SUPER (`sm_75`) verification:** Throughput jumped **4.23×** from `11.35 TH/s` to **`48.05 TH/s`** steady (**`48.59 TH/s`** peak, `26.47 TH/s/GHz` @ `1815 MHz`, `76%` of silicon INT8 IMMA peak) with **100% CPU `pow_ref` hit-set parity** (`7/7` and `18/18`), while process VRAM dropped from **`~2.2 GiB`** to **`+127 MiB`** (`~17×` reduction).
-- **NVIDIA Ampere / Ada / Hopper / Blackwell (`sm_80`/`sm_86`/`sm_89`/`sm_90`/`sm_100`/`sm_103`/`sm_120a`) 2× barrier-fused `compact128` kernel:**
-  - Cut inner-loop `BAR.SYNC` barriers in half (`2` per `r = 128` slice instead of `4`) using a 4-stage `A_stage` pipeline (`101,376 B` = exact `99 KiB` dynamic SMEM including `sm_120` 4 KiB alignment slack), zero-stall `slot 6` `my_a` prefetch, single-`LDG.64` lookahead schedule packing (`SCHED_JOINT_TAIL = 32`), 3× faster 1-round per-nonce `schedule_joint`, and unified 1-op `LOP3` folding across all architectures (`246` regs on `sm_86`/`sm_89`, `252` regs on `sm_120a`, `0` register spills everywhere). Also routed datacenter Blackwell (`sm_100`/`sm_103`) to `compact128` via `compute_80` PTX.
+  - **Live RTX 2060 SUPER (`sm_75`) verification:** Sustained throughput jumped **4.23×** from `11.35 TH/s` to **`48.05 TH/s`** (**`48.59 TH/s`** peak, `26.47 TH/s/GHz` @ `1815 MHz`, `76%` of silicon INT8 IMMA peak) with **100% CPU `pow_ref` hit-set parity** (`7/7` and `18/18`), while live process VRAM dropped from **`~2.2 GiB`** to **`+127 MiB`** (`~17×` reduction).
+- **NVIDIA Blackwell Datacenter (`sm_100`/`sm_103`) `compact128` routing:** Routed `sm_100`/`sm_103` to basis-resident `compact128` (`Gen16x12`) via `cuda-ptx-compute80-compact128-v1` while retaining dense TMA `2×64` fallback.
+- **Expanded hybrid NVIDIA `.prlkb` bundle (`54` entries):** Added `cuda-sm75-compact128-v1` (`sm_75` CUBIN) and `cuda-ptx-compute75-compact128-v1` (portable `clang++` `.version 6.5` PTX) to `xtask build-kernels --vendor cuda`.
+
+## [1.1.1] - 2026-11-25
+
+### Performance
+- **NVIDIA `compact128` (`sm_80`/`sm_86`/`sm_89`/`sm_90`/`sm_120a`) 2× barrier-fused kernel:**
+  - Cut inner-loop `BAR.SYNC` barriers in half (`2` per `r = 128` slice instead of `4`) using a 4-stage `A_stage` pipeline (`101,376 B` = exact `99 KiB` dynamic SMEM including `sm_120` 4 KiB alignment slack), zero-stall `slot 6` `my_a` prefetch, single-`LDG.64` lookahead schedule packing (`SCHED_JOINT_TAIL = 32`), 3× faster 1-round per-nonce `schedule_joint`, and unified 1-op `LOP3` folding across all architectures (`246` regs on `sm_86`/`sm_89`, `252` regs on `sm_120a`, `0` register spills everywhere).
   - Re-enabled depth-2 zero-bubble pre-launch on CUDA `compact128`, eliminated per-chunk `cuCtxSetLimit` L2 re-pinning overhead, and added graph-captured 4-byte pinned `hit_count_pinned` D2H readback (`d2h_ms` reduced from `~320 ms` to `< 0.002 ms`).
-  - **Live throughput gains:** RTX 5070 (`sm_120a`) **`127.99 TH/s`** steady (**`130.68 TH/s`** peak, `+4.9%`–`+7.1%` over `v1.1.0`), RTX 4060 (`sm_89`) **`62.65 TH/s`** (`+4.0%` at `2775 MHz`), RTX 3060 (`sm_86`) **`49.77 TH/s`** (`51.46 TH/s` peak), RTX 3050 (`sm_86`) **`35.51 TH/s`**, and RTX 2060 SUPER (`sm_75`) **`48.05 TH/s`** (`48.59 TH/s` peak, `+323%`).
+  - **Live throughput gains:** RTX 5070 (`sm_120a`) **`127.99 TH/s`** steady (**`130.68 TH/s`** peak, `+4.9%`–`+7.1%` over `v1.1.0`), RTX 4060 (`sm_89`) **`62.65 TH/s`** (`+4.0%` at `2775 MHz`), RTX 3060 (`sm_86`) **`49.77 TH/s`** (`51.46 TH/s` peak), RTX 3050 (`sm_86`) **`35.51 TH/s`**, and RTX 2060 SUPER (`sm_75`) **`11.35 TH/s`** on native Turing Tensor Core CUBIN.
 
 ### Fixes & Compatibility
-- **Hybrid NVIDIA `.prlkb` bundles (`xtask` + HAL, 54 entries):** `xtask build-kernels --vendor cuda` now compiles SM-specialized CUBINs (`sm_75`–`sm_120a`, including `cuda-sm75-compact128-v1`) via `nvcc` alongside portable `clang++` PTX fallbacks (`.version 6.3`/`6.5`/`7.0`/`7.8`/`8.7`, including `cuda-ptx-compute75-compact128-v1`), and `CudaDevice` now falls back seamlessly from CUBIN to portable PTX across all roles (`gemm`, `compact128`, `jobprep`, `challenge`, `vram_check`).
+- **Hybrid NVIDIA `.prlkb` bundles (`xtask` + HAL):** `xtask build-kernels --vendor cuda` now compiles SM-specialized CUBINs (`sm_75`–`sm_120a`) via `nvcc` alongside portable `clang++` PTX fallbacks (`.version 6.3`/`7.0`/`7.8`/`8.7`), and `CudaDevice` now falls back seamlessly from CUBIN to portable PTX across all roles (`gemm`, `compact128`, `jobprep`, `challenge`, `vram_check`).
 - **CUDA 12.x driver safety guard:** Added `check_cubin_driver_abi_compat` to reject CUDA 13.0+ CUBINs (`EI_OSABI=0x41`, `EI_ABIVERSION >= 8`) before `cuModuleLoadDataEx` on CUDA 12.x drivers (`< 13.0`), preventing `0xC0000005` crashes in older `nvcuda.dll` builds (verified live on driver `551.86` / CUDA `12.4`) and routing cleanly to portable PTX.
 - **Prevented `nvcc` SMEM LICM hoisting on `sm_86`/`sm_89`:** Marked `lds_u32x4_imm` and `ldmatrix_*_smem_imm` `asm volatile`, eliminating pre-loop hoisting of Stage 3's `a_my_base` prefetch and freeing 5 registers (`251 -> 246`) on Ampere/Ada.
 - **Runtime & tuner reliability:** Fixed a latent in-place job-rebind race when `batch` grows under depth-2 (`ensure_slot_capacity` + `ensure_graph_pool` before `rebind_job`), tightened `compact128` SMEM metadata alignment-slack bounds (`(init_smem - raw_smem) >= 128`), guarded `AdaptiveBatchTuner` against oscillation across large non-standard divisor gaps, aligned `MockDevice::alloc_pinned_mapped` to `64 B`, and added a `Drop` leak warning on `GpuExecutionPipeline`.

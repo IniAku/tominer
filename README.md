@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-1.1.1-brightgreen" alt="Version 1.1.1" />
+  <img src="https://img.shields.io/badge/Version-1.1.2-brightgreen" alt="Version 1.1.2" />
   <img src="https://img.shields.io/badge/Rust-1.85%2B-orange" alt="Rust 1.85+" />
   <img src="https://img.shields.io/badge/Dev%20Fee-0%25-brightgreen" alt="0% Dev Fee" />
   <img src="https://img.shields.io/badge/Compute-NVIDIA%20CUDA%20%26%20AMD%20HIP-blue" alt="CUDA and HIP" />
@@ -67,7 +67,7 @@
 
 ---
 
-## Live Hardware Benchmarks (`v1.1.1`)
+## Live Hardware Benchmarks (`v1.1.2`)
 
 Measured live on mainnet Pearl Stratum `v2` (`cert_version = 3`, `100%` CPU `pow_ref` verification, `0%` dev fee, `0` rejected/stale shares):
 
