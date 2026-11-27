@@ -70,6 +70,7 @@ pub struct VerifiedBundleSummary {
 pub struct BuildReleaseReport {
     pub status: &'static str,
     pub target: Option<String>,
+    pub self_contained: bool,
     pub verify_ran: bool,
     pub binaries: Vec<AuditedBinaryReport>,
 }
@@ -138,6 +139,7 @@ fn target_is_windows_msvc(target: Option<&str>) -> bool {
 pub fn run_build_release(
     root: &Path,
     target: Option<&str>,
+    self_contained: bool,
     verify: bool,
     json_output: bool,
 ) -> Result<(), ReleaseError> {
@@ -228,6 +230,10 @@ pub fn run_build_release(
         .env("CFLAGS", merge_c_flags("CFLAGS"))
         .env("CXXFLAGS", merge_c_flags("CXXFLAGS"));
 
+    if self_contained {
+        cmd.args(["--features", "tominer-daemon/self-contained"]);
+    }
+
     if let Some(t) = target {
         cmd.args(["--target", t]);
         let underscored = t.replace('-', "_");
@@ -291,6 +297,7 @@ pub fn run_build_release(
     let report = BuildReleaseReport {
         status: "ok",
         target: target.map(ToString::to_string),
+        self_contained,
         verify_ran: verify,
         binaries,
     };
@@ -302,8 +309,9 @@ pub fn run_build_release(
         );
     } else {
         println!(
-            "build-release PASSED: target={}, verify={}, {} binary(ies)",
+            "build-release PASSED: target={}, self_contained={}, verify={}, {} binary(ies)",
             target.unwrap_or("host"),
+            self_contained,
             verify,
             report.binaries.len()
         );
@@ -384,6 +392,7 @@ pub fn run_verify_release(
 pub fn run_package_release(
     root: &Path,
     target: Option<&str>,
+    self_contained: bool,
     out_dir: &Path,
     json_output: bool,
 ) -> Result<(), ReleaseError> {
@@ -446,13 +455,15 @@ pub fn run_package_release(
         }
     }
 
-    // Verify and stage optional .prlkb kernel bundles.
-    let prlkb_dir = target_base.join("prlkb");
-    for bundle_name in ["tominer-hip.prlkb", "tominer-cuda.prlkb"] {
-        let bundle_path = prlkb_dir.join(bundle_name);
-        if bundle_path.is_file() {
-            let _ = verify_bundle_file(&bundle_path, Some(root))?;
-            stage_file(&bundle_path, out_dir, bundle_name, &mut staged)?;
+    // Verify and stage optional external .prlkb kernel bundles (omitted when self-contained).
+    if !self_contained {
+        let prlkb_dir = target_base.join("prlkb");
+        for bundle_name in ["tominer-hip.prlkb", "tominer-cuda.prlkb"] {
+            let bundle_path = prlkb_dir.join(bundle_name);
+            if bundle_path.is_file() {
+                let _ = verify_bundle_file(&bundle_path, Some(root))?;
+                stage_file(&bundle_path, out_dir, bundle_name, &mut staged)?;
+            }
         }
     }
 

@@ -1608,6 +1608,7 @@ dependencies = [
  "tominer-stratum",
  "toml",
  "tracing",
+ "zstd",
 ]
 
 [[package]]

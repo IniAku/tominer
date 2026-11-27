@@ -382,12 +382,12 @@ where
         } else if let Some(path) = resolve_vendor_bundle_path(None, vendor) {
             Some(load_verified_bundle(&path)?)
         } else {
-            None
+            load_embedded_bundle(vendor)?
         }
     } else if let Some(path) = resolve_vendor_bundle_path(None, vendor) {
         Some(load_verified_bundle(&path)?)
     } else {
-        None
+        load_embedded_bundle(vendor)?
     };
 
     let Some(bundle) = bundle_opt else {
@@ -414,6 +414,98 @@ fn load_verified_bundle(path: &Path) -> Result<Arc<VerifiedBundle>, (i32, String
             Err((EXIT_ALL_GPUS_RETIRED, format!("{}: {err}", path.display())))
         }
     }
+}
+
+/// Upper bound (`128 MiB`) on decompressed embedded `.prlkb` bundle bytes.
+#[cfg(feature = "self-contained")]
+const MAX_EMBEDDED_BUNDLE_BYTES: u64 = 128 * 1024 * 1024;
+
+#[cfg(feature = "self-contained")]
+fn embedded_bundle_zstd_bytes(vendor: Vendor) -> Option<&'static [u8]> {
+    match vendor {
+        Vendor::Nvidia => {
+            #[cfg(has_embedded_cuda_prlkb)]
+            {
+                Some(include_bytes!(concat!(
+                    env!("OUT_DIR"),
+                    "/embedded_cuda.prlkb.zst"
+                )))
+            }
+            #[cfg(not(has_embedded_cuda_prlkb))]
+            {
+                None
+            }
+        }
+        Vendor::Amd => {
+            #[cfg(has_embedded_hip_prlkb)]
+            {
+                Some(include_bytes!(concat!(
+                    env!("OUT_DIR"),
+                    "/embedded_hip.prlkb.zst"
+                )))
+            }
+            #[cfg(not(has_embedded_hip_prlkb))]
+            {
+                None
+            }
+        }
+    }
+}
+
+/// Loads and SHA-256-verifies the embedded zstd-compressed `.prlkb` bundle for `vendor` when
+/// compiled with `--features self-contained`.
+#[cfg(feature = "self-contained")]
+pub fn load_embedded_bundle(vendor: Vendor) -> Result<Option<Arc<VerifiedBundle>>, (i32, String)> {
+    use std::io::Read;
+
+    let Some(compressed) = embedded_bundle_zstd_bytes(vendor) else {
+        return Ok(None);
+    };
+    let decoder = zstd::stream::read::Decoder::new(compressed).map_err(|err| {
+        error!(vendor = %vendor, error = %err, "failed to initialize zstd decoder for embedded .prlkb");
+        (
+            EXIT_ALL_GPUS_RETIRED,
+            format!("embedded {vendor} .prlkb zstd init failed: {err}"),
+        )
+    })?;
+    let mut raw = Vec::new();
+    decoder
+        .take(MAX_EMBEDDED_BUNDLE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|err| {
+            error!(vendor = %vendor, error = %err, "failed to decompress embedded .prlkb");
+            (
+                EXIT_ALL_GPUS_RETIRED,
+                format!("embedded {vendor} .prlkb decompression failed: {err}"),
+            )
+        })?;
+    if (raw.len() as u64) > MAX_EMBEDDED_BUNDLE_BYTES {
+        return Err((
+            EXIT_ALL_GPUS_RETIRED,
+            format!("embedded {vendor} .prlkb exceeded {MAX_EMBEDDED_BUNDLE_BYTES} B limit"),
+        ));
+    }
+    let bundle = VerifiedBundle::from_bytes(&raw).map_err(|err| {
+        error!(vendor = %vendor, error = %err, "failed to verify embedded .prlkb kernel bundle");
+        (
+            EXIT_ALL_GPUS_RETIRED,
+            format!("embedded {vendor} .prlkb verification failed: {err}"),
+        )
+    })?;
+    info!(
+        vendor = %vendor,
+        build_id = %bundle.manifest().build_id,
+        entries = bundle.entries().len(),
+        compressed_bytes = compressed.len(),
+        raw_bytes = raw.len(),
+        "loaded self-contained embedded .prlkb kernel bundle"
+    );
+    Ok(Some(Arc::new(bundle)))
+}
+
+#[cfg(not(feature = "self-contained"))]
+pub fn load_embedded_bundle(_vendor: Vendor) -> Result<Option<Arc<VerifiedBundle>>, (i32, String)> {
+    Ok(None)
 }
 
 /// Starts the live multi-vendor GPU compute runtime if verified `.prlkb` bundles and GPUs are
@@ -1563,5 +1655,29 @@ mod tests {
         watcher.abort();
         let _ = watcher.await;
         abort_fanout.unregister_gpu(0);
+    }
+
+    #[test]
+    fn embedded_bundle_loads_and_verifies_when_self_contained_enabled() {
+        let cuda = load_embedded_bundle(Vendor::Nvidia).expect("embedded CUDA bundle decode/verify");
+        let hip = load_embedded_bundle(Vendor::Amd).expect("embedded HIP bundle decode/verify");
+        #[cfg(not(feature = "self-contained"))]
+        {
+            assert!(cuda.is_none());
+            assert!(hip.is_none());
+        }
+        #[cfg(feature = "self-contained")]
+        {
+            #[cfg(has_embedded_cuda_prlkb)]
+            {
+                let b = cuda.expect("expected embedded CUDA bundle");
+                assert!(b.entries().iter().any(|e| e.vendor == Vendor::Nvidia));
+            }
+            #[cfg(has_embedded_hip_prlkb)]
+            {
+                let b = hip.expect("expected embedded HIP bundle");
+                assert!(b.entries().iter().any(|e| e.vendor == Vendor::Amd));
+            }
+        }
     }
 }

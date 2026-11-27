@@ -157,6 +157,9 @@ enum Commands {
         /// Optional Cargo target triple (e.g. `x86_64-pc-windows-gnu`).
         #[arg(long)]
         target: Option<String>,
+        /// Enable `tominer-daemon/self-contained` to embed zstd-compressed `.prlkb` bundles inside `tominer`.
+        #[arg(long)]
+        self_contained: bool,
         /// Skip post-build hardening & privacy verification.
         #[arg(long)]
         skip_verify: bool,
@@ -186,6 +189,9 @@ enum Commands {
         /// Optional Cargo target triple (e.g. `x86_64-pc-windows-gnu`).
         #[arg(long)]
         target: Option<String>,
+        /// Omit external `.prlkb` bundle files (for binaries built with `--self-contained`).
+        #[arg(long)]
+        self_contained: bool,
         /// Output staging directory (defaults to `target/release-bundle`).
         #[arg(long)]
         out_dir: Option<PathBuf>,
@@ -277,10 +283,11 @@ fn main() {
         }
         Commands::BuildRelease {
             target,
+            self_contained,
             skip_verify,
             json,
         } => find_workspace_root().and_then(|root| {
-            run_build_release(&root, target.as_deref(), !skip_verify, json)
+            run_build_release(&root, target.as_deref(), self_contained, !skip_verify, json)
                 .map_err(XtaskError::from)
         }),
         Commands::VerifyRelease {
@@ -294,11 +301,13 @@ fn main() {
         }),
         Commands::PackageRelease {
             target,
+            self_contained,
             out_dir,
             json,
         } => find_workspace_root().and_then(|root| {
             let dest = out_dir.unwrap_or_else(|| root.join("target/release-bundle"));
-            run_package_release(&root, target.as_deref(), &dest, json).map_err(XtaskError::from)
+            run_package_release(&root, target.as_deref(), self_contained, &dest, json)
+                .map_err(XtaskError::from)
         }),
         Commands::CiAll { skip_tests, json } => find_workspace_root()
             .and_then(|root| run_ci_all(&root, skip_tests, json).map_err(XtaskError::from)),
