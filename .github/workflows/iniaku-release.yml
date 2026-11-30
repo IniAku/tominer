@@ -71,8 +71,10 @@ jobs:
           apt-get update && apt-get install -y --no-install-recommends curl ca-certificates build-essential pkg-config git
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
       - name: Build (self-contained)
+        # Built in /src: the release leak check flags the CI parent folder name ("/tominer/")
         run: |
           . "$HOME/.cargo/env"
+          cp -a . /src && cd /src
           cargo xtask build-release --self-contained
           ls -la target/release/tominer
       - name: Package
@@ -80,7 +82,7 @@ jobs:
           v=$(echo "${GITHUB_REF_NAME}" | sed 's/^v//; s#/#-#g')
           name="tominer-$v-linux-x64"
           mkdir -p "dist/$name"
-          cp target/release/tominer LICENSE iniaku/README.txt "dist/$name/"
+          cp /src/target/release/tominer LICENSE iniaku/README.txt "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
       - uses: actions/upload-artifact@v4
