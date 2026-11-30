@@ -23,6 +23,16 @@ use crate::ratelimit::{CooldownLimiter, ReconfigLimiter};
 /// Default shared cooldown between `POST /control/pause` and `POST /control/resume`.
 pub const PAUSE_COOLDOWN_SECS: u64 = 10;
 
+/// Pause/resume cooldown; `TOMINER_PAUSE_COOLDOWN_MS` overrides it (iniaku: a supervising launcher
+/// that hands the GPU to another algorithm on every block turn needs `0`).
+fn pause_cooldown() -> Duration {
+    std::env::var("TOMINER_PAUSE_COOLDOWN_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(PAUSE_COOLDOWN_SECS))
+}
+
 /// Default cooldown between `POST /control/pool` switches.
 pub const POOL_SWITCH_COOLDOWN_SECS: u64 = 5;
 
@@ -783,9 +793,7 @@ impl ApiState {
             state_dir,
             control,
             config_validator: None,
-            pause_limiter: Arc::new(CooldownLimiter::new(Duration::from_secs(
-                PAUSE_COOLDOWN_SECS,
-            ))),
+            pause_limiter: Arc::new(CooldownLimiter::new(pause_cooldown())),
             pool_limiter: Arc::new(CooldownLimiter::new(Duration::from_secs(
                 POOL_SWITCH_COOLDOWN_SECS,
             ))),
