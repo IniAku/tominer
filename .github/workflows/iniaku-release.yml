@@ -1,0 +1,145 @@
+# tominer (iniaku build): PearlHash GPU miner used by iniaku-miner.
+# - push to branch iniaku / workflow_dispatch: kernels + binaries as artifacts
+# - push tag v*-iniaku*: same, then GitHub release (tags with "beta" are pre-releases)
+name: iniaku-release
+
+on:
+  push:
+    branches: [iniaku]
+    tags: ["v*-iniaku*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  kernels-cuda:
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.9.1-devel-ubuntu22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update && apt-get install -y --no-install-recommends curl ca-certificates build-essential pkg-config git
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+      - name: CUDA kernels (nvcc CUBIN + PTX)
+        run: |
+          . "$HOME/.cargo/env"
+          cargo xtask build-kernels --vendor cuda
+          cargo xtask bundle --verify target/prlkb/tominer-cuda.prlkb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prlkb-cuda
+          path: target/prlkb/tominer-cuda.prlkb
+
+  kernels-amd:
+    runs-on: ubuntu-24.04
+    container: rocm/dev-ubuntu-22.04:6.4.1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update && apt-get install -y --no-install-recommends curl ca-certificates build-essential pkg-config git
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+      - name: HIP kernels (RDNA2, RDNA3, RDNA4)
+        run: |
+          . "$HOME/.cargo/env"
+          cargo xtask build-kernels --vendor amd --all-amd
+          cargo xtask bundle --verify target/prlkb/tominer-hip.prlkb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prlkb-hip
+          path: target/prlkb/tominer-hip.prlkb
+
+  linux:
+    needs: [kernels-cuda, kernels-amd]
+    runs-on: ubuntu-24.04
+    # Ubuntu 20.04 (glibc 2.31): HiveOS and Ubuntu 20.04+
+    container: ubuntu:20.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: prlkb-*
+          path: target/prlkb
+          merge-multiple: true
+      - name: Tools
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update && apt-get install -y --no-install-recommends curl ca-certificates build-essential pkg-config git
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+      - name: Build (self-contained)
+        run: |
+          . "$HOME/.cargo/env"
+          cargo xtask build-release --self-contained
+          ls -la target/release/tominer
+      - name: Package
+        run: |
+          v=$(echo "${GITHUB_REF_NAME}" | sed 's/^v//; s#/#-#g')
+          name="tominer-$v-linux-x64"
+          mkdir -p "dist/$name"
+          cp target/release/tominer LICENSE iniaku/README.txt "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+
+  windows:
+    needs: [kernels-cuda, kernels-amd]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: prlkb-*
+          path: target/prlkb
+          merge-multiple: true
+      - name: Tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends mingw-w64 zip
+          rustup target add x86_64-pc-windows-gnu
+      - name: Build (MinGW cross, self-contained)
+        run: |
+          cargo xtask build-release --target x86_64-pc-windows-gnu --self-contained
+          ls -la target/x86_64-pc-windows-gnu/release/tominer.exe
+      - name: Package
+        run: |
+          v=$(echo "${GITHUB_REF_NAME}" | sed 's/^v//; s#/#-#g')
+          name="tominer-$v-windows-x64"
+          mkdir -p "dist/$name"
+          cp target/x86_64-pc-windows-gnu/release/tominer.exe LICENSE "dist/$name/"
+          sed 's/$/\r/' iniaku/README.txt > "dist/$name/README.txt"
+          cd dist && zip -qr "$name.zip" "$name" && sha256sum "$name.zip" > "$name.zip.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/*.zip
+            dist/*.sha256
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "{linux,windows}"
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true
+          prerelease: ${{ contains(github.ref_name, 'beta') }}
+          body: |
+            tominer (iniaku build): PearlHash (PRL) GPU miner used by iniaku-miner for Pearl between
+            Epic Cash ProgPoW/Cuckoo turns. NVIDIA RTX 20+ (CUDA) and AMD RX 6000+ (HIP), kernels
+            embedded. 0% dev fee. Upstream tomprl/tominer (MIT) + TOMINER_PAUSE_COOLDOWN_MS patch.
+            See README.txt.
